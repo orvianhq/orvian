@@ -1,4 +1,5 @@
 import { BRAND } from './brand';
+import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { SEVERITY_RANK } from './cvss';
 import type {
   DependencyRecord,
@@ -85,7 +86,8 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
 
   lines.push(`${BRAND.name} Scan — ${snapshot.projectName}${snapshot.projectVersion ? `@${snapshot.projectVersion}` : ''}`);
-  lines.push(`File: ${snapshot.fileName} (lockfileVersion ${snapshot.lockfileVersion}) | Status: ${snapshot.status}`);
+  const reasons = snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(', ')})` : '';
+  lines.push(`File: ${snapshot.fileName} (lockfileVersion ${snapshot.lockfileVersion}) | Status: ${snapshot.status}${reasons}`);
   lines.push(`Scanned: ${snapshot.createdAt} | OSV: ${snapshot.vulnerabilityQueryStatus}`);
   if (snapshot.localOnly) {
     lines.push('Mode: local-only inventory (no external API queries performed)');
@@ -100,13 +102,9 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   lines.push(
     `Advisories:   ${stats.totalVulnerabilities} total (critical: ${stats.severityCounts.critical}, high: ${stats.severityCounts.high}, medium: ${stats.severityCounts.medium}, low: ${stats.severityCounts.low})`,
   );
-  const noResolved = snapshot.dependencies.filter(
-    (d) => d.sourceType === 'unknown' && !d.resolvedUrl,
-  ).length;
-  if (noResolved > 0 && !snapshot.localOnly) {
-    lines.push(
-      `Not checked:  ${noResolved} ${noResolved === 1 ? 'package has' : 'packages have'} no resolved URL in the lockfile (source cannot be verified; not sent to OSV or npm)`,
-    );
+  const notChecked = notCheckedLine(snapshot);
+  if (notChecked) {
+    lines.push(notChecked.replace(NOT_CHECKED_PREFIX, `${NOT_CHECKED_PREFIX} `));
   }
   lines.push(
     `Metadata:     ${stats.deprecatedCount} deprecated, ${stats.installScriptCount} install scripts (checked: ${stats.metadataChecked}, unavailable: ${stats.metadataUnavailable}, skipped: ${stats.metadataSkipped})`,
@@ -122,7 +120,7 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   }
 
   const otherWarnings = snapshot.warnings.filter(
-    (w) => !lockfileIssues.some((i) => i.message === w),
+    (w) => !lockfileIssues.some((i) => i.message === w) && !w.startsWith(NOT_CHECKED_PREFIX),
   );
   if (otherWarnings.length > 0) {
     lines.push('');
@@ -142,10 +140,13 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   } else if (snapshot.vulnerabilityQueryStatus === 'unavailable') {
     lines.push('Vulnerabilities: UNAVAILABLE (OSV API failed; not a clean result).');
   } else if (visibleVulns.length === 0) {
+    const checkedNote = snapshot.coverage
+      ? ` (${snapshot.coverage.checked} checked${snapshot.coverage.notChecked ? `, ${snapshot.coverage.notChecked} not checked` : ''})`
+      : '';
     lines.push(
       prodOnly
-        ? 'No known vulnerabilities found in production dependencies.'
-        : 'No known vulnerabilities found for checked public registry packages.',
+        ? `No known vulnerabilities found in checked production dependencies${checkedNote}.`
+        : `No known vulnerabilities found for checked public registry packages${checkedNote}.`,
     );
     lines.push('Note: An absence of findings does not prove software is safe.');
   } else {

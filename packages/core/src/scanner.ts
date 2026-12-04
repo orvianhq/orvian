@@ -7,9 +7,12 @@ import {
   matchesExcludedNamespace,
   normalizeExcludedNamespaces,
 } from './security';
+import { computeCoverage, describeNotChecked, NOT_CHECKED_PREFIX } from './coverage';
 import { computeScanStats } from './stats';
 import type {
+  CoverageSummary,
   DependencyRecord,
+  IncompleteReason,
   LockfileIssue,
   PackageMetadata,
   ScanProgress,
@@ -80,6 +83,8 @@ export interface RunScanOptions {
   localOnly?: boolean;
   excludeNamespaces?: readonly string[];
   sourceLabel?: string;
+  /** Accept packages that cannot be checked (mirrors, git, ...) without marking the scan partial */
+  allowUncheckedSources?: boolean;
   onUpdate?: (snapshot: ScanSnapshot, progress: ScanProgress) => void;
   now?: () => string;
 }
@@ -111,6 +116,27 @@ function appendIntegrityIssues(
   }
 }
 
+function finalizeStatus(
+  vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'],
+  metadataUnavailable: number,
+  coverage: CoverageSummary | undefined,
+  allowUncheckedSources: boolean,
+): { status: ScanSnapshot['status']; reasons: IncompleteReason[] } {
+  const reasons: IncompleteReason[] = [];
+  if (vulnerabilityQueryStatus !== 'ok' || metadataUnavailable > 0) reasons.push('upstream');
+  if (coverage && coverage.notChecked > 0 && !allowUncheckedSources) {
+    reasons.push('unchecked-sources');
+  }
+  return { status: reasons.length > 0 ? 'partial' : 'complete', reasons };
+}
+
+function coverageWarning(coverage: CoverageSummary | undefined): string[] {
+  if (!coverage || coverage.notChecked === 0) return [];
+  return [
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)} were not sent to OSV or npm, so their advisories are unknown.`,
+  ];
+}
+
 export async function runLockfileScan(
   rawText: string,
   fileName: string,
@@ -128,6 +154,8 @@ export async function runLockfileScan(
   const excludedNamespaces = normalizeExcludedNamespaces(options.excludeNamespaces);
 
   const parsed = await parseLockfileOffThread(rawText, fileName);
+  const allowUncheckedSources = options.allowUncheckedSources ?? false;
+  const coverage = localOnly ? undefined : computeCoverage(parsed.dependencies, excludedNamespaces);
   const createdAt = now();
   const id = createScanId();
 
@@ -144,7 +172,11 @@ export async function runLockfileScan(
     withdrawnAdvisoriesFiltered: 0,
     lockfileIssues: [...parsed.issues],
   };
-  const warnings = [...parsed.warnings, ...parsed.issues.map((i) => i.message)];
+  const warnings = [
+    ...parsed.warnings,
+    ...parsed.issues.map((i) => i.message),
+    ...coverageWarning(coverage),
+  ];
 
   const queryableCount = localOnly
     ? 0
@@ -159,6 +191,7 @@ export async function runLockfileScan(
   const buildSnapshot = (
     status: ScanSnapshot['status'],
     completedAt?: string,
+    incompleteReasons?: IncompleteReason[],
   ): ScanSnapshot => ({
     id,
     projectName: parsed.projectName,
@@ -178,6 +211,9 @@ export async function runLockfileScan(
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
     lockfileIssues: state.lockfileIssues,
+    coverage,
+    incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : undefined,
+    allowUncheckedSources: allowUncheckedSources || undefined,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -327,11 +363,13 @@ export async function runLockfileScan(
     );
   }
 
-  const isPartial =
-    state.vulnerabilityQueryStatus !== 'ok' || finalStats.metadataUnavailable > 0;
-  const finalStatus: ScanSnapshot['status'] = isPartial ? 'partial' : 'complete';
-
-  const finalSnapshot = buildSnapshot(finalStatus, now());
+  const final = finalizeStatus(
+    state.vulnerabilityQueryStatus,
+    finalStats.metadataUnavailable,
+    coverage,
+    allowUncheckedSources,
+  );
+  const finalSnapshot = buildSnapshot(final.status, now(), final.reasons);
   onUpdate?.(finalSnapshot, {
     phase: 'complete',
     osvDone: true,
@@ -357,6 +395,11 @@ export async function rescanSnapshotDependencies(
     options.excludeNamespaces ?? sourceSnapshot.excludedNamespaces,
   );
   const freshCache = new RequestCache({ persistence: null });
+  const allowUncheckedSources =
+    options.allowUncheckedSources ?? sourceSnapshot.allowUncheckedSources ?? false;
+  const coverage = localOnly
+    ? undefined
+    : computeCoverage(sourceSnapshot.dependencies, excludedNamespaces);
   const createdAt = now();
   const id = createScanId();
 
@@ -375,7 +418,10 @@ export async function rescanSnapshotDependencies(
       (i) => i.kind !== 'integrity_mismatch',
     ),
   };
-  const warnings: string[] = state.lockfileIssues.map((i) => i.message);
+  const warnings: string[] = [
+    ...state.lockfileIssues.map((i) => i.message),
+    ...coverageWarning(coverage),
+  ];
 
   const queryableCount = localOnly
     ? 0
@@ -390,6 +436,7 @@ export async function rescanSnapshotDependencies(
   const buildSnapshot = (
     status: ScanSnapshot['status'],
     completedAt?: string,
+    incompleteReasons?: IncompleteReason[],
   ): ScanSnapshot => ({
     id,
     projectName: sourceSnapshot.projectName,
@@ -409,6 +456,9 @@ export async function rescanSnapshotDependencies(
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
     lockfileIssues: state.lockfileIssues,
+    coverage,
+    incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : undefined,
+    allowUncheckedSources: allowUncheckedSources || undefined,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       sourceSnapshot.dependencies,
@@ -533,12 +583,13 @@ export async function rescanSnapshotDependencies(
       `Metadata unavailable for ${finalStats.metadataUnavailable} registry ${finalStats.metadataUnavailable === 1 ? 'package' : 'packages'}.`,
     );
   }
-  const finalStatus: ScanSnapshot['status'] =
-    state.vulnerabilityQueryStatus !== 'ok' || finalStats.metadataUnavailable > 0
-      ? 'partial'
-      : 'complete';
-
-  const finalSnapshot = buildSnapshot(finalStatus, now());
+  const final = finalizeStatus(
+    state.vulnerabilityQueryStatus,
+    finalStats.metadataUnavailable,
+    coverage,
+    allowUncheckedSources,
+  );
+  const finalSnapshot = buildSnapshot(final.status, now(), final.reasons);
   onUpdate?.(finalSnapshot, {
     phase: 'complete',
     osvDone: true,

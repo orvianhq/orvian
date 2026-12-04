@@ -14,6 +14,267 @@ var BRAND = {
   legacyStorageDbName: "axiom-local-db"
 };
 
+// packages/core/src/types.ts
+var INSTALL_LIFECYCLE_SCRIPTS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "preuninstall",
+  "uninstall",
+  "postuninstall"
+];
+
+// packages/core/src/security.ts
+var NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i;
+var FORBIDDEN_SEGMENT_CHARS_RE = /[\s/\\?#%<>'"`\x00-\x1f\x7f]/;
+var PUBLIC_NPM_HOSTS = /* @__PURE__ */ new Set([
+  "registry.npmjs.org",
+  "registry.yarnpkg.com"
+]);
+function isValidNpmPackageName(name) {
+  if (!name || name.length > 214) return false;
+  if (name.includes("..") || name.startsWith(".") || name.startsWith("_")) return false;
+  return NPM_PACKAGE_NAME_RE.test(name);
+}
+function isValidPackageVersion(version) {
+  if (!version || version.length > 128) return false;
+  if (version.includes("..")) return false;
+  if (FORBIDDEN_SEGMENT_CHARS_RE.test(version)) return false;
+  return true;
+}
+function encodeNpmPackageForRegistry(name) {
+  if (!isValidNpmPackageName(name)) {
+    throw new Error(`Invalid npm package name: ${name}`);
+  }
+  return encodeURIComponent(name);
+}
+function isPublicNpmRegistryUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+function stripUrlCredentials(rawUrl) {
+  if (typeof rawUrl !== "string") return void 0;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return void 0;
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return trimmed.slice(0, 300);
+  }
+}
+function parseRegistryTarballUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return void 0;
+  }
+  const segments = [];
+  for (const raw of url.pathname.split("/")) {
+    if (!raw) continue;
+    try {
+      segments.push(decodeURIComponent(raw));
+    } catch {
+      return void 0;
+    }
+  }
+  const dash = segments.indexOf("-");
+  if (dash < 1 || dash !== segments.length - 2) return void 0;
+  const nameSegments = segments.slice(0, dash);
+  let name;
+  if (nameSegments.length === 1) {
+    name = nameSegments[0];
+  } else if (nameSegments.length === 2 && nameSegments[0].startsWith("@")) {
+    name = `${nameSegments[0]}/${nameSegments[1]}`;
+  } else {
+    return void 0;
+  }
+  const base = name.startsWith("@") ? name.slice(name.indexOf("/") + 1) : name;
+  const file = segments[dash + 1];
+  if (!base || !file.startsWith(`${base}-`) || !file.endsWith(".tgz")) return void 0;
+  const version = file.slice(base.length + 1, -".tgz".length);
+  if (!version || !isValidNpmPackageName(name) || !isValidPackageVersion(version)) return void 0;
+  return { name, version };
+}
+function parseIntegrity(value) {
+  const byAlgo = /* @__PURE__ */ new Map();
+  for (const part of value.trim().split(/\s+/)) {
+    const idx = part.indexOf("-");
+    if (idx <= 0) continue;
+    const algo = part.slice(0, idx).toLowerCase();
+    const hash = part.slice(idx + 1).split("?")[0];
+    if (!hash) continue;
+    let set = byAlgo.get(algo);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      byAlgo.set(algo, set);
+    }
+    set.add(hash);
+  }
+  return byAlgo;
+}
+function integrityConflicts(a, b) {
+  const left = parseIntegrity(a);
+  const right = parseIntegrity(b);
+  let compared = false;
+  for (const [algo, hashes] of left) {
+    const other = right.get(algo);
+    if (!other) continue;
+    compared = true;
+    for (const h of hashes) if (other.has(h)) return false;
+  }
+  return compared;
+}
+function normalizeExcludedNamespaces(raw) {
+  if (!raw) return [];
+  const items = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
+  const result = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned) {
+      result.add(cleaned);
+    }
+  }
+  return Array.from(result).sort();
+}
+function matchesExcludedNamespace(pkgName, excludedNamespaces) {
+  if (!excludedNamespaces || excludedNamespaces.length === 0) return false;
+  const lower = pkgName.toLowerCase();
+  for (const ns of excludedNamespaces) {
+    if (!ns) continue;
+    if (ns.startsWith("@")) {
+      const prefix = ns.endsWith("/") ? ns : `${ns}/`;
+      if (lower.startsWith(prefix) || lower === ns) return true;
+    } else if (lower === ns || lower.startsWith(`${ns}/`) || lower.startsWith(`${ns}-`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function sanitizeExternalUrl(raw) {
+  if (typeof raw !== "string") return void 0;
+  let candidate = raw.trim();
+  if (!candidate) return void 0;
+  if (candidate.startsWith("git+https://")) {
+    candidate = candidate.slice(4);
+  } else if (candidate.startsWith("git://github.com/")) {
+    candidate = "https://github.com/" + candidate.slice("git://github.com/".length);
+  }
+  if (candidate.endsWith(".git")) {
+    candidate = candidate.slice(0, -4);
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return void 0;
+    }
+    return parsed.toString();
+  } catch {
+    return void 0;
+  }
+}
+function extractInstallScripts(rawScripts) {
+  const result = {};
+  if (!rawScripts || typeof rawScripts !== "object" || Array.isArray(rawScripts)) {
+    return result;
+  }
+  const record = rawScripts;
+  for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      result[key] = val.trim().slice(0, 1e3);
+    }
+  }
+  return result;
+}
+function extractLicenseString(rawLicense) {
+  if (typeof rawLicense === "string") {
+    const trimmed = rawLicense.trim();
+    return trimmed ? trimmed.slice(0, 120) : void 0;
+  }
+  if (rawLicense && typeof rawLicense === "object" && !Array.isArray(rawLicense)) {
+    const type = rawLicense.type;
+    if (typeof type === "string" && type.trim()) {
+      return type.trim().slice(0, 120);
+    }
+  }
+  return void 0;
+}
+
+// packages/core/src/coverage.ts
+var UNCHECKED_REASON_LABELS = {
+  "private-registry": "private registry or mirror",
+  git: "git",
+  file: "file or tarball path",
+  "no-resolved-url": "no resolved URL",
+  "unrecognized-source": "unrecognised source"
+};
+function uncheckedReason(dep) {
+  switch (dep.sourceType) {
+    case "registry":
+    case "local":
+      return void 0;
+    case "private-registry":
+      return "private-registry";
+    case "git":
+      return "git";
+    case "file":
+      return "file";
+    default:
+      return dep.resolvedUrl ? "unrecognized-source" : "no-resolved-url";
+  }
+}
+function computeCoverage(dependencies, excludedNamespaces) {
+  const summary = {
+    checked: 0,
+    notChecked: 0,
+    notCheckedByReason: {},
+    excludedByScope: 0,
+    local: 0
+  };
+  for (const dep of dependencies) {
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) {
+      summary.excludedByScope++;
+      continue;
+    }
+    if (dep.sourceType === "local") {
+      summary.local++;
+      continue;
+    }
+    const reason = uncheckedReason(dep);
+    if (reason) {
+      summary.notChecked++;
+      summary.notCheckedByReason[reason] = (summary.notCheckedByReason[reason] ?? 0) + 1;
+    } else {
+      summary.checked++;
+    }
+  }
+  return summary;
+}
+function describeNotChecked(coverage) {
+  const parts = Object.keys(UNCHECKED_REASON_LABELS).filter((r) => (coverage.notCheckedByReason[r] ?? 0) > 0).map((r) => `${UNCHECKED_REASON_LABELS[r]}: ${coverage.notCheckedByReason[r]}`);
+  const noun = coverage.notChecked === 1 ? "package" : "packages";
+  return `${coverage.notChecked} ${noun} (${parts.join(", ")})`;
+}
+var NOT_CHECKED_PREFIX = "Not checked:";
+function notCheckedLine(snapshot) {
+  const coverage = snapshot.coverage;
+  if (!coverage || coverage.notChecked === 0) return void 0;
+  const accepted = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : "; not sent to OSV or npm, so their advisories are unknown";
+  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${accepted}`;
+}
+
 // packages/core/src/cvss.ts
 var AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
 var AC = { L: 0.77, H: 0.44 };
@@ -431,17 +692,6 @@ var RequestCache = class {
 };
 var sharedRequestCache = new RequestCache();
 
-// packages/core/src/types.ts
-var INSTALL_LIFECYCLE_SCRIPTS = [
-  "preinstall",
-  "install",
-  "postinstall",
-  "prepare",
-  "preuninstall",
-  "uninstall",
-  "postuninstall"
-];
-
 // packages/core/src/diffEngine.ts
 function groupByPackageName(deps) {
   const map = /* @__PURE__ */ new Map();
@@ -724,6 +974,9 @@ function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new 
       vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
       withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
       lockfileIssues: snapshot.lockfileIssues ?? [],
+      coverage: snapshot.coverage,
+      incompleteReasons: snapshot.incompleteReasons,
+      allowUncheckedSources: snapshot.allowUncheckedSources,
       warnings: snapshot.warnings,
       stats: snapshot.stats
     },
@@ -770,7 +1023,11 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   }
   lines.push(`- Scanned: ${snapshot.createdAt}`);
   lines.push(`- Exported: ${exportedAt}`);
-  lines.push(`- Status: ${snapshot.status}`);
+  lines.push(
+    `- Status: ${snapshot.status}${snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(", ")})` : ""}`
+  );
+  const notChecked = notCheckedLine(snapshot);
+  if (notChecked) lines.push(`- ${notChecked}`);
   lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
   lines.push("");
   lines.push(`> ${REPORT_DISCLAIMER}`);
@@ -806,10 +1063,11 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     `- Registry metadata checked: ${stats.metadataChecked} (Unavailable: ${stats.metadataUnavailable}, Skipped: ${stats.metadataSkipped})`
   );
   lines.push("");
-  if (snapshot.warnings.length > 0) {
+  const mdWarnings = snapshot.warnings.filter((w) => !w.startsWith(NOT_CHECKED_PREFIX));
+  if (mdWarnings.length > 0) {
     lines.push("## Warnings");
     lines.push("");
-    for (const w of snapshot.warnings) {
+    for (const w of mdWarnings) {
       lines.push(`- ${w}`);
     }
     lines.push("");
@@ -981,193 +1239,6 @@ function exportSnapshotToSarif(snapshot) {
     ]
   };
   return JSON.stringify(sarif, null, 2);
-}
-
-// packages/core/src/security.ts
-var NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i;
-var FORBIDDEN_SEGMENT_CHARS_RE = /[\s/\\?#%<>'"`\x00-\x1f\x7f]/;
-var PUBLIC_NPM_HOSTS = /* @__PURE__ */ new Set([
-  "registry.npmjs.org",
-  "registry.yarnpkg.com"
-]);
-function isValidNpmPackageName(name) {
-  if (!name || name.length > 214) return false;
-  if (name.includes("..") || name.startsWith(".") || name.startsWith("_")) return false;
-  return NPM_PACKAGE_NAME_RE.test(name);
-}
-function isValidPackageVersion(version) {
-  if (!version || version.length > 128) return false;
-  if (version.includes("..")) return false;
-  if (FORBIDDEN_SEGMENT_CHARS_RE.test(version)) return false;
-  return true;
-}
-function encodeNpmPackageForRegistry(name) {
-  if (!isValidNpmPackageName(name)) {
-    throw new Error(`Invalid npm package name: ${name}`);
-  }
-  return encodeURIComponent(name);
-}
-function isPublicNpmRegistryUrl(rawUrl) {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return false;
-  }
-}
-function stripUrlCredentials(rawUrl) {
-  if (typeof rawUrl !== "string") return void 0;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return void 0;
-  try {
-    const parsed = new URL(trimmed);
-    parsed.username = "";
-    parsed.password = "";
-    parsed.search = "";
-    parsed.hash = "";
-    return parsed.toString();
-  } catch {
-    return trimmed.slice(0, 300);
-  }
-}
-function parseRegistryTarballUrl(rawUrl) {
-  let url;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    return void 0;
-  }
-  const segments = [];
-  for (const raw of url.pathname.split("/")) {
-    if (!raw) continue;
-    try {
-      segments.push(decodeURIComponent(raw));
-    } catch {
-      return void 0;
-    }
-  }
-  const dash = segments.indexOf("-");
-  if (dash < 1 || dash !== segments.length - 2) return void 0;
-  const nameSegments = segments.slice(0, dash);
-  let name;
-  if (nameSegments.length === 1) {
-    name = nameSegments[0];
-  } else if (nameSegments.length === 2 && nameSegments[0].startsWith("@")) {
-    name = `${nameSegments[0]}/${nameSegments[1]}`;
-  } else {
-    return void 0;
-  }
-  const base = name.startsWith("@") ? name.slice(name.indexOf("/") + 1) : name;
-  const file = segments[dash + 1];
-  if (!base || !file.startsWith(`${base}-`) || !file.endsWith(".tgz")) return void 0;
-  const version = file.slice(base.length + 1, -".tgz".length);
-  if (!version || !isValidNpmPackageName(name) || !isValidPackageVersion(version)) return void 0;
-  return { name, version };
-}
-function parseIntegrity(value) {
-  const byAlgo = /* @__PURE__ */ new Map();
-  for (const part of value.trim().split(/\s+/)) {
-    const idx = part.indexOf("-");
-    if (idx <= 0) continue;
-    const algo = part.slice(0, idx).toLowerCase();
-    const hash = part.slice(idx + 1).split("?")[0];
-    if (!hash) continue;
-    let set = byAlgo.get(algo);
-    if (!set) {
-      set = /* @__PURE__ */ new Set();
-      byAlgo.set(algo, set);
-    }
-    set.add(hash);
-  }
-  return byAlgo;
-}
-function integrityConflicts(a, b) {
-  const left = parseIntegrity(a);
-  const right = parseIntegrity(b);
-  let compared = false;
-  for (const [algo, hashes] of left) {
-    const other = right.get(algo);
-    if (!other) continue;
-    compared = true;
-    for (const h of hashes) if (other.has(h)) return false;
-  }
-  return compared;
-}
-function normalizeExcludedNamespaces(raw) {
-  if (!raw) return [];
-  const items = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
-  const result = /* @__PURE__ */ new Set();
-  for (const item of items) {
-    const cleaned = item.trim().toLowerCase();
-    if (cleaned) {
-      result.add(cleaned);
-    }
-  }
-  return Array.from(result).sort();
-}
-function matchesExcludedNamespace(pkgName, excludedNamespaces) {
-  if (!excludedNamespaces || excludedNamespaces.length === 0) return false;
-  const lower = pkgName.toLowerCase();
-  for (const ns of excludedNamespaces) {
-    if (!ns) continue;
-    if (ns.startsWith("@")) {
-      const prefix = ns.endsWith("/") ? ns : `${ns}/`;
-      if (lower.startsWith(prefix) || lower === ns) return true;
-    } else if (lower === ns || lower.startsWith(`${ns}/`) || lower.startsWith(`${ns}-`)) {
-      return true;
-    }
-  }
-  return false;
-}
-function sanitizeExternalUrl(raw) {
-  if (typeof raw !== "string") return void 0;
-  let candidate = raw.trim();
-  if (!candidate) return void 0;
-  if (candidate.startsWith("git+https://")) {
-    candidate = candidate.slice(4);
-  } else if (candidate.startsWith("git://github.com/")) {
-    candidate = "https://github.com/" + candidate.slice("git://github.com/".length);
-  }
-  if (candidate.endsWith(".git")) {
-    candidate = candidate.slice(0, -4);
-  }
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return void 0;
-    }
-    return parsed.toString();
-  } catch {
-    return void 0;
-  }
-}
-function extractInstallScripts(rawScripts) {
-  const result = {};
-  if (!rawScripts || typeof rawScripts !== "object" || Array.isArray(rawScripts)) {
-    return result;
-  }
-  const record = rawScripts;
-  for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
-    const val = record[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      result[key] = val.trim().slice(0, 1e3);
-    }
-  }
-  return result;
-}
-function extractLicenseString(rawLicense) {
-  if (typeof rawLicense === "string") {
-    const trimmed = rawLicense.trim();
-    return trimmed ? trimmed.slice(0, 120) : void 0;
-  }
-  if (rawLicense && typeof rawLicense === "object" && !Array.isArray(rawLicense)) {
-    const type = rawLicense.type;
-    if (typeof type === "string" && type.trim()) {
-      return type.trim().slice(0, 120);
-    }
-  }
-  return void 0;
 }
 
 // packages/core/src/lockfileParser.ts
@@ -2246,6 +2317,20 @@ function appendIntegrityIssues(issues, warnings, dependencies, metadataByKey) {
     warnings.push(message);
   }
 }
+function finalizeStatus(vulnerabilityQueryStatus, metadataUnavailable, coverage, allowUncheckedSources) {
+  const reasons = [];
+  if (vulnerabilityQueryStatus !== "ok" || metadataUnavailable > 0) reasons.push("upstream");
+  if (coverage && coverage.notChecked > 0 && !allowUncheckedSources) {
+    reasons.push("unchecked-sources");
+  }
+  return { status: reasons.length > 0 ? "partial" : "complete", reasons };
+}
+function coverageWarning(coverage) {
+  if (!coverage || coverage.notChecked === 0) return [];
+  return [
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)} were not sent to OSV or npm, so their advisories are unknown.`
+  ];
+}
 async function runLockfileScan(rawText, fileName, options = {}) {
   const {
     signal,
@@ -2258,6 +2343,8 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   } = options;
   const excludedNamespaces = normalizeExcludedNamespaces(options.excludeNamespaces);
   const parsed = await parseLockfileOffThread(rawText, fileName);
+  const allowUncheckedSources = options.allowUncheckedSources ?? false;
+  const coverage = localOnly ? void 0 : computeCoverage(parsed.dependencies, excludedNamespaces);
   const createdAt = now();
   const id = createScanId();
   const state = {
@@ -2267,13 +2354,17 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     withdrawnAdvisoriesFiltered: 0,
     lockfileIssues: [...parsed.issues]
   };
-  const warnings = [...parsed.warnings, ...parsed.issues.map((i) => i.message)];
+  const warnings = [
+    ...parsed.warnings,
+    ...parsed.issues.map((i) => i.message),
+    ...coverageWarning(coverage)
+  ];
   const queryableCount = localOnly ? 0 : parsed.dependencies.filter(
     (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludedNamespaces)
   ).length;
   let osvDone = localOnly;
   let metadataCompleted = 0;
-  const buildSnapshot = (status, completedAt) => ({
+  const buildSnapshot = (status, completedAt, incompleteReasons) => ({
     id,
     projectName: parsed.projectName,
     projectVersion: parsed.projectVersion,
@@ -2292,6 +2383,9 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
     lockfileIssues: state.lockfileIssues,
+    coverage,
+    incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : void 0,
+    allowUncheckedSources: allowUncheckedSources || void 0,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -2428,9 +2522,13 @@ async function runLockfileScan(rawText, fileName, options = {}) {
       `Metadata unavailable for ${finalStats.metadataUnavailable} registry ${finalStats.metadataUnavailable === 1 ? "package" : "packages"}.`
     );
   }
-  const isPartial = state.vulnerabilityQueryStatus !== "ok" || finalStats.metadataUnavailable > 0;
-  const finalStatus = isPartial ? "partial" : "complete";
-  const finalSnapshot = buildSnapshot(finalStatus, now());
+  const final = finalizeStatus(
+    state.vulnerabilityQueryStatus,
+    finalStats.metadataUnavailable,
+    coverage,
+    allowUncheckedSources
+  );
+  const finalSnapshot = buildSnapshot(final.status, now(), final.reasons);
   onUpdate?.(finalSnapshot, {
     phase: "complete",
     osvDone: true,
@@ -2516,6 +2614,7 @@ async function runGitHubAction(options) {
   const prodOnly = getBoolInput(env, "prod-only", false);
   const localOnly = getBoolInput(env, "local-only", false);
   const allowPartial = getBoolInput(env, "allow-partial", false);
+  const allowUncheckedSources = getBoolInput(env, "allow-unchecked-sources", false);
   const compareBase = getBoolInput(env, "compare-base", true);
   const writeSummary = getBoolInput(env, "write-summary", true);
   const generateSarif = getBoolInput(env, "generate-sarif", false);
@@ -2558,7 +2657,8 @@ async function runGitHubAction(options) {
     cache,
     fetchImpl: options?.fetchImpl,
     localOnly,
-    excludeNamespaces: excludeScopes
+    excludeNamespaces: excludeScopes,
+    allowUncheckedSources
   });
   let diff = null;
   let baseUnreadableReason;
@@ -2581,7 +2681,8 @@ async function runGitHubAction(options) {
           cache,
           fetchImpl: options?.fetchImpl,
           localOnly,
-          excludeNamespaces: excludeScopes
+          excludeNamespaces: excludeScopes,
+          allowUncheckedSources
         }
       );
       diff = compareSnapshots(baseline, current);
@@ -2629,7 +2730,14 @@ async function runGitHubAction(options) {
     );
     return 2;
   }
-  if (current.status === "partial" && !allowPartial) {
+  const reasons = current.incompleteReasons ?? (current.status === "partial" ? ["upstream"] : []);
+  if (reasons.includes("unchecked-sources") && current.coverage) {
+    log(
+      `::error::Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`
+    );
+    return 2;
+  }
+  if (reasons.includes("upstream") && !allowPartial) {
     log(
       "::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
     );

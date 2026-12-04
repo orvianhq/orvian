@@ -12,6 +12,55 @@ function makeResponse(body: unknown, status = 200): Response {
 }
 
 describe('Orvian CLI', () => {
+  it('exits 2 for packages from a registry mirror unless --allow-unchecked-sources is given (audit #2)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-mirror-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({
+          name: 'app',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: '4' } },
+            'node_modules/lodash': {
+              version: '4.17.20',
+              resolved: 'https://artifactory.example.com/api/npm/npm-remote/lodash/-/lodash-4.17.20.tgz',
+            },
+          },
+        }),
+      );
+      const neverFetch = vi.fn<typeof fetch>(async () => {
+        throw new Error('nothing should be queried');
+      });
+      const run = async (args: string[]) => {
+        let out = '';
+        let err = '';
+        const code = await runCli(args, {
+          stdout: (t) => (out += t),
+          stderr: (t) => (err += t),
+          cwd: tmpDir,
+          fetchImpl: neverFetch,
+        });
+        return { code, out, err };
+      };
+
+      const strict = await run(['scan', '--fail-on', 'low']);
+      expect(strict.code).toBe(2);
+      expect(strict.out).not.toMatch(/Status: complete/);
+      expect(strict.err).toMatch(/not checked/i);
+
+      const allowPartialOnly = await run(['scan', '--allow-partial']);
+      expect(allowPartialOnly.code).toBe(2);
+
+      const optedIn = await run(['scan', '--allow-unchecked-sources']);
+      expect(optedIn.code).toBe(0);
+      expect(optedIn.out).toMatch(/Not checked: +1 package/);
+      expect(neverFetch).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('exits 1 and lists lockfile source findings when a version disagrees with its tarball (audit #1)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-mismatch-'));
     try {

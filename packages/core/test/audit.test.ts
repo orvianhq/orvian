@@ -214,3 +214,72 @@ describe('audit #6 and #12: malformed or truncated OSV responses are never clean
     expect(r.warnings.join(' ')).toMatch(/pag/i);
   });
 });
+
+describe('audit #2: packages from mirrors and non-npm hosts are a coverage gap', () => {
+  const mirror = lockfile({
+    '': { dependencies: { lodash: '4', internal: '1', gitdep: '1', local: '1' } },
+    'node_modules/lodash': {
+      version: '4.17.20',
+      resolved: 'https://artifactory.example.com/api/npm/npm-remote/lodash/-/lodash-4.17.20.tgz',
+    },
+    'node_modules/gitdep': { version: '1.0.0', resolved: 'git+ssh://git@github.com/acme/gitdep.git#abc' },
+    'node_modules/internal': { version: '1.0.0', integrity: 'sha512-x' },
+    'node_modules/left-pad': {
+      version: '1.3.0',
+      resolved: 'https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz',
+    },
+  });
+  const okFetch = vi.fn<typeof fetch>(async (input, init) => {
+    if (String(input).includes('querybatch')) {
+      const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+      return jsonResponse({ results: body.queries.map(() => ({})) });
+    }
+    return jsonResponse({ name: 'left-pad', version: '1.3.0' });
+  });
+
+  it('reports unchecked packages by reason and marks the scan partial', async () => {
+    const snapshot = await runLockfileScan(mirror, 'package-lock.json', {
+      fetchImpl: okFetch,
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(snapshot.status).toBe('partial');
+    expect(snapshot.incompleteReasons).toEqual(['unchecked-sources']);
+    expect(snapshot.coverage).toMatchObject({
+      checked: 1,
+      notChecked: 3,
+      notCheckedByReason: { 'private-registry': 1, git: 1, 'no-resolved-url': 1 },
+    });
+    const table = formatScanTable(snapshot, false);
+    expect(table).not.toMatch(/Status: complete/);
+    expect(table).toMatch(/Not checked: +3 packages/);
+  });
+
+  it('keeps listing unchecked packages when the user opts in', async () => {
+    const snapshot = await runLockfileScan(mirror, 'package-lock.json', {
+      fetchImpl: okFetch,
+      cache: new RequestCache({ persistence: null }),
+      allowUncheckedSources: true,
+    });
+    expect(snapshot.status).toBe('complete');
+    expect(snapshot.incompleteReasons ?? []).toEqual([]);
+    expect(formatScanTable(snapshot, false)).toMatch(/Not checked: +3 packages.*accepted/);
+  });
+
+  it('does not count excluded scopes or local-only mode as a gap', async () => {
+    const onlyPublic = lockfile({
+      '': { dependencies: { '@internal/a': '1' } },
+      'node_modules/@internal/a': {
+        version: '1.0.0',
+        resolved: 'https://npm.internal.example/@internal/a/-/a-1.0.0.tgz',
+      },
+    });
+    const excluded = await runLockfileScan(onlyPublic, 'package-lock.json', {
+      fetchImpl: okFetch,
+      cache: new RequestCache({ persistence: null }),
+      excludeNamespaces: ['@internal'],
+    });
+    expect(excluded.status).toBe('complete');
+    const local = await runLockfileScan(mirror, 'package-lock.json', { localOnly: true });
+    expect(local.status).toBe('complete');
+  });
+});

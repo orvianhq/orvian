@@ -13,6 +13,7 @@ import { LockfileParseError } from '@orvian/core/lockfileParser';
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces } from '@orvian/core/security';
 import { normalizeStoredSnapshot } from '@orvian/core/storage';
+import { describeNotChecked } from '@orvian/core/coverage';
 import type { ScanSnapshot } from '@orvian/core/types';
 import {
   countNewAdvisoryThresholdBreaches,
@@ -61,6 +62,8 @@ Options:
   --local-only               Parse lockfile locally with zero external API requests
   --exclude-scope <scopes>   Comma-separated scopes/prefixes to skip externally (e.g. @internal)
   --allow-partial            Exit 0 instead of 2 if upstream APIs return partial/unavailable data
+  --allow-unchecked-sources  Accept packages that cannot be checked (registry mirrors, git,
+                             file, no resolved URL); they are still listed as not checked
   -h, --help                 Show this help text
   -v, --version              Show CLI version
 
@@ -68,7 +71,8 @@ Exit codes:
   0  Completed without exceeding failure thresholds
   1  Failure threshold exceeded (--fail-on or --fail-on-new), or the lockfile
      does not match what npm would install (lockfile source findings)
-  2  Invalid usage, unreadable lockfile, or incomplete scan (unless --allow-partial)
+  2  Invalid usage, unreadable lockfile, or incomplete scan (upstream failures unless
+     --allow-partial; unchecked packages unless --allow-unchecked-sources)
 `;
 
 function reportLockfileIssues(snapshot: ScanSnapshot, io: CliIo): boolean {
@@ -78,6 +82,23 @@ function reportLockfileIssues(snapshot: ScanSnapshot, io: CliIo): boolean {
     `Lockfile source findings: ${count}. The lockfile does not match what npm would install; see the report.\n`,
   );
   return true;
+}
+
+/**
+ * Returns an exit message when the scan is incomplete in a way the user has not accepted.
+ * --allow-partial only waives upstream API failures; unchecked sources need
+ * --allow-unchecked-sources (which is applied during the scan itself).
+ */
+function incompleteMessage(snapshot: ScanSnapshot, allowPartial: boolean): string | undefined {
+  if (snapshot.status !== 'partial') return undefined;
+  const reasons = snapshot.incompleteReasons ?? ['upstream'];
+  if (reasons.includes('unchecked-sources') && snapshot.coverage) {
+    return `Not checked: ${describeNotChecked(snapshot.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Re-run with --allow-unchecked-sources to accept this, or use --exclude-scope for packages that must never be sent.\n`;
+  }
+  if (reasons.includes('upstream') && !allowPartial) {
+    return 'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n';
+  }
+  return undefined;
 }
 
 interface ParsedArgs {
@@ -235,6 +256,7 @@ export async function runCli(
   const localOnly = parsed.flags['local-only'] === true;
   const prodOnly = parsed.flags['prod-only'] === true;
   const allowPartial = parsed.flags['allow-partial'] === true;
+  const allowUncheckedSources = parsed.flags['allow-unchecked-sources'] === true;
   const excludeScopes = normalizeExcludedNamespaces(
     typeof parsed.flags['exclude-scope'] === 'string' ? parsed.flags['exclude-scope'] : undefined,
   );
@@ -264,6 +286,7 @@ export async function runCli(
         fetchImpl: io.fetchImpl,
         localOnly,
         excludeNamespaces: excludeScopes,
+        allowUncheckedSources,
       });
 
       let rendered: string;
@@ -281,10 +304,9 @@ export async function runCli(
 
       if (reportLockfileIssues(snapshot, io)) return 1;
 
-      if (snapshot.status === 'partial' && !allowPartial) {
-        io.stderr(
-          'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n',
-        );
+      const scanIncomplete = incompleteMessage(snapshot, allowPartial);
+      if (scanIncomplete) {
+        io.stderr(scanIncomplete);
         return 2;
       }
 
@@ -306,6 +328,7 @@ export async function runCli(
         fetchImpl: io.fetchImpl,
         localOnly,
         excludeNamespaces: excludeScopes,
+        allowUncheckedSources,
       });
 
       const envelope: SnapshotEnvelope = {
@@ -317,10 +340,9 @@ export async function runCli(
 
       if (reportLockfileIssues(snapshot, io)) return 1;
 
-      if (snapshot.status === 'partial' && !allowPartial) {
-        io.stderr(
-          'Snapshot captured with partial or unavailable upstream data. Pass --allow-partial to accept exit code 0.\n',
-        );
+      const snapshotIncomplete = incompleteMessage(snapshot, allowPartial);
+      if (snapshotIncomplete) {
+        io.stderr(snapshotIncomplete);
         return 2;
       }
       return 0;
@@ -368,6 +390,7 @@ export async function runCli(
           fetchImpl: io.fetchImpl,
           localOnly,
           excludeNamespaces: excludeScopes,
+          allowUncheckedSources,
         });
       }
 
@@ -386,10 +409,9 @@ export async function runCli(
 
       if (reportLockfileIssues(current, io)) return 1;
 
-      if (current.status === 'partial' && !allowPartial) {
-        io.stderr(
-          'Comparison completed with partial or unavailable upstream data. Pass --allow-partial to ignore.\n',
-        );
+      const compareIncomplete = incompleteMessage(current, allowPartial);
+      if (compareIncomplete) {
+        io.stderr(compareIncomplete);
         return 2;
       }
 

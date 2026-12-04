@@ -37,6 +37,10 @@ orvian compare baseline.json --lockfile ./package-lock.json --fail-on-new high
 
 Run `orvian --help` for the full option list.
 
+## Packages that are not checked
+
+Packages from registry mirrors, private registries, git, local tarballs or without a `resolved` URL are not sent anywhere and are listed as `Not checked`. If any exist the scan is `partial` and exits `2`, unless you pass `--allow-unchecked-sources` (they remain listed as not checked).
+
 ## Network access
 
 Without `--local-only`, package names and versions are sent to `api.osv.dev` and `registry.npmjs.org`. No other origins are contacted and no account or API key is needed.
