@@ -16,7 +16,7 @@ Documentation: https://orvianlabs.dev/cli
 # Scan ./package-lock.json and print a terminal table
 orvian scan
 
-# Fail on high or critical production advisories
+# Fail on high or critical advisories in what npm ci --omit=dev installs
 orvian scan --lockfile ./package-lock.json --fail-on high --prod-only
 
 # Output JSON, Markdown or SARIF 2.1.0

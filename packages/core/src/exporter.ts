@@ -1,6 +1,7 @@
 import { BRAND } from './brand';
 import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { sanitizeText } from './security';
+import { dependencyScope } from './stats';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
 
 export interface ExportedJsonReport {
@@ -178,7 +179,7 @@ export function exportSnapshotToMarkdown(
   lines.push('## Summary');
   lines.push('');
   lines.push(
-    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`,
+    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`,
   );
   if (stats.localPackages) {
     lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
@@ -218,7 +219,9 @@ export function exportSnapshotToMarkdown(
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const v of snapshot.vulnerabilities) {
       const dep = depByKey.get(v.packageKey);
-      const scope = dep?.dev ? 'Dev' : 'Prod';
+      const scope = dep
+        ? { production: 'Prod', optional: 'Optional', development: 'Dev' }[dependencyScope(dep)]
+        : 'Unknown';
       const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(', ') : 'None listed';
       lines.push(
         `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`,
@@ -235,7 +238,7 @@ export function exportSnapshotToMarkdown(
     lines.push('');
     for (const d of deprecatedDeps) {
       const msg = snapshot.metadataByKey[d.key]?.deprecated ?? '';
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? 'dev' : 'prod'}): ${mdText(msg)}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${mdText(msg)}`);
     }
     lines.push('');
   }
@@ -254,7 +257,7 @@ export function exportSnapshotToMarkdown(
       const entries = Object.entries(scripts)
         .map(([k, val]) => `${k}: ${mdText(val)}`)
         .join(', ');
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? 'dev' : 'prod'}): ${entries}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${entries}`);
     }
     lines.push('');
   }
@@ -323,7 +326,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
 
     const dep = depByKey.get(vuln.packageKey);
     const pathNote = formatIntroPath(dep);
-    const scopeNote = dep?.dev ? 'development' : 'production';
+    const scopeNote = dep ? dependencyScope(dep) : 'unknown';
     const fixedNote =
       vuln.fixedVersions.length > 0
         ? ` Fixed in: ${vuln.fixedVersions.join(', ')}.`

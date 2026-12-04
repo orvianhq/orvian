@@ -5,7 +5,8 @@ import { parsePackageLock } from '../src/lockfileParser';
 import { fetchJsonWithRetry } from '../src/http';
 import { queryOsvVulnerabilities } from '../src/osvClient';
 import { runLockfileScan } from '../src/scanner';
-import { formatDiffTable, formatScanTable } from '../src/formatters';
+import { countThresholdBreaches, formatDiffTable, formatScanTable } from '../src/formatters';
+import { dependencyScope } from '../src/stats';
 import { compareSnapshots } from '../src/diffEngine';
 import { exportSnapshotToMarkdown, exportSnapshotToSarif } from '../src/exporter';
 
@@ -612,5 +613,57 @@ describe('audit #13: "fixed in" comes from the affected range containing the ins
   it('handles prerelease ordering', async () => {
     const ranges = [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '2.0.0-rc.2' }] }];
     expect(await fixedFor('2.0.0-rc.1', ranges)).toEqual(['2.0.0-rc.2']);
+  });
+});
+
+describe('audit #10: scope follows the lockfile dev / optional / devOptional flags', () => {
+  const reg = (name: string, extra: Record<string, unknown> = {}) => ({
+    version: '1.0.0',
+    resolved: `https://registry.npmjs.org/${name}/-/${name}-1.0.0.tgz`,
+    ...extra,
+  });
+  const text = lockfile({
+    '': { dependencies: { a: '1', o: '1' }, devDependencies: { d: '1' } },
+    'node_modules/a': reg('a'),
+    'node_modules/o': reg('o', { optional: true }),
+    'node_modules/d': reg('d', { dev: true }),
+    'node_modules/fsev': reg('fsev', { dev: true, optional: true }),
+    'node_modules/devopt': reg('devopt', { devOptional: true }),
+    // Required in production at one path, devOptional at another: production wins.
+    'node_modules/mixed': reg('mixed', { devOptional: true }),
+    'node_modules/a/node_modules/mixed': reg('mixed'),
+  });
+
+  it('classifies each package as the lockfile flags say', () => {
+    const scope = Object.fromEntries(
+      parsePackageLock(text).dependencies.map((d) => [d.name, dependencyScope(d)]),
+    );
+    expect(scope).toEqual({
+      a: 'production',
+      o: 'optional',
+      d: 'development',
+      fsev: 'development',
+      devopt: 'optional',
+      mixed: 'production',
+    });
+  });
+
+  it('does not count devOptional packages as production', async () => {
+    const snap = await runLockfileScan(text, 'package-lock.json', { localOnly: true });
+    expect(snap.stats.productionDependencies).toBe(2);
+    expect(snap.stats.optionalDependencies).toBe(2);
+    expect(snap.stats.devDependencies).toBe(2);
+    expect(formatScanTable(snap, false)).toMatch(/2 prod, 2 optional, 2 dev/);
+  });
+
+  it('still evaluates optional packages with --prod-only, since npm ci --omit=dev installs them', async () => {
+    const snap = await runLockfileScan(text, 'package-lock.json', { localOnly: true });
+    const vuln = (pkg: string) => ({
+      id: `GHSA-${pkg}`, aliases: [], packageKey: `${pkg}@1.0.0`, packageName: pkg, packageVersion: '1.0.0',
+      summary: 's', details: 'd', severity: 'high' as const, fixedVersions: [], references: [],
+      observedAt: 'now', source: 'OSV' as const, evidence: 'e',
+    });
+    snap.vulnerabilities = [vuln('devopt'), vuln('d')];
+    expect(countThresholdBreaches(snap, 'high', true)).toBe(1);
   });
 });

@@ -35,8 +35,12 @@ export interface DependencyRecord {
   /** Direct specifier from root package if direct */
   specifier?: string;
   direct: boolean;
+  /** Lockfile "dev": only needed for development */
   dev: boolean;
+  /** Lockfile "optional": only reachable through optional dependencies */
   optional: boolean;
+  /** Lockfile "devOptional": in the dev tree and the optional tree, not required in production */
+  devOptional?: boolean;
   peer: boolean;
   bundled: boolean;
   extraneous: boolean;
@@ -134,7 +138,10 @@ export interface ScanStats {
   localPackages?: number;
   directDependencies: number;
   transitiveDependencies: number;
+  /** Required in production (no dev, optional or devOptional flag) */
   productionDependencies: number;
+  /** Installed by npm ci --omit=dev but skipped by --omit=optional (optional or devOptional) */
+  optionalDependencies?: number;
   devDependencies: number;
   registryDependencies: number;
   privateRegistryDependencies: number;
