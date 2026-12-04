@@ -2444,24 +2444,46 @@ function validateSafeRelativePath(relPath) {
   }
   return cleaned;
 }
-function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
-  if (!SAFE_GIT_REF_RE.test(baseRef) || baseRef.startsWith("-") || baseRef.includes("..")) {
-    return null;
+function gitSucceeds(args, cwd) {
+  try {
+    execFileSync("git", args, { cwd, stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
   }
-  const candidates = [`origin/${baseRef}:${lockfileRelPath}`, `${baseRef}:${lockfileRelPath}`];
-  for (const spec of candidates) {
-    try {
-      return execFileSync("git", ["show", spec], {
-        cwd,
-        encoding: "utf8",
-        maxBuffer: 20 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "ignore"]
-      });
-    } catch {
-    }
-  }
-  return null;
 }
+function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
+  if (!baseRef) {
+    return { kind: "unreadable", reason: "GITHUB_BASE_REF is not set" };
+  }
+  if (!SAFE_GIT_REF_RE.test(baseRef) || baseRef.startsWith("-") || baseRef.includes("..")) {
+    return { kind: "unreadable", reason: `base ref "${baseRef}" is not a valid branch name` };
+  }
+  const ref = [`origin/${baseRef}`, baseRef].find(
+    (candidate) => gitSucceeds(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], cwd)
+  );
+  if (!ref) {
+    return { kind: "unreadable", reason: `base ref "${baseRef}" was not found in the checkout` };
+  }
+  if (!gitSucceeds(["cat-file", "-e", `${ref}:${lockfileRelPath}`], cwd)) {
+    return { kind: "absent", ref };
+  }
+  try {
+    const text = execFileSync("git", ["show", `${ref}:${lockfileRelPath}`], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 20 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    return { kind: "ok", text, ref };
+  } catch (err) {
+    return {
+      kind: "unreadable",
+      reason: `could not read ${ref}:${lockfileRelPath} (${err instanceof Error ? err.message.split("\n")[0] : "git error"})`
+    };
+  }
+}
+var EMPTY_LOCKFILE = JSON.stringify({ lockfileVersion: 3, packages: { "": {} } });
 async function appendOutput(filePath, key, value) {
   if (!filePath) return;
   await fs.appendFile(filePath, `${key}=${value}
@@ -2523,22 +2545,30 @@ async function runGitHubAction(options) {
     excludeNamespaces: excludeScopes
   });
   let diff = null;
+  let baseUnreadableReason;
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
-  if (compareBase && eventName === "pull_request" && baseRef) {
-    const baseRaw = readGitBaseLockfile(baseRef, relLockfile, cwd);
-    if (baseRaw) {
-      const baseline = await runLockfileScan(baseRaw, path.basename(relLockfile), {
-        cache,
-        fetchImpl: options?.fetchImpl,
-        localOnly,
-        excludeNamespaces: excludeScopes
-      });
-      diff = compareSnapshots(baseline, current);
+  if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
+    const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
+    if (base.kind === "unreadable") {
+      baseUnreadableReason = base.reason;
+      const message = `Could not compare against the base branch: ${base.reason}. The base lockfile must be readable for pull request comparisons; use actions/checkout with fetch-depth: 0.`;
+      log(failOnNewRaw === "none" ? `::warning::${message}` : `::error::${message}`);
     } else {
-      log(
-        `::notice::Base lockfile "${relLockfile}" could not be read from "${baseRef}". Running standalone scan (ensure actions/checkout uses fetch-depth: 0 for PR diffs).`
+      if (base.kind === "absent") {
+        log(`::notice::${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`);
+      }
+      const baseline = await runLockfileScan(
+        base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
+        path.basename(relLockfile),
+        {
+          cache,
+          fetchImpl: options?.fetchImpl,
+          localOnly,
+          excludeNamespaces: excludeScopes
+        }
       );
+      diff = compareSnapshots(baseline, current);
     }
   }
   const jsonContent = exportSnapshotToJson(current, diff);
@@ -2566,6 +2596,7 @@ async function runGitHubAction(options) {
   await appendOutput(ghOutput, "vulnerability-count", String(current.stats.totalVulnerabilities));
   await appendOutput(ghOutput, "new-advisory-count", String(diff?.summary.newAdvisories ?? 0));
   await appendOutput(ghOutput, "scan-status", current.status);
+  await appendOutput(ghOutput, "base-compared", diff ? "true" : "false");
   log(
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
   );
@@ -2575,6 +2606,12 @@ async function runGitHubAction(options) {
       `::error::Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what npm would install. See the job summary.`
     );
     return 1;
+  }
+  if (baseUnreadableReason && failOnNewRaw !== "none") {
+    log(
+      "::error::fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
+    );
+    return 2;
   }
   if (current.status === "partial" && !allowPartial) {
     log(

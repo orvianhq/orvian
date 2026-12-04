@@ -16,7 +16,7 @@ inputs:
     required: false
     default: 'none'
   fail-on-new:
-    description: 'Exit 1 if a newly introduced PR advisory meets or exceeds severity (critical, high, medium, low, none)'
+    description: 'Exit 1 if a newly introduced PR advisory meets or exceeds severity (critical, high, medium, low, none). Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read the action exits 2.'
     required: false
     default: 'none'
   prod-only:
@@ -36,7 +36,7 @@ inputs:
     required: false
     default: 'false'
   compare-base:
-    description: 'Compare against the base branch lockfile on pull_request events via git show'
+    description: 'Compare against the base branch lockfile on pull_request events via git show. Requires actions/checkout with fetch-depth: 0.'
     required: false
     default: 'true'
   write-summary:
@@ -73,6 +73,8 @@ outputs:
     description: 'Newly introduced advisories compared to base branch'
   scan-status:
     description: 'Final scan status (complete or partial)'
+  base-compared:
+    description: 'true if the pull request lockfile was compared against the base branch'
 
 runs:
   using: 'node24'

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,6 +6,123 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  async function gitRepo(files: Record<string, string>): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-git-'));
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: dir, stdio: 'ignore' });
+    git('init', '-q', '-b', 'feature');
+    for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(dir, name), content);
+    git('add', '-A');
+    git('commit', '-q', '-m', 'head');
+    return dir;
+  }
+
+  const vulnerableLock = JSON.stringify({
+    name: 'pr',
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { lodash: '4.17.20' } },
+      'node_modules/lodash': {
+        version: '4.17.20',
+        resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+      },
+    },
+  });
+
+  const osvWithHighAdvisory = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+    if (url.endsWith('/v1/querybatch')) {
+      const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+      return json({ results: body.queries.map(() => ({ vulns: [{ id: 'GHSA-test-high-0001' }] })) });
+    }
+    if (url.includes('/v1/vulns/')) {
+      return json({ id: 'GHSA-test-high-0001', summary: 'test', database_specific: { severity: 'HIGH' } });
+    }
+    return json({ name: 'lodash', version: '4.17.20' });
+  });
+
+  it('fails closed (exit 2) when fail-on-new is set and the base ref cannot be read (audit #4)', async () => {
+    const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
+    try {
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: dir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+          'INPUT_FAIL-ON-NEW': 'critical',
+        },
+      });
+      expect(code).toBe(2);
+      const text = logs.join('\n');
+      expect(text).toMatch(/::error::/);
+      expect(text).toMatch(/fetch-depth: 0/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('only warns when the base cannot be read and fail-on-new is none', async () => {
+    const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
+    try {
+      const logs: string[] = [];
+      const outputFile = path.join(dir, 'out.txt');
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: dir,
+          GITHUB_OUTPUT: outputFile,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+        },
+      });
+      expect(code).toBe(0);
+      expect(logs.join('\n')).toMatch(/::warning::.*fetch-depth: 0/);
+      expect(await fs.readFile(outputFile, 'utf8')).toContain('base-compared=false');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a lockfile missing on an existing base branch as entirely new', async () => {
+    const dir = await gitRepo({ 'README.md': 'base' });
+    try {
+      execFileSync('git', ['branch', '-q', 'main'], { cwd: dir });
+      await fs.writeFile(path.join(dir, 'package-lock.json'), vulnerableLock);
+      const outputFile = path.join(dir, 'out.txt');
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: () => {},
+        fetchImpl: osvWithHighAdvisory,
+        env: {
+          RUNNER_TEMP: dir,
+          GITHUB_OUTPUT: outputFile,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_COMPARE-BASE': 'true',
+          'INPUT_FAIL-ON-NEW': 'high',
+        },
+      });
+      expect(code).toBe(1);
+      const outputs = await fs.readFile(outputFile, 'utf8');
+      expect(outputs).toContain('base-compared=true');
+      expect(outputs).toContain('new-advisory-count=1');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('exits 1 on lockfile source findings and reports them in the summary (audit #1)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-mismatch-'));
     try {
