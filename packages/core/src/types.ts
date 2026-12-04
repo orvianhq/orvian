@@ -56,6 +56,28 @@ export interface DependencyRecord {
   versionCountForPackage: number;
   hasInstallScriptInLockfile?: boolean;
   licenseFromLockfile?: string;
+  /** Name/version written in the lockfile entry when it disagrees with the resolved tarball */
+  lockfileClaim?: { name: string; version: string };
+}
+
+export type LockfileIssueKind =
+  | 'tarball_version_mismatch'
+  | 'tarball_name_mismatch'
+  | 'unrecognized_registry_tarball'
+  | 'integrity_mismatch';
+
+/** A lockfile entry that does not agree with what npm would actually install. */
+export interface LockfileIssue {
+  kind: LockfileIssueKind;
+  /** Lockfile path of the entry, e.g. node_modules/lodash */
+  path: string;
+  /** Key of the dependency record as reported (based on the resolved tarball) */
+  packageKey: string;
+  /** What the lockfile entry claims */
+  claimed: string;
+  /** What the resolved URL or registry says */
+  actual: string;
+  message: string;
 }
 
 export interface PackageMetadata {
@@ -71,6 +93,8 @@ export interface PackageMetadata {
   /** Only installation lifecycle scripts declared by this exact resolved version */
   installScripts: Partial<Record<LifecycleScriptKey, string>>;
   license?: string;
+  /** dist.integrity published by the registry for this exact version */
+  registryIntegrity?: string;
   description?: string;
   homepage?: string;
   repository?: string;
@@ -147,6 +171,8 @@ export interface ScanSnapshot {
   vulnerabilities: VulnerabilityFinding[];
   vulnerabilityQueryStatus: VulnerabilityQueryStatus;
   withdrawnAdvisoriesFiltered: number;
+  /** Entries whose version, name or integrity disagree with the resolved tarball */
+  lockfileIssues?: LockfileIssue[];
   warnings: string[];
   stats: ScanStats;
 }

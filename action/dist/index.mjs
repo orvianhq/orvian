@@ -263,6 +263,7 @@ function normalizeStoredSnapshot(raw) {
     ...raw,
     dependencies: deps,
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
+    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues : [],
     stats: computeScanStats(
       deps,
       raw.metadataByKey ?? {},
@@ -722,6 +723,7 @@ function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new 
       status: snapshot.status,
       vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
       withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
+      lockfileIssues: snapshot.lockfileIssues ?? [],
       warnings: snapshot.warnings,
       stats: snapshot.stats
     },
@@ -773,6 +775,23 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   lines.push("");
   lines.push(`> ${REPORT_DISCLAIMER}`);
   lines.push("");
+  const lockfileIssues = snapshot.lockfileIssues ?? [];
+  if (lockfileIssues.length > 0) {
+    lines.push("## Lockfile Source Findings");
+    lines.push("");
+    lines.push(
+      "These lockfile entries do not agree with what npm would install. Review them before merging."
+    );
+    lines.push("");
+    lines.push("| Finding | Lockfile path | Lockfile says | Resolved / registry |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const issue of lockfileIssues) {
+      lines.push(
+        `| ${issue.kind} | \`${escapeMd(issue.path)}\` | \`${escapeMd(issue.claimed)}\` | \`${escapeMd(issue.actual)}\` |`
+      );
+    }
+    lines.push("");
+  }
   lines.push("## Summary");
   lines.push("");
   lines.push(
@@ -927,6 +946,24 @@ function exportSnapshotToSarif(snapshot) {
       }
     });
   }
+  for (const issue of snapshot.lockfileIssues ?? []) {
+    const ruleId = `orvian/${issue.kind}`;
+    if (!rulesById.has(ruleId)) {
+      rulesById.set(ruleId, {
+        id: ruleId,
+        name: issue.kind,
+        shortDescription: { text: "Lockfile entry does not match what npm would install" },
+        properties: { tags: ["security", "dependency", "lockfile"] }
+      });
+    }
+    results.push({
+      ruleId,
+      level: "error",
+      message: { text: issue.message },
+      locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
+      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual }
+    });
+  }
   const sarif = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -993,6 +1030,69 @@ function stripUrlCredentials(rawUrl) {
   } catch {
     return trimmed.slice(0, 300);
   }
+}
+function parseRegistryTarballUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return void 0;
+  }
+  const segments = [];
+  for (const raw of url.pathname.split("/")) {
+    if (!raw) continue;
+    try {
+      segments.push(decodeURIComponent(raw));
+    } catch {
+      return void 0;
+    }
+  }
+  const dash = segments.indexOf("-");
+  if (dash < 1 || dash !== segments.length - 2) return void 0;
+  const nameSegments = segments.slice(0, dash);
+  let name;
+  if (nameSegments.length === 1) {
+    name = nameSegments[0];
+  } else if (nameSegments.length === 2 && nameSegments[0].startsWith("@")) {
+    name = `${nameSegments[0]}/${nameSegments[1]}`;
+  } else {
+    return void 0;
+  }
+  const base = name.startsWith("@") ? name.slice(name.indexOf("/") + 1) : name;
+  const file = segments[dash + 1];
+  if (!base || !file.startsWith(`${base}-`) || !file.endsWith(".tgz")) return void 0;
+  const version = file.slice(base.length + 1, -".tgz".length);
+  if (!version || !isValidNpmPackageName(name) || !isValidPackageVersion(version)) return void 0;
+  return { name, version };
+}
+function parseIntegrity(value) {
+  const byAlgo = /* @__PURE__ */ new Map();
+  for (const part of value.trim().split(/\s+/)) {
+    const idx = part.indexOf("-");
+    if (idx <= 0) continue;
+    const algo = part.slice(0, idx).toLowerCase();
+    const hash = part.slice(idx + 1).split("?")[0];
+    if (!hash) continue;
+    let set = byAlgo.get(algo);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      byAlgo.set(algo, set);
+    }
+    set.add(hash);
+  }
+  return byAlgo;
+}
+function integrityConflicts(a, b) {
+  const left = parseIntegrity(a);
+  const right = parseIntegrity(b);
+  let compared = false;
+  for (const [algo, hashes] of left) {
+    const other = right.get(algo);
+    if (!other) continue;
+    compared = true;
+    for (const h of hashes) if (other.has(h)) return false;
+  }
+  return compared;
 }
 function normalizeExcludedNamespaces(raw) {
   if (!raw) return [];
@@ -1253,6 +1353,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
   const byKey = /* @__PURE__ */ new Map();
   const pathToKey = /* @__PURE__ */ new Map();
   const rawEntryByPath = /* @__PURE__ */ new Map();
+  const issues = [];
   let skippedInvalidEntries = 0;
   for (const [pkgPath, rawEntry] of packageEntries) {
     if (pkgPath === "") continue;
@@ -1266,15 +1367,42 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     if (!pathName && !explicitName && entry.link !== true) {
       continue;
     }
-    const actualName = explicitName ?? pathName ?? pkgPath;
-    const version = typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : entry.link === true ? "local" : "";
+    const claimedName = explicitName ?? pathName ?? pkgPath;
+    const claimedVersion = typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : entry.link === true ? "local" : "";
+    let actualName = claimedName;
+    let version = claimedVersion;
     if (!actualName) {
       skippedInvalidEntries++;
       continue;
     }
-    const sourceType = classifySourceType(pkgPath, entry);
-    const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
-    const aliasName = isAlias ? pathName : void 0;
+    let sourceType = classifySourceType(pkgPath, entry);
+    let pendingIssue;
+    if (sourceType === "registry" && typeof entry.resolved === "string") {
+      const tarball = parseRegistryTarballUrl(entry.resolved.trim());
+      const claimed = `${claimedName}@${claimedVersion || "(no version)"}`;
+      if (!tarball) {
+        sourceType = "unknown";
+        pendingIssue = {
+          kind: "unrecognized_registry_tarball",
+          path: pkgPath,
+          claimed,
+          actual: stripUrlCredentials(entry.resolved) ?? "",
+          message: `${pkgPath}: resolved URL is on a public registry but is not a recognisable tarball path, so the installed package cannot be identified. Not checked.`
+        };
+      } else if (tarball.name !== claimedName || tarball.version !== claimedVersion) {
+        const kind = tarball.name !== claimedName ? "tarball_name_mismatch" : "tarball_version_mismatch";
+        actualName = tarball.name;
+        version = tarball.version;
+        pendingIssue = {
+          kind,
+          path: pkgPath,
+          claimed,
+          actual: `${tarball.name}@${tarball.version}`,
+          message: `${pkgPath}: lockfile entry says ${claimed} but its resolved tarball is ${tarball.name}@${tarball.version}. npm installs the tarball; reporting ${tarball.name}@${tarball.version}.`
+        };
+      }
+    }
+    const aliasName = pathName && pathName !== actualName ? pathName : void 0;
     const directKey = aliasName ?? actualName;
     const direct = isDirectPath(pkgPath) && (directSpecifiers.has(directKey) || directSpecifiers.has(actualName));
     const specifier = direct ? directSpecifiers.get(directKey) ?? directSpecifiers.get(actualName) : void 0;
@@ -1282,6 +1410,8 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     const key = sourceType === "local" || sourceType === "file" || resolvedVersion === "unknown" ? `${actualName}@${resolvedVersion}#${pkgPath}` : `${actualName}@${resolvedVersion}`;
     pathToKey.set(pkgPath, key);
     rawEntryByPath.set(pkgPath, entry);
+    if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
+    const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: claimedName, version: claimedVersion } : void 0;
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
     const existing = byKey.get(key);
     if (existing) {
@@ -1321,7 +1451,8 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
         dependsOnKeys: [],
         versionCountForPackage: 1,
         hasInstallScriptInLockfile: entry.hasInstallScript === true,
-        licenseFromLockfile: extractLicenseString(entry.license)
+        licenseFromLockfile: extractLicenseString(entry.license),
+        ...lockfileClaim ? { lockfileClaim } : {}
       });
     }
   }
@@ -1384,6 +1515,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     fileName,
     dependencies,
     dependencyEdges,
+    issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings
   };
 }
@@ -1541,6 +1673,11 @@ var NPM_REGISTRY_BASE = "https://registry.npmjs.org/";
 var NPM_CONCURRENCY = 8;
 var NO_RESOLVED_URL_REASON = "No resolved URL in the lockfile, so the source registry cannot be verified. Not sent to OSV or npm (not checked).";
 var NPM_CACHE_TTL_MS = 6 * 60 * 60 * 1e3;
+function extractDistIntegrity(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const integrity = raw.integrity;
+  return typeof integrity === "string" && integrity.trim() ? integrity.trim().slice(0, 1024) : void 0;
+}
 function extractMaintainers(raw) {
   if (!Array.isArray(raw)) return [];
   const names = /* @__PURE__ */ new Set();
@@ -1683,6 +1820,7 @@ async function fetchNpmPackageMetadata(dependencies, options = {}) {
               publisher: extractPublisher(raw._npmUser),
               installScripts: extractInstallScripts(raw.scripts),
               license: extractLicenseString(raw.license) ?? dep.licenseFromLockfile,
+              registryIntegrity: extractDistIntegrity(raw.dist),
               description: typeof raw.description === "string" ? raw.description.trim().slice(0, 500) : void 0,
               homepage: sanitizeExternalUrl(raw.homepage),
               repository: extractRepositoryUrl(raw.repository),
@@ -2075,6 +2213,23 @@ async function parseLockfileOffThread(rawText, fileName) {
   }
   return parsePackageLock(rawText, fileName);
 }
+function appendIntegrityIssues(issues, warnings, dependencies, metadataByKey) {
+  for (const dep of dependencies) {
+    const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
+    if (!dep.integrity || !registryIntegrity) continue;
+    if (!integrityConflicts(dep.integrity, registryIntegrity)) continue;
+    const message = `${dep.paths[0] ?? dep.key}: lockfile integrity for ${dep.name}@${dep.resolvedVersion} does not match the integrity published by the npm registry.`;
+    issues.push({
+      kind: "integrity_mismatch",
+      path: dep.paths[0] ?? dep.key,
+      packageKey: dep.key,
+      claimed: dep.integrity.slice(0, 120),
+      actual: registryIntegrity.slice(0, 120),
+      message
+    });
+    warnings.push(message);
+  }
+}
 async function runLockfileScan(rawText, fileName, options = {}) {
   const {
     signal,
@@ -2093,9 +2248,10 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     metadataByKey: {},
     vulnerabilities: [],
     vulnerabilityQueryStatus: localOnly ? "skipped" : "pending",
-    withdrawnAdvisoriesFiltered: 0
+    withdrawnAdvisoriesFiltered: 0,
+    lockfileIssues: [...parsed.issues]
   };
-  const warnings = [...parsed.warnings];
+  const warnings = [...parsed.warnings, ...parsed.issues.map((i) => i.message)];
   const queryableCount = localOnly ? 0 : parsed.dependencies.filter(
     (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludedNamespaces)
   ).length;
@@ -2119,6 +2275,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     vulnerabilities: state.vulnerabilities,
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    lockfileIssues: state.lockfileIssues,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -2243,6 +2400,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     });
     return cancelledSnapshot;
   }
+  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.dependencies, state.metadataByKey);
   const finalStats = computeScanStats(
     parsed.dependencies,
     state.metadataByKey,
@@ -2411,6 +2569,13 @@ async function runGitHubAction(options) {
   log(
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
   );
+  const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
+  if (lockfileIssueCount > 0) {
+    log(
+      `::error::Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what npm would install. See the job summary.`
+    );
+    return 1;
+  }
   if (current.status === "partial" && !allowPartial) {
     log(
       "::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."

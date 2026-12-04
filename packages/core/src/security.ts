@@ -67,6 +67,82 @@ export function stripUrlCredentials(rawUrl: unknown): string | undefined {
   }
 }
 
+/**
+ * Parses a public npm registry tarball URL (`/<name>/-/<basename>-<version>.tgz`).
+ * Returns undefined when the path does not follow that layout.
+ */
+export function parseRegistryTarballUrl(
+  rawUrl: string,
+): { name: string; version: string } | undefined {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return undefined;
+  }
+  const segments: string[] = [];
+  for (const raw of url.pathname.split('/')) {
+    if (!raw) continue;
+    try {
+      segments.push(decodeURIComponent(raw));
+    } catch {
+      return undefined;
+    }
+  }
+  const dash = segments.indexOf('-');
+  if (dash < 1 || dash !== segments.length - 2) return undefined;
+  const nameSegments = segments.slice(0, dash);
+  let name: string;
+  if (nameSegments.length === 1) {
+    name = nameSegments[0]!;
+  } else if (nameSegments.length === 2 && nameSegments[0]!.startsWith('@')) {
+    name = `${nameSegments[0]}/${nameSegments[1]}`;
+  } else {
+    return undefined;
+  }
+  const base = name.startsWith('@') ? name.slice(name.indexOf('/') + 1) : name;
+  const file = segments[dash + 1]!;
+  if (!base || !file.startsWith(`${base}-`) || !file.endsWith('.tgz')) return undefined;
+  const version = file.slice(base.length + 1, -'.tgz'.length);
+  if (!version || !isValidNpmPackageName(name) || !isValidPackageVersion(version)) return undefined;
+  return { name, version };
+}
+
+function parseIntegrity(value: string): Map<string, Set<string>> {
+  const byAlgo = new Map<string, Set<string>>();
+  for (const part of value.trim().split(/\s+/)) {
+    const idx = part.indexOf('-');
+    if (idx <= 0) continue;
+    const algo = part.slice(0, idx).toLowerCase();
+    const hash = part.slice(idx + 1).split('?')[0]!;
+    if (!hash) continue;
+    let set = byAlgo.get(algo);
+    if (!set) {
+      set = new Set();
+      byAlgo.set(algo, set);
+    }
+    set.add(hash);
+  }
+  return byAlgo;
+}
+
+/**
+ * True when two SRI integrity strings share a hash algorithm but no hash value for it.
+ * Strings with no algorithm in common cannot be compared and are not a conflict.
+ */
+export function integrityConflicts(a: string, b: string): boolean {
+  const left = parseIntegrity(a);
+  const right = parseIntegrity(b);
+  let compared = false;
+  for (const [algo, hashes] of left) {
+    const other = right.get(algo);
+    if (!other) continue;
+    compared = true;
+    for (const h of hashes) if (other.has(h)) return false;
+  }
+  return compared;
+}
+
 export function normalizeExcludedNamespaces(raw: readonly string[] | string | undefined): string[] {
   if (!raw) return [];
   const items = typeof raw === 'string' ? raw.split(/[\s,]+/) : raw;

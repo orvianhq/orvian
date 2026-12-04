@@ -5,6 +5,45 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  it('exits 1 on lockfile source findings and reports them in the summary (audit #1)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-mismatch-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({
+          name: 'mismatch',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: '^4.17.0' } },
+            'node_modules/lodash': {
+              version: '4.17.21',
+              resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+            },
+          },
+        }),
+      );
+      const summaryFile = path.join(tmpDir, 'summary.md');
+      await fs.writeFile(summaryFile, '');
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: tmpDir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: tmpDir,
+          GITHUB_STEP_SUMMARY: summaryFile,
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'false',
+        },
+      });
+      expect(code).toBe(1);
+      expect(logs.join('\n')).toMatch(/::error::.*lockfile source finding/i);
+      expect(await fs.readFile(summaryFile, 'utf8')).toMatch(/## Lockfile Source Findings/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('treats empty optional inputs as unset, as the Actions runner passes them', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-empty-'));
     try {

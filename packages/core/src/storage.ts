@@ -76,6 +76,7 @@ export function normalizeStoredSnapshot(raw: ScanSnapshot): ScanSnapshot {
     ...raw,
     dependencies: deps,
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
+    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues : [],
     stats: computeScanStats(
       deps,
       raw.metadataByKey ?? {},

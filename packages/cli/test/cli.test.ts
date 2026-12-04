@@ -12,6 +12,48 @@ function makeResponse(body: unknown, status = 200): Response {
 }
 
 describe('Orvian CLI', () => {
+  it('exits 1 and lists lockfile source findings when a version disagrees with its tarball (audit #1)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-mismatch-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({
+          name: 'mismatch',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: '^4.17.0' } },
+            'node_modules/lodash': {
+              version: '4.17.21',
+              resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+            },
+          },
+        }),
+      );
+      let out = '';
+      let err = '';
+      const code = await runCli(['scan', '--local-only'], {
+        stdout: (t) => (out += t),
+        stderr: (t) => (err += t),
+        cwd: tmpDir,
+      });
+      expect(code).toBe(1);
+      expect(out).toMatch(/lockfile source findings \(1\)/i);
+      expect(out).toMatch(/says lodash@4\.17\.21 but its resolved tarball is lodash@4\.17\.20/);
+      expect(err).toMatch(/lockfile source finding/i);
+
+      let json = '';
+      await runCli(['scan', '--local-only', '--format', 'json'], {
+        stdout: (t) => (json += t),
+        stderr: () => {},
+        cwd: tmpDir,
+      });
+      const report = JSON.parse(json) as { dependencies: Array<{ name: string; resolvedVersion: string }> };
+      expect(report.dependencies.map((d) => `${d.name}@${d.resolvedVersion}`)).toEqual(['lodash@4.17.20']);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('prints help and version cleanly', async () => {
     let out = '';
     const codeHelp = await runCli(['--help'], {

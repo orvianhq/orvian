@@ -112,10 +112,22 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
     `Metadata:     ${stats.deprecatedCount} deprecated, ${stats.installScriptCount} install scripts (checked: ${stats.metadataChecked}, unavailable: ${stats.metadataUnavailable}, skipped: ${stats.metadataSkipped})`,
   );
 
-  if (snapshot.warnings.length > 0) {
+  const lockfileIssues = snapshot.lockfileIssues ?? [];
+  if (lockfileIssues.length > 0) {
+    lines.push('');
+    lines.push(`Lockfile source findings (${lockfileIssues.length}):`);
+    for (const issue of lockfileIssues) {
+      lines.push(`  - [${issue.kind}] ${issue.message}`);
+    }
+  }
+
+  const otherWarnings = snapshot.warnings.filter(
+    (w) => !lockfileIssues.some((i) => i.message === w),
+  );
+  if (otherWarnings.length > 0) {
     lines.push('');
     lines.push('Warnings:');
-    for (const w of snapshot.warnings) {
+    for (const w of otherWarnings) {
       lines.push(`  - ${w}`);
     }
   }

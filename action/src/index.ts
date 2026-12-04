@@ -198,6 +198,14 @@ export async function runGitHubAction(options?: {
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`,
   );
 
+  const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
+  if (lockfileIssueCount > 0) {
+    log(
+      `::error::Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? '' : 's'}: the lockfile does not match what npm would install. See the job summary.`,
+    );
+    return 1;
+  }
+
   if (current.status === 'partial' && !allowPartial) {
     log(
       '::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans.',
