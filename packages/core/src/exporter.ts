@@ -1,5 +1,6 @@
 import { BRAND } from './brand';
 import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import { sanitizeText } from './security';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
 
 export interface ExportedJsonReport {
@@ -98,8 +99,24 @@ export function exportSnapshotToJson(
   return JSON.stringify(payload, null, 2);
 }
 
-function escapeMd(text: string): string {
-  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+/**
+ * Untrusted text as inert Markdown: no control characters or line breaks, HTML
+ * metacharacters as entities, Markdown syntax backslash-escaped (safe inside table cells).
+ */
+function mdText(value: unknown): string {
+  return sanitizeText(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/[\\`*_{}[\]()#+!|~]/g, (ch) => `\\${ch}`);
+}
+
+const PLAIN_IDENTIFIER_RE = /^[A-Za-z0-9@/._~+:=^ -]*$/;
+
+/** Package names, versions and paths: code formatting when plain, escaped text otherwise. */
+function mdName(value: unknown): string {
+  const text = sanitizeText(value);
+  return PLAIN_IDENTIFIER_RE.test(text) && text.length > 0 ? `\`${text}\`` : mdText(text);
 }
 
 function formatIntroPath(dep: DependencyRecord | undefined): string {
@@ -119,11 +136,11 @@ export function exportSnapshotToMarkdown(
   const { stats } = snapshot;
   const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
 
-  lines.push(`# ${BRAND.name} Dependency Report: ${snapshot.projectName}`);
+  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(snapshot.projectName)}`);
   lines.push('');
-  lines.push(`- File: \`${snapshot.fileName}\` (lockfileVersion ${snapshot.lockfileVersion})`);
+  lines.push(`- File: ${mdName(snapshot.fileName)} (lockfileVersion ${snapshot.lockfileVersion})`);
   if (snapshot.sourceLabel) {
-    lines.push(`- Origin: ${snapshot.sourceLabel}`);
+    lines.push(`- Origin: ${mdText(snapshot.sourceLabel)}`);
   }
   if (snapshot.localOnly) {
     lines.push('- Mode: Local-only inventory (no external API queries performed)');
@@ -152,7 +169,7 @@ export function exportSnapshotToMarkdown(
     lines.push('| --- | --- | --- | --- |');
     for (const issue of lockfileIssues) {
       lines.push(
-        `| ${issue.kind} | \`${escapeMd(issue.path)}\` | \`${escapeMd(issue.claimed)}\` | \`${escapeMd(issue.actual)}\` |`,
+        `| ${issue.kind} | ${mdName(issue.path)} | ${mdName(issue.claimed)} | ${mdName(issue.actual)} |`,
       );
     }
     lines.push('');
@@ -178,7 +195,7 @@ export function exportSnapshotToMarkdown(
     lines.push('## Warnings');
     lines.push('');
     for (const w of mdWarnings) {
-      lines.push(`- ${w}`);
+      lines.push(`- ${mdText(w)}`);
     }
     lines.push('');
   }
@@ -201,7 +218,7 @@ export function exportSnapshotToMarkdown(
       const scope = dep?.dev ? 'Dev' : 'Prod';
       const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(', ') : 'None listed';
       lines.push(
-        `| ${v.severity.toUpperCase()} | ${scope} | ${escapeMd(v.id)} | \`${escapeMd(v.packageName)}\` | \`${escapeMd(v.packageVersion)}\` | \`${escapeMd(formatIntroPath(dep))}\` | ${escapeMd(fixed)} | ${escapeMd(v.summary)} |`,
+        `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`,
       );
     }
   }
@@ -215,7 +232,7 @@ export function exportSnapshotToMarkdown(
     lines.push('');
     for (const d of deprecatedDeps) {
       const msg = snapshot.metadataByKey[d.key]?.deprecated ?? '';
-      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? 'dev' : 'prod'}): ${msg}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? 'dev' : 'prod'}): ${mdText(msg)}`);
     }
     lines.push('');
   }
@@ -232,9 +249,9 @@ export function exportSnapshotToMarkdown(
     for (const d of scriptDeps) {
       const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
       const entries = Object.entries(scripts)
-        .map(([k, val]) => `${k}=\`${val}\``)
+        .map(([k, val]) => `${k}: ${mdText(val)}`)
         .join(', ');
-      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? 'dev' : 'prod'}): ${entries}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? 'dev' : 'prod'}): ${entries}`);
     }
     lines.push('');
   }
@@ -261,7 +278,7 @@ export function exportSnapshotToMarkdown(
       lines.push('| --- | --- | --- | --- | --- | --- | --- |');
       for (const c of allChanges) {
         lines.push(
-          `| ${c.kind} | \`${escapeMd(c.packageName)}\` | \`${escapeMd(c.relevantVersion)}\` | ${escapeMd(c.previousValue)} | ${escapeMd(c.currentValue)} | ${escapeMd(c.source)} | ${escapeMd(c.explanation)} |`,
+          `| ${c.kind} | ${mdName(c.packageName)} | ${mdName(c.relevantVersion)} | ${mdText(c.previousValue)} | ${mdText(c.currentValue)} | ${mdText(c.source)} | ${mdText(c.explanation)} |`,
         );
       }
     }
@@ -371,5 +388,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
     ],
   };
 
-  return JSON.stringify(sarif, null, 2);
+  // SARIF viewers display these strings; neutralise control sequences from untrusted data.
+  return JSON.stringify(sarif, (_key, value: unknown) =>
+    typeof value === 'string' ? sanitizeText(value) : value, 2);
 }
