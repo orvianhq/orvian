@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RequestCache } from '../src/cache';
 import { parsePackageLock } from '../src/lockfileParser';
+import { queryOsvVulnerabilities } from '../src/osvClient';
 import { runLockfileScan } from '../src/scanner';
 import { formatScanTable } from '../src/formatters';
 
@@ -154,5 +155,62 @@ describe('audit #1: lockfile version must agree with the resolved tarball and in
     const path = await import('node:path');
     const real = await fs.readFile(path.resolve(__dirname, '../../../package-lock.json'), 'utf8');
     expect(parsePackageLock(real).issues).toEqual([]);
+  });
+});
+
+describe('audit #6 and #12: malformed or truncated OSV responses are never clean', () => {
+  const text = lockfile({
+    '': { dependencies: { lodash: '4', minimist: '0' } },
+    'node_modules/lodash': {
+      version: '4.17.20',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+    },
+    'node_modules/minimist': {
+      version: '0.0.8',
+      resolved: 'https://registry.npmjs.org/minimist/-/minimist-0.0.8.tgz',
+    },
+  });
+  const deps = parsePackageLock(text).dependencies;
+  const osvReturning = (body: unknown) =>
+    vi.fn<typeof fetch>(async () => jsonResponse(body));
+
+  it.each([
+    ['fewer results than queries', { results: [] }],
+    ['results missing entirely', {}],
+    ['non-object result entries', { results: ['x', null] }],
+    ['results not an array', { results: { 0: {} } }],
+  ])('marks the OSV result partial for %s', async (_label, body) => {
+    const r = await queryOsvVulnerabilities(deps, {
+      fetchImpl: osvReturning(body),
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(r.status).not.toBe('ok');
+    expect(r.warnings.join(' ')).toMatch(/osv/i);
+  });
+
+  it('marks the scan partial when OSV returns a truncated batch', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+      String(input).includes('querybatch')
+        ? jsonResponse({ results: [{}] })
+        : jsonResponse({ name: 'x', version: '1.0.0' }),
+    );
+    const snapshot = await runLockfileScan(text, 'package-lock.json', {
+      fetchImpl,
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(snapshot.status).toBe('partial');
+    expect(snapshot.vulnerabilityQueryStatus).not.toBe('ok');
+  });
+
+  it('marks the OSV result partial when pagination does not finish', async () => {
+    const endless = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ results: deps.map(() => ({ vulns: [], next_page_token: 'more' })) }),
+    );
+    const r = await queryOsvVulnerabilities(deps, {
+      fetchImpl: endless,
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(r.status).toBe('partial');
+    expect(r.warnings.join(' ')).toMatch(/pag/i);
   });
 });
