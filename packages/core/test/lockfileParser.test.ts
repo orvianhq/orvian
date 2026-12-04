@@ -233,6 +233,45 @@ describe('security and GitHub import helpers', () => {
     );
   });
 
+  it('strips query, fragment and userinfo credentials from relative and non-standard resolved values', () => {
+    const cases: Array<[string, string]> = [
+      ['packages/foo?token=abc', 'packages/foo'],
+      ['../vendor/pkg.tgz?token=abc#frag', '../vendor/pkg.tgz'],
+      ['vendor/pkg-1.0.0.tgz#_authToken=abc', 'vendor/pkg-1.0.0.tgz'],
+      ['file:../vendor/pkg.tgz?token=abc', 'file:../vendor/pkg.tgz'],
+      ['//npm.corp/pkg.tgz?_authToken=abc', '//npm.corp/pkg.tgz'],
+      ['//alice:secret@npm.corp/pkg.tgz', '//npm.corp/pkg.tgz'],
+      ['alice:secret@npm.corp/pkg.tgz?token=x', 'npm.corp/pkg.tgz'],
+      ['x-access-token:ghs_abc@github.com:org/repo.git', 'github.com:org/repo.git'],
+      ['git@github.com:org/repo.git?token=abc', 'git@github.com:org/repo.git'],
+      ['github:org/repo?token=abc', 'github:org/repo'],
+    ];
+    for (const [input, expected] of cases) {
+      const out = stripUrlCredentials(input);
+      expect(out, input).toBe(expected);
+      expect(out, input).not.toMatch(/token|secret|ghs_/);
+    }
+    // Values that only look unusual keep their meaning.
+    expect(stripUrlCredentials('npm:@scope/pkg')).toBe('npm:@scope/pkg');
+    expect(stripUrlCredentials('vendor/foo@1.0.0/pkg.tgz')).toBe('vendor/foo@1.0.0/pkg.tgz');
+  });
+
+  it('does not keep a query token from a relative resolved value in parsed dependencies', () => {
+    const parsed = parsePackageLock(
+      JSON.stringify({
+        name: 'app',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { local: 'file:vendor/local.tgz' } },
+          'node_modules/local': { version: '1.0.0', resolved: 'vendor/local.tgz?token=s3cr3t' },
+        },
+      }),
+    );
+    const dep = parsed.dependencies.find((d) => d.name === 'local');
+    expect(dep?.resolvedUrl).toBe('vendor/local.tgz');
+    expect(JSON.stringify(parsed)).not.toContain('s3cr3t');
+  });
+
   it('matches excluded namespaces accurately', () => {
     expect(matchesExcludedNamespace('@internal/auth', ['@internal'])).toBe(true);
     expect(matchesExcludedNamespace('@internal-other/auth', ['@internal'])).toBe(false);
