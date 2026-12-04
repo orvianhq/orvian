@@ -44,11 +44,11 @@ inputs:
     required: false
     default: 'true'
   allowed-sources:
-    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list fails the action (exit 1). Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, local and missing resolved sources are never in this list.'
+    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list, or a newly added dependency resolved from such a host, fails the action (exit 1), also with allow-unchecked-sources. Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, file: and missing resolved sources are never in this list; new workspace links are not checked.'
     required: false
     default: 'registry.npmjs.org'
   fail-on-source-change:
-    description: 'Exit 1 when a pull request changes a resolved source to a host not in allowed-sources. Set to false to only warn.'
+    description: 'Exit 1 when a pull request changes a resolved source to, or adds a dependency from, a host not in allowed-sources. Set to false to only warn.'
     required: false
     default: 'true'
   compare-base:

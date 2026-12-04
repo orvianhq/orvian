@@ -2910,14 +2910,15 @@ function evaluateSourceGate(diff, current, allowedSources) {
   for (const change of diff.dependencyChanges) {
     if (change.kind === "integrity_changed") {
       integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
-    } else if (change.kind === "source_changed") {
+    } else if (change.kind === "source_changed" || change.kind === "dependency_added") {
+      const added = change.kind === "dependency_added";
       const sources = new Set(
-        current.dependencies.filter((d) => d.name === change.packageName).map(dependencySource)
+        current.dependencies.filter((d) => d.name === change.packageName && !(added && d.sourceType === "local")).map(dependencySource)
       );
       const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
       if (disallowed.length > 0) {
         disallowedSources.push(
-          `${change.packageName} (${change.previousValue} -> ${disallowed.join(", ")})`
+          added ? `${change.packageName} (new: ${disallowed.join(", ")})` : `${change.packageName} (${change.previousValue} -> ${disallowed.join(", ")})`
         );
       }
     }
@@ -3120,7 +3121,7 @@ async function runGitHubActionUnchecked(options, log) {
       command(
         failOnSourceChange ? "error" : "warning",
         sanitizeText(
-          `Resolved source changed to a source not in allowed-sources (${[...allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? " Set fail-on-source-change: false to only warn." : ""}`
+          `Changed or newly added dependencies resolve from a source not in allowed-sources (${[...allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? " Set fail-on-source-change: false to only warn." : ""}`
         )
       );
     }

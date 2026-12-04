@@ -89,9 +89,12 @@ jobs:
 **Source and integrity changes fail pull requests by default.** When the base branch is compared, the action exits `1` if:
 
 - a package keeps its version but its `integrity` changes. A published npm version cannot change, so the lockfile now points at different content. Set `fail-on-integrity-change: 'false'` to only warn.
-- a package's resolved source changes to a host not in `allowed-sources` (default `registry.npmjs.org`). If you install through a registry mirror, add its host, for example `allowed-sources: registry.npmjs.org,npm.example.com`. Git, local and missing `resolved` sources cannot be listed. Set `fail-on-source-change: 'false'` to only warn.
+- a package's resolved source changes to a host not in `allowed-sources` (default `registry.npmjs.org`), or
+- a dependency added in the pull request resolves from a host not in `allowed-sources`. This applies even with `allow-unchecked-sources: 'true'`. If the base branch has no lockfile, every dependency counts as added.
 
-These checks only compare the pull request with its base branch. They do not apply to packages that are new in the pull request, and they say nothing about whether the content at an allowed host is safe.
+If you install through a registry mirror, add its host, for example `allowed-sources: registry.npmjs.org,npm.example.com`. Git, `file:` tarball and missing `resolved` sources have no host to list, so they fail these two checks. New workspace links are code in the repository itself and are not checked. Set `fail-on-source-change: 'false'` to only warn about both.
+
+These checks only run when the pull request is compared with its base branch. They say nothing about whether the content at an allowed host is safe.
 
 The action needs no token. It reads the lockfile from the workspace, on `pull_request` events reads the base branch lockfile with `git show`, writes a Markdown job summary and optional JSON/SARIF files. All inputs and outputs are documented in [`action.yml`](action.yml).
 
