@@ -152,7 +152,10 @@ interface SourceGateResult {
   disallowedSources: string[];
 }
 
-/** Integrity changes at the same version, and source changes to sources not in allowed-sources. */
+/**
+ * Integrity changes at the same version, and changed or newly added dependencies that
+ * resolve from a source not in allowed-sources.
+ */
 function evaluateSourceGate(
   diff: SnapshotDiff,
   current: ScanSnapshot,
@@ -163,14 +166,20 @@ function evaluateSourceGate(
   for (const change of diff.dependencyChanges) {
     if (change.kind === 'integrity_changed') {
       integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
-    } else if (change.kind === 'source_changed') {
+    } else if (change.kind === 'source_changed' || change.kind === 'dependency_added') {
+      const added = change.kind === 'dependency_added';
+      // Workspace links point at code in the repository itself, not at a download source.
       const sources = new Set(
-        current.dependencies.filter((d) => d.name === change.packageName).map(dependencySource),
+        current.dependencies
+          .filter((d) => d.name === change.packageName && !(added && d.sourceType === 'local'))
+          .map(dependencySource),
       );
       const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
       if (disallowed.length > 0) {
         disallowedSources.push(
-          `${change.packageName} (${change.previousValue} -> ${disallowed.join(', ')})`,
+          added
+            ? `${change.packageName} (new: ${disallowed.join(', ')})`
+            : `${change.packageName} (${change.previousValue} -> ${disallowed.join(', ')})`,
         );
       }
     }
@@ -409,7 +418,7 @@ async function runGitHubActionUnchecked(
       command(
         failOnSourceChange ? 'error' : 'warning',
         sanitizeText(
-          `Resolved source changed to a source not in allowed-sources (${[...allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? ' Set fail-on-source-change: false to only warn.' : ''}`,
+          `Changed or newly added dependencies resolve from a source not in allowed-sources (${[...allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? ' Set fail-on-source-change: false to only warn.' : ''}`,
         ),
       );
     }
