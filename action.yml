@@ -40,7 +40,7 @@ inputs:
     required: false
     default: 'false'
   fail-on-integrity-change:
-    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes compared with the base branch (a published npm version cannot change, so the lockfile points at different content). Set to false to only warn.'
+    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes, is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn.'
     required: false
     default: 'true'
   allowed-sources:
