@@ -57,20 +57,27 @@ function isPublicNpmRegistryUrl(rawUrl) {
     return false;
   }
 }
+var URL_WITH_AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+var PROTOCOL_RELATIVE_USERINFO_RE = /^\/\/[^/?#]*@/;
+var LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
 function stripUrlCredentials(rawUrl) {
   if (typeof rawUrl !== "string") return void 0;
   const trimmed = rawUrl.trim();
   if (!trimmed) return void 0;
-  try {
-    const parsed = new URL(trimmed);
-    parsed.username = "";
-    parsed.password = "";
-    parsed.search = "";
-    parsed.hash = "";
-    return parsed.toString();
-  } catch {
-    return trimmed.slice(0, 300);
+  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.username = "";
+      parsed.password = "";
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.toString();
+    } catch {
+    }
   }
+  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
+  const cleaned = withoutQuery.replace(PROTOCOL_RELATIVE_USERINFO_RE, "//").replace(LEADING_USERINFO_RE, "").replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
+  return cleaned.slice(0, 300) || void 0;
 }
 function parseRegistryTarballUrl(rawUrl) {
   let url;
