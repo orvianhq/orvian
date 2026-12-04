@@ -1,6 +1,5 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { BRAND } from '@orvian/core/brand';
 import { RequestCache } from '@orvian/core/cache';
 import { compareSnapshots } from '@orvian/core/diffEngine';
@@ -466,16 +465,4 @@ export async function runCli(
     }
     return 2;
   }
-}
-
-// Execute when invoked directly as a CLI binary
-const isMain =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-
-if (isMain) {
-  runCli(process.argv.slice(2)).then((code) => {
-    process.exitCode = code;
-  });
 }

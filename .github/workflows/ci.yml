@@ -57,10 +57,40 @@ jobs:
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          EXPECTED_VERSION="$(node -p "require('./packages/cli/package.json').version")"
           TARBALL="$(cd packages/cli && npm pack --pack-destination "$TMP_DIR" | tail -n 1)"
-          npm install --ignore-scripts --prefix "$TMP_DIR/install" "$TMP_DIR/$TARBALL"
-          "$TMP_DIR/install/node_modules/.bin/orvian" --version
-          "$TMP_DIR/install/node_modules/.bin/orvian" scan --lockfile ./package-lock.json --local-only
+          npm install --ignore-scripts --offline --no-audit --no-fund --prefix "$TMP_DIR/install" "$TMP_DIR/$TARBALL"
+          BIN="$TMP_DIR/install/node_modules/.bin/orvian"
+          test -L "$BIN"
+
+          VERSION_OUT="$("$BIN" --version)"
+          test "$VERSION_OUT" = "orvian ${EXPECTED_VERSION}"
+
+          HELP_OUT="$("$BIN" --help)"
+          grep -Fq "Orvian CLI (${EXPECTED_VERSION})" <<< "$HELP_OUT"
+          grep -Fq "orvian scan" <<< "$HELP_OUT"
+
+          SCAN_OUT="$("$BIN" scan --lockfile ./package-lock.json --local-only)"
+          grep -Fq "local-only inventory" <<< "$SCAN_OUT"
+
+          set +e
+          INVALID_ERR="$("$BIN" nonexistent-command 2>&1 >/dev/null)"
+          INVALID_RC=$?
+          MISSING_ERR="$("$BIN" scan --lockfile "$TMP_DIR/missing-lockfile.json" --local-only 2>&1 >/dev/null)"
+          MISSING_RC=$?
+          cat > "$TMP_DIR/mismatch-lockfile.json" <<'EOF'
+          {"name":"mismatch","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.0"}},"node_modules/lodash":{"version":"4.17.21","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}
+          EOF
+          MISMATCH_ERR="$("$BIN" scan --lockfile "$TMP_DIR/mismatch-lockfile.json" --local-only 2>&1 >/dev/null)"
+          MISMATCH_RC=$?
+          set -e
+
+          test "$INVALID_RC" -eq 2
+          grep -Fq "Unknown command" <<< "$INVALID_ERR"
+          test "$MISSING_RC" -eq 2
+          grep -Fq "Could not read lockfile" <<< "$MISSING_ERR"
+          test "$MISMATCH_RC" -eq 1
+          grep -Fq "Lockfile source findings" <<< "$MISMATCH_ERR"
 
       - name: Run GitHub Action bundle (local-only)
         env:
