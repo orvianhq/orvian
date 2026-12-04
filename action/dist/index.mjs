@@ -408,7 +408,12 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
   let metadataChecked = 0;
   let metadataUnavailable = 0;
   let metadataSkipped = 0;
+  let localPackages = 0;
   for (const dep of dependencies) {
+    if (dep.sourceType === "local") {
+      localPackages++;
+      continue;
+    }
     if (dep.direct) directDependencies++;
     else transitiveDependencies++;
     if (dep.dev) devDependencies++;
@@ -459,7 +464,8 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     vulnerableKeys.add(vuln.packageKey);
   }
   return {
-    totalDependencies: dependencies.length,
+    totalDependencies: dependencies.length - localPackages,
+    localPackages,
     directDependencies,
     transitiveDependencies,
     productionDependencies,
@@ -1066,6 +1072,9 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   lines.push(
     `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`
   );
+  if (stats.localPackages) {
+    lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
+  }
   lines.push(
     `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`
   );
@@ -1315,9 +1324,10 @@ function collectDirectSpecifiers(rootEntry) {
   }
   return map;
 }
-function collectDeclaredChildNames(entry) {
+function collectDeclaredChildNames(entry, includeDev = false) {
   const names = /* @__PURE__ */ new Set();
   const sections = [entry.dependencies, entry.optionalDependencies, entry.peerDependencies];
+  if (includeDev) sections.push(entry.devDependencies);
   for (const section of sections) {
     if (!section || typeof section !== "object" || Array.isArray(section)) continue;
     for (const key of Object.keys(section)) {
@@ -1544,27 +1554,48 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? "entry" : "entries"} in lockfile.`
     );
   }
+  const folderPaths = [
+    "",
+    ...Array.from(rawEntryByPath.keys()).filter((p) => !p.includes("node_modules/"))
+  ];
+  for (const folder of folderPaths) {
+    const folderEntry = folder === "" ? rootPkg : rawEntryByPath.get(folder);
+    for (const [depName, spec] of collectDirectSpecifiers(folderEntry)) {
+      const depKey = resolveChildPath(folder, depName, pathToKey);
+      const record = depKey ? byKey.get(depKey) : void 0;
+      if (!record || record.sourceType === "local") continue;
+      record.direct = true;
+      record.specifier ??= spec;
+    }
+  }
   const adjacency = /* @__PURE__ */ new Map();
   const edgeSeen = /* @__PURE__ */ new Set();
   const dependencyEdges = [];
+  const addEdge = (parentKey, childKey) => {
+    if (childKey === parentKey) return;
+    let set = adjacency.get(parentKey);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      adjacency.set(parentKey, set);
+    }
+    set.add(childKey);
+    const edgeId = `${parentKey}=>${childKey}`;
+    if (!edgeSeen.has(edgeId)) {
+      edgeSeen.add(edgeId);
+      dependencyEdges.push({ from: parentKey, to: childKey });
+    }
+  };
   for (const [pkgPath, entry] of rawEntryByPath) {
     const parentKey = pathToKey.get(pkgPath);
     if (!parentKey) continue;
-    const declaredChildren = collectDeclaredChildNames(entry);
-    for (const childName of declaredChildren) {
+    if (entry.link === true && typeof entry.resolved === "string") {
+      const targetKey = pathToKey.get(entry.resolved.trim());
+      if (targetKey) addEdge(parentKey, targetKey);
+    }
+    const isFolder = !pkgPath.includes("node_modules/");
+    for (const childName of collectDeclaredChildNames(entry, isFolder)) {
       const childKey = resolveChildPath(pkgPath, childName, pathToKey);
-      if (!childKey || childKey === parentKey) continue;
-      let set = adjacency.get(parentKey);
-      if (!set) {
-        set = /* @__PURE__ */ new Set();
-        adjacency.set(parentKey, set);
-      }
-      set.add(childKey);
-      const edgeId = `${parentKey}=>${childKey}`;
-      if (!edgeSeen.has(edgeId)) {
-        edgeSeen.add(edgeId);
-        dependencyEdges.push({ from: parentKey, to: childKey });
-      }
+      if (childKey) addEdge(parentKey, childKey);
     }
   }
   const versionsByName = /* @__PURE__ */ new Map();

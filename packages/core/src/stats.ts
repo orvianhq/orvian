@@ -26,8 +26,14 @@ export function computeScanStats(
   let metadataChecked = 0;
   let metadataUnavailable = 0;
   let metadataSkipped = 0;
+  let localPackages = 0;
 
   for (const dep of dependencies) {
+    // Workspace folders and links are the project itself, not dependencies.
+    if (dep.sourceType === 'local') {
+      localPackages++;
+      continue;
+    }
     if (dep.direct) directDependencies++;
     else transitiveDependencies++;
 
@@ -85,7 +91,8 @@ export function computeScanStats(
   }
 
   return {
-    totalDependencies: dependencies.length,
+    totalDependencies: dependencies.length - localPackages,
+    localPackages,
     directDependencies,
     transitiveDependencies,
     productionDependencies,

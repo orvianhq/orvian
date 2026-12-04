@@ -132,9 +132,11 @@ function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map
   return map;
 }
 
-function collectDeclaredChildNames(entry: RawLockfilePackage): string[] {
+function collectDeclaredChildNames(entry: RawLockfilePackage, includeDev = false): string[] {
   const names = new Set<string>();
   const sections = [entry.dependencies, entry.optionalDependencies, entry.peerDependencies];
+  // devDependencies are installed only for the root and for workspace / local folders.
+  if (includeDev) sections.push(entry.devDependencies);
   for (const section of sections) {
     if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
     for (const key of Object.keys(section as Record<string, unknown>)) {
@@ -441,32 +443,56 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     );
   }
 
+  // Direct dependencies of the root and of every workspace / local folder, resolved with
+  // npm's lookup rules (nested node_modules first, then hoisted).
+  const folderPaths = [
+    '',
+    ...Array.from(rawEntryByPath.keys()).filter((p) => !p.includes('node_modules/')),
+  ];
+  for (const folder of folderPaths) {
+    const folderEntry = folder === '' ? rootPkg : rawEntryByPath.get(folder);
+    for (const [depName, spec] of collectDirectSpecifiers(folderEntry)) {
+      const depKey = resolveChildPath(folder, depName, pathToKey);
+      const record = depKey ? byKey.get(depKey) : undefined;
+      if (!record || record.sourceType === 'local') continue;
+      record.direct = true;
+      record.specifier ??= spec;
+    }
+  }
+
   // Derive directed dependency edges from each package's declared dependencies
   const adjacency = new Map<string, Set<string>>();
   const edgeSeen = new Set<string>();
   const dependencyEdges: DependencyEdge[] = [];
+  const addEdge = (parentKey: string, childKey: string) => {
+    if (childKey === parentKey) return;
+    let set = adjacency.get(parentKey);
+    if (!set) {
+      set = new Set();
+      adjacency.set(parentKey, set);
+    }
+    set.add(childKey);
+    const edgeId = `${parentKey}=>${childKey}`;
+    if (!edgeSeen.has(edgeId)) {
+      edgeSeen.add(edgeId);
+      dependencyEdges.push({ from: parentKey, to: childKey });
+    }
+  };
 
   for (const [pkgPath, entry] of rawEntryByPath) {
     const parentKey = pathToKey.get(pkgPath);
     if (!parentKey) continue;
 
-    const declaredChildren = collectDeclaredChildNames(entry);
-    for (const childName of declaredChildren) {
+    // A workspace link points at its folder entry.
+    if (entry.link === true && typeof entry.resolved === 'string') {
+      const targetKey = pathToKey.get(entry.resolved.trim());
+      if (targetKey) addEdge(parentKey, targetKey);
+    }
+
+    const isFolder = !pkgPath.includes('node_modules/');
+    for (const childName of collectDeclaredChildNames(entry, isFolder)) {
       const childKey = resolveChildPath(pkgPath, childName, pathToKey);
-      if (!childKey || childKey === parentKey) continue;
-
-      let set = adjacency.get(parentKey);
-      if (!set) {
-        set = new Set();
-        adjacency.set(parentKey, set);
-      }
-      set.add(childKey);
-
-      const edgeId = `${parentKey}=>${childKey}`;
-      if (!edgeSeen.has(edgeId)) {
-        edgeSeen.add(edgeId);
-        dependencyEdges.push({ from: parentKey, to: childKey });
-      }
+      if (childKey) addEdge(parentKey, childKey);
     }
   }
 

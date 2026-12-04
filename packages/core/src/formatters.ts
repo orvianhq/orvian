@@ -100,6 +100,9 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   lines.push(
     `Dependencies: ${stats.totalDependencies} total (${stats.productionDependencies} prod, ${stats.devDependencies} dev | ${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive)`,
   );
+  if (stats.localPackages) {
+    lines.push(`Workspaces:   ${stats.localPackages} workspace or local packages (project code, not counted above)`);
+  }
   lines.push(
     `Advisories:   ${stats.totalVulnerabilities} total (critical: ${stats.severityCounts.critical}, high: ${stats.severityCounts.high}, medium: ${stats.severityCounts.medium}, low: ${stats.severityCounts.low})`,
   );
