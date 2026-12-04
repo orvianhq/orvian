@@ -52,7 +52,7 @@ jobs:
       - name: Verify committed action/dist matches source
         run: git diff --exit-code -- action/dist
 
-      - name: Verify @orvian/cli npm pack and isolated install
+      - name: Verify @orvianlabs/cli npm pack and isolated install
         run: |
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"

@@ -6,14 +6,14 @@ Orvian never installs, imports or executes the packages it analyzes.
 
 Website: https://orvianlabs.dev
 
-> Orvian is in early development. Interfaces may change before 1.0. `@orvian/cli` is **not yet published to npm** and there are no tagged releases yet.
+> Orvian is in early development. Interfaces may change before 1.0. `@orvianlabs/cli` is **not yet published to npm** and there are no tagged releases yet.
 
 ## What is in this repository
 
 | Path | Contents |
 | --- | --- |
 | `packages/core` | Platform-independent analysis core: lockfile parser, OSV and npm clients, snapshot diffing, JSON/Markdown/SARIF export. Used by the CLI, the GitHub Action and the orvianlabs.dev web app. Not published separately. |
-| `packages/cli` | `@orvian/cli`, the `orvian` command (`scan`, `snapshot`, `compare`). |
+| `packages/cli` | `@orvianlabs/cli`, the `orvian` command (`scan`, `snapshot`, `compare`). |
 | `action/`, `action.yml` | The Orvian GitHub Action (Node 24). `action/dist/index.mjs` is the committed, self-contained bundle that GitHub runs. |
 
 ## Supported input
