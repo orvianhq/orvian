@@ -6,6 +6,51 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  it('exits 2 for unchecked sources unless allow-unchecked-sources is set (audit #2)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-mirror-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({
+          name: 'app',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: '4' } },
+            'node_modules/lodash': {
+              version: '4.17.20',
+              resolved: 'https://nexus.example.com/repository/npm/lodash/-/lodash-4.17.20.tgz',
+            },
+          },
+        }),
+      );
+      const neverFetch = vi.fn<typeof fetch>(async () => {
+        throw new Error('nothing should be queried');
+      });
+      const run = (extra: Record<string, string>) => {
+        const logs: string[] = [];
+        return runGitHubAction({
+          cwd: tmpDir,
+          fetchImpl: neverFetch,
+          log: (m) => logs.push(m),
+          env: {
+            RUNNER_TEMP: tmpDir,
+            INPUT_LOCKFILE: 'package-lock.json',
+            'INPUT_COMPARE-BASE': 'false',
+            'INPUT_ALLOW-UNCHECKED-SOURCES': '',
+            ...extra,
+          },
+        }).then((code) => ({ code, logs: logs.join('\n') }));
+      };
+      const strict = await run({});
+      expect(strict.code).toBe(2);
+      expect(strict.logs).toMatch(/::error::.*not checked/i);
+      expect((await run({ 'INPUT_ALLOW-PARTIAL': 'true' })).code).toBe(2);
+      expect((await run({ 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' })).code).toBe(0);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   async function gitRepo(files: Record<string, string>): Promise<string> {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-git-'));
     const git = (...args: string[]) =>
