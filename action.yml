@@ -20,7 +20,7 @@ inputs:
     required: false
     default: 'none'
   prod-only:
-    description: 'Evaluate thresholds on production dependencies only'
+    description: 'Evaluate thresholds only on what npm ci --omit=dev installs (production and optional dependencies; excludes dev)'
     required: false
     default: 'false'
   local-only:

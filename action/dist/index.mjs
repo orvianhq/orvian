@@ -362,53 +362,18 @@ var SEVERITY_RANK = {
   unknown: 0
 };
 
-// packages/core/src/formatters.ts
-function isValidFailThreshold(val) {
-  return val === "critical" || val === "high" || val === "medium" || val === "low" || val === "none";
-}
-function severityMeetsThreshold(severity, threshold) {
-  if (threshold === "none") return false;
-  return SEVERITY_RANK[severity] >= SEVERITY_RANK[threshold];
-}
-function countThresholdBreaches(snapshot, threshold, prodOnly) {
-  if (threshold === "none") return 0;
-  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
-  let count = 0;
-  for (const vuln of snapshot.vulnerabilities) {
-    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
-    if (prodOnly) {
-      const dep = depByKey.get(vuln.packageKey);
-      if (dep?.dev) continue;
-    }
-    count++;
-  }
-  return count;
-}
-function countNewAdvisoryThresholdBreaches(diff, current, threshold, prodOnly) {
-  if (threshold === "none") return 0;
-  const depByKey = new Map(current.dependencies.map((d) => [d.key, d]));
-  const newIds = new Set(
-    diff.advisoryChanges.filter((c) => c.kind === "advisory_added").map((c) => `${c.packageName}::${c.currentValue.split(" ")[0]}`)
-  );
-  let count = 0;
-  for (const vuln of current.vulnerabilities) {
-    if (!newIds.has(`${vuln.packageName}::${vuln.id}`)) continue;
-    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
-    if (prodOnly) {
-      const dep = depByKey.get(vuln.packageKey);
-      if (dep?.dev) continue;
-    }
-    count++;
-  }
-  return count;
-}
-
 // packages/core/src/stats.ts
+function dependencyScope(dep) {
+  if (dep.dev) return "development";
+  if (dep.optional || dep.devOptional) return "optional";
+  return "production";
+}
 function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdrawnAdvisoriesFiltered) {
   let directDependencies = 0;
   let transitiveDependencies = 0;
   let productionDependencies = 0;
   let devDependencies = 0;
+  let optionalDependencies = 0;
   let registryDependencies = 0;
   let privateRegistryDependencies = 0;
   let nonRegistryDependencies = 0;
@@ -426,7 +391,9 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     }
     if (dep.direct) directDependencies++;
     else transitiveDependencies++;
-    if (dep.dev) devDependencies++;
+    const scope = dependencyScope(dep);
+    if (scope === "development") devDependencies++;
+    else if (scope === "optional") optionalDependencies++;
     else productionDependencies++;
     if (dep.sourceType === "registry") registryDependencies++;
     else if (dep.sourceType === "private-registry") {
@@ -479,6 +446,7 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     directDependencies,
     transitiveDependencies,
     productionDependencies,
+    optionalDependencies,
     devDependencies,
     registryDependencies,
     privateRegistryDependencies,
@@ -494,6 +462,47 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     metadataSkipped,
     withdrawnAdvisoriesFiltered
   };
+}
+
+// packages/core/src/formatters.ts
+function isValidFailThreshold(val) {
+  return val === "critical" || val === "high" || val === "medium" || val === "low" || val === "none";
+}
+function severityMeetsThreshold(severity, threshold) {
+  if (threshold === "none") return false;
+  return SEVERITY_RANK[severity] >= SEVERITY_RANK[threshold];
+}
+function countThresholdBreaches(snapshot, threshold, prodOnly) {
+  if (threshold === "none") return 0;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  let count = 0;
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
+}
+function countNewAdvisoryThresholdBreaches(diff, current, threshold, prodOnly) {
+  if (threshold === "none") return 0;
+  const depByKey = new Map(current.dependencies.map((d) => [d.key, d]));
+  const newIds = new Set(
+    diff.advisoryChanges.filter((c) => c.kind === "advisory_added").map((c) => `${c.packageName}::${c.currentValue.split(" ")[0]}`)
+  );
+  let count = 0;
+  for (const vuln of current.vulnerabilities) {
+    if (!newIds.has(`${vuln.packageName}::${vuln.id}`)) continue;
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
 }
 
 // packages/core/src/storage.ts
@@ -1132,7 +1141,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   lines.push("## Summary");
   lines.push("");
   lines.push(
-    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`
+    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`
   );
   if (stats.localPackages) {
     lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
@@ -1170,7 +1179,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const v of snapshot.vulnerabilities) {
       const dep = depByKey.get(v.packageKey);
-      const scope = dep?.dev ? "Dev" : "Prod";
+      const scope = dep ? { production: "Prod", optional: "Optional", development: "Dev" }[dependencyScope(dep)] : "Unknown";
       const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(", ") : "None listed";
       lines.push(
         `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`
@@ -1186,7 +1195,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("");
     for (const d of deprecatedDeps) {
       const msg = snapshot.metadataByKey[d.key]?.deprecated ?? "";
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? "dev" : "prod"}): ${mdText(msg)}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${mdText(msg)}`);
     }
     lines.push("");
   }
@@ -1202,7 +1211,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     for (const d of scriptDeps) {
       const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
       const entries = Object.entries(scripts).map(([k, val]) => `${k}: ${mdText(val)}`).join(", ");
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? "dev" : "prod"}): ${entries}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${entries}`);
     }
     lines.push("");
   }
@@ -1260,7 +1269,7 @@ function exportSnapshotToSarif(snapshot) {
     }
     const dep = depByKey.get(vuln.packageKey);
     const pathNote = formatIntroPath(dep);
-    const scopeNote = dep?.dev ? "development" : "production";
+    const scopeNote = dep ? dependencyScope(dep) : "unknown";
     const fixedNote = vuln.fixedVersions.length > 0 ? ` Fixed in: ${vuln.fixedVersions.join(", ")}.` : " No fixed version listed in OSV.";
     results.push({
       ruleId: vuln.id,
@@ -1584,6 +1593,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       }
       if (entry.dev !== true) existing.dev = false;
       if (entry.optional !== true) existing.optional = false;
+      if (entry.devOptional !== true) existing.devOptional = false;
       if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
     } else {
       byKey.set(key, {
@@ -1594,6 +1604,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
         direct,
         dev: entry.dev === true,
         optional: entry.optional === true,
+        devOptional: entry.devOptional === true,
         peer: entry.peer === true,
         bundled: entry.bundled === true || entry.inBundle === true,
         extraneous: entry.extraneous === true,

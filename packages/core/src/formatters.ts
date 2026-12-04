@@ -2,6 +2,9 @@ import { BRAND } from './brand';
 import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { SEVERITY_RANK } from './cvss';
 import { sanitizeText } from './security';
+import { dependencyScope } from './stats';
+
+const SCOPE_LABEL = { production: 'prod', optional: 'opt', development: 'dev' } as const;
 import type {
   DependencyRecord,
   ScanSnapshot,
@@ -97,7 +100,7 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   }
   lines.push('');
   lines.push(
-    `Dependencies: ${stats.totalDependencies} total (${stats.productionDependencies} prod, ${stats.devDependencies} dev | ${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive)`,
+    `Dependencies: ${stats.totalDependencies} total (${stats.productionDependencies} prod, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} dev | ${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive)`,
   );
   if (stats.localPackages) {
     lines.push(`Workspaces:   ${stats.localPackages} workspace or local packages (project code, not counted above)`);
@@ -153,7 +156,9 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
     );
     lines.push('Note: An absence of findings does not prove software is safe.');
   } else {
-    lines.push(`Known Vulnerabilities (${visibleVulns.length}${prodOnly ? ', production only' : ''}):`);
+    lines.push(
+      `Known Vulnerabilities (${visibleVulns.length}${prodOnly ? ', production and optional (installed by npm ci --omit=dev)' : ''}):`,
+    );
     lines.push(
       `${pad('SEVERITY', 10)} ${pad('SCOPE', 6)} ${pad('ADVISORY', 21)} ${pad('PACKAGE', 28)} ${pad('FIXED', 12)} PATH`,
     );
@@ -161,7 +166,7 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
     for (const v of visibleVulns) {
       const dep = depByKey.get(v.packageKey);
       lines.push(
-        `${pad(v.severity.toUpperCase(), 10)} ${pad(dep?.dev ? 'dev' : 'prod', 6)} ${pad(v.id, 21)} ${pad(`${v.packageName}@${v.packageVersion}`, 28)} ${pad(v.fixedVersions[0] ?? '-', 12)} ${formatIntroPath(dep)}`,
+        `${pad(v.severity.toUpperCase(), 10)} ${pad(dep ? SCOPE_LABEL[dependencyScope(dep)] : '?', 6)} ${pad(v.id, 21)} ${pad(`${v.packageName}@${v.packageVersion}`, 28)} ${pad(v.fixedVersions[0] ?? '-', 12)} ${formatIntroPath(dep)}`,
       );
     }
     lines.push('');

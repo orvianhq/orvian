@@ -60,7 +60,8 @@ Options:
   --output <file>            Write output to file instead of stdout
   --fail-on <level>          Exit 1 on advisory >= critical|high|medium|low|none (default: none)
   --fail-on-new <level>      Exit 1 on newly introduced advisory >= level (compare)
-  --prod-only                Evaluate thresholds and table findings on production deps only
+  --prod-only                Evaluate thresholds and table findings on what npm ci --omit=dev
+                             installs (production and optional; excludes dev)
   --local-only               Parse lockfile locally with zero external API requests
   --exclude-scope <scopes>   Comma-separated scopes/prefixes to skip externally (e.g. @internal)
   --allow-partial            Exit 0 instead of 2 if upstream APIs return partial/unavailable data

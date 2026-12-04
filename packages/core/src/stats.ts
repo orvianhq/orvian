@@ -6,6 +6,19 @@ import type {
   VulnerabilityFinding,
 } from './types';
 
+export type DependencyScope = 'production' | 'optional' | 'development';
+
+/**
+ * Scope from the lockfile's own flags: "dev" is development; "optional" or "devOptional"
+ * (npm ci --omit=dev still installs these, --omit=optional skips them) is optional;
+ * anything else is required in production.
+ */
+export function dependencyScope(dep: DependencyRecord): DependencyScope {
+  if (dep.dev) return 'development';
+  if (dep.optional || dep.devOptional) return 'optional';
+  return 'production';
+}
+
 export function computeScanStats(
   dependencies: readonly DependencyRecord[],
   metadataByKey: Readonly<Record<string, PackageMetadata>>,
@@ -16,6 +29,7 @@ export function computeScanStats(
   let transitiveDependencies = 0;
   let productionDependencies = 0;
   let devDependencies = 0;
+  let optionalDependencies = 0;
   let registryDependencies = 0;
   let privateRegistryDependencies = 0;
   let nonRegistryDependencies = 0;
@@ -37,7 +51,9 @@ export function computeScanStats(
     if (dep.direct) directDependencies++;
     else transitiveDependencies++;
 
-    if (dep.dev) devDependencies++;
+    const scope = dependencyScope(dep);
+    if (scope === 'development') devDependencies++;
+    else if (scope === 'optional') optionalDependencies++;
     else productionDependencies++;
 
     if (dep.sourceType === 'registry') registryDependencies++;
@@ -96,6 +112,7 @@ export function computeScanStats(
     directDependencies,
     transitiveDependencies,
     productionDependencies,
+    optionalDependencies,
     devDependencies,
     registryDependencies,
     privateRegistryDependencies,

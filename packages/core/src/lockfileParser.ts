@@ -52,6 +52,7 @@ interface RawLockfilePackage {
   integrity?: unknown;
   dev?: unknown;
   optional?: unknown;
+  devOptional?: unknown;
   peer?: unknown;
   bundled?: unknown;
   inBundle?: unknown;
@@ -412,8 +413,10 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
           existing.specifier = specifier;
         }
       }
+      // A package is only dev / optional if every path to it is.
       if (entry.dev !== true) existing.dev = false;
       if (entry.optional !== true) existing.optional = false;
+      if (entry.devOptional !== true) existing.devOptional = false;
       if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
     } else {
       byKey.set(key, {
@@ -424,6 +427,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
         direct,
         dev: entry.dev === true,
         optional: entry.optional === true,
+        devOptional: entry.devOptional === true,
         peer: entry.peer === true,
         bundled: entry.bundled === true || entry.inBundle === true,
         extraneous: entry.extraneous === true,
