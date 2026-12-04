@@ -61,3 +61,98 @@ describe('audit #5: packages without a resolved URL are not sent to OSV or npm',
     expect(formatScanTable(snapshot, false)).toMatch(/not checked/i);
   });
 });
+
+describe('audit #1: lockfile version must agree with the resolved tarball and integrity', () => {
+  const tampered = lockfile({
+    '': { dependencies: { lodash: '^4.17.0', bar: '^4.0.0' } },
+    // Claims a clean version, but npm would install the 4.17.20 tarball named in "resolved".
+    'node_modules/lodash': {
+      version: '4.17.21',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+      integrity: 'sha512-of-4.17.20',
+    },
+    // No "name" field, but the tarball is a different package.
+    'node_modules/bar': {
+      version: '4.17.20',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+    },
+    // Public registry host, but not a recognisable tarball path.
+    'node_modules/qux': {
+      version: '1.0.0',
+      resolved: 'https://registry.npmjs.org/qux/-/something-else.tgz',
+    },
+  });
+
+  it('never reports the unverified claimed version as installed', () => {
+    const parsed = parsePackageLock(tampered);
+    const keys = parsed.dependencies.map((d) => d.key);
+    expect(keys).not.toContain('lodash@4.17.21');
+    expect(keys).not.toContain('bar@4.17.20');
+    expect(keys).toContain('lodash@4.17.20');
+  });
+
+  it('reports each disagreement as a lockfile finding', () => {
+    const issues = parsePackageLock(tampered).issues;
+    expect(issues.map((i) => `${i.kind}:${i.path}`).sort()).toEqual([
+      'tarball_name_mismatch:node_modules/bar',
+      'tarball_version_mismatch:node_modules/lodash',
+      'unrecognized_registry_tarball:node_modules/qux',
+    ]);
+    const qux = parsePackageLock(tampered).dependencies.find((d) => d.paths.includes('node_modules/qux'));
+    expect(qux?.sourceType).not.toBe('registry');
+  });
+
+  it('queries OSV for the version in the tarball, not the claimed version', async () => {
+    const bodies: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).includes('querybatch')) {
+        bodies.push(String(init?.body));
+        const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+        return jsonResponse({ results: body.queries.map(() => ({})) });
+      }
+      return jsonResponse({ name: 'lodash', version: '4.17.20' });
+    });
+    const snapshot = await runLockfileScan(tampered, 'package-lock.json', {
+      fetchImpl,
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(bodies.join('')).toContain('"version":"4.17.20"');
+    expect(bodies.join('')).not.toContain('4.17.21');
+    expect(snapshot.lockfileIssues?.length).toBe(3);
+    expect(formatScanTable(snapshot, false)).toMatch(/lockfile source findings \(3\)/i);
+  });
+
+  it('reports integrity that differs from the registry for the same tarball', async () => {
+    const text = lockfile({
+      '': { dependencies: { lodash: '^4.17.0' } },
+      'node_modules/lodash': {
+        version: '4.17.21',
+        resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+        integrity: 'sha512-TAMPERED',
+      },
+    });
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).includes('querybatch')) {
+        const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+        return jsonResponse({ results: body.queries.map(() => ({})) });
+      }
+      return jsonResponse({
+        name: 'lodash',
+        version: '4.17.21',
+        dist: { integrity: 'sha512-REAL sha1-ignored', shasum: 'x' },
+      });
+    });
+    const snapshot = await runLockfileScan(text, 'package-lock.json', {
+      fetchImpl,
+      cache: new RequestCache({ persistence: null }),
+    });
+    expect(snapshot.lockfileIssues?.map((i) => i.kind)).toEqual(['integrity_mismatch']);
+  });
+
+  it('finds no issues in real npm-generated lockfiles', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const real = await fs.readFile(path.resolve(__dirname, '../../../package-lock.json'), 'utf8');
+    expect(parsePackageLock(real).issues).toEqual([]);
+  });
+});
