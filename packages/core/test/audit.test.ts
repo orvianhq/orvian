@@ -563,3 +563,54 @@ describe('plain-language guidance for packages that are not checked', () => {
     expect(table).toMatch(/Not checked: .*If this is expected.*--allow-unchecked-sources/);
   });
 });
+
+describe('audit #13: "fixed in" comes from the affected range containing the installed version', () => {
+  async function fixedFor(version: string, ranges: unknown[]) {
+    const deps = parsePackageLock(
+      lockfile({
+        '': { dependencies: { pkg: '*' } },
+        'node_modules/pkg': { version, resolved: `https://registry.npmjs.org/pkg/-/pkg-${version}.tgz` },
+      }),
+    ).dependencies;
+    const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+      String(input).includes('querybatch')
+        ? jsonResponse({ results: [{ vulns: [{ id: 'GHSA-range-test' }] }] })
+        : jsonResponse({
+            id: 'GHSA-range-test',
+            summary: 's',
+            affected: [{ package: { name: 'pkg', ecosystem: 'npm' }, ranges }],
+          }),
+    );
+    const r = await queryOsvVulnerabilities(deps, { fetchImpl, cache: new RequestCache({ persistence: null }) });
+    return r.findings[0]?.fixedVersions;
+  }
+
+  it('ignores fixes for other major lines', async () => {
+    const ranges = [
+      { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.2.3' }] },
+      { type: 'SEMVER', events: [{ introduced: '2.0.0' }, { fixed: '2.0.5' }] },
+    ];
+    expect(await fixedFor('2.0.1', ranges)).toEqual(['2.0.5']);
+    expect(await fixedFor('1.0.0', ranges)).toEqual(['1.2.3']);
+  });
+
+  it('compares versions numerically, not lexically', async () => {
+    const ranges = [
+      { type: 'SEMVER', events: [{ introduced: '9.0.0' }, { fixed: '9.1.0' }, { introduced: '10.0.0' }, { fixed: '10.0.1' }] },
+    ];
+    expect(await fixedFor('10.0.0', ranges)).toEqual(['10.0.1']);
+  });
+
+  it('reports no fix when the containing range ends with last_affected', async () => {
+    const ranges = [
+      { type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '1.0.0' }] },
+      { type: 'SEMVER', events: [{ introduced: '3.0.0' }, { last_affected: '3.1.0' }] },
+    ];
+    expect(await fixedFor('3.0.5', ranges)).toEqual([]);
+  });
+
+  it('handles prerelease ordering', async () => {
+    const ranges = [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed: '2.0.0-rc.2' }] }];
+    expect(await fixedFor('2.0.0-rc.1', ranges)).toEqual(['2.0.0-rc.2']);
+  });
+});
