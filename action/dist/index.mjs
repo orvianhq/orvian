@@ -136,6 +136,13 @@ function integrityConflicts(a, b) {
   }
   return compared;
 }
+var UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+function sanitizeText(value) {
+  return String(value ?? "").replace(UNSAFE_TEXT_RE, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code <= 255 ? `\\x${code.toString(16).padStart(2, "0")}` : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
+}
 function normalizeExcludedNamespaces(raw) {
   if (!raw) return [];
   const items = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
@@ -998,8 +1005,13 @@ function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new 
   }
   return JSON.stringify(payload, null, 2);
 }
-function escapeMd(text) {
-  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+function mdText(value) {
+  return sanitizeText(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_{}[\]()#+!|~]/g, (ch) => `\\${ch}`);
+}
+var PLAIN_IDENTIFIER_RE = /^[A-Za-z0-9@/._~+:=^ -]*$/;
+function mdName(value) {
+  const text = sanitizeText(value);
+  return PLAIN_IDENTIFIER_RE.test(text) && text.length > 0 ? `\`${text}\`` : mdText(text);
 }
 function formatIntroPath(dep) {
   if (!dep) return "Unknown";
@@ -1012,11 +1024,11 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   const lines = [];
   const { stats } = snapshot;
   const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
-  lines.push(`# ${BRAND.name} Dependency Report: ${snapshot.projectName}`);
+  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(snapshot.projectName)}`);
   lines.push("");
-  lines.push(`- File: \`${snapshot.fileName}\` (lockfileVersion ${snapshot.lockfileVersion})`);
+  lines.push(`- File: ${mdName(snapshot.fileName)} (lockfileVersion ${snapshot.lockfileVersion})`);
   if (snapshot.sourceLabel) {
-    lines.push(`- Origin: ${snapshot.sourceLabel}`);
+    lines.push(`- Origin: ${mdText(snapshot.sourceLabel)}`);
   }
   if (snapshot.localOnly) {
     lines.push("- Mode: Local-only inventory (no external API queries performed)");
@@ -1044,7 +1056,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("| --- | --- | --- | --- |");
     for (const issue of lockfileIssues) {
       lines.push(
-        `| ${issue.kind} | \`${escapeMd(issue.path)}\` | \`${escapeMd(issue.claimed)}\` | \`${escapeMd(issue.actual)}\` |`
+        `| ${issue.kind} | ${mdName(issue.path)} | ${mdName(issue.claimed)} | ${mdName(issue.actual)} |`
       );
     }
     lines.push("");
@@ -1068,7 +1080,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("## Warnings");
     lines.push("");
     for (const w of mdWarnings) {
-      lines.push(`- ${w}`);
+      lines.push(`- ${mdText(w)}`);
     }
     lines.push("");
   }
@@ -1090,7 +1102,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
       const scope = dep?.dev ? "Dev" : "Prod";
       const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(", ") : "None listed";
       lines.push(
-        `| ${v.severity.toUpperCase()} | ${scope} | ${escapeMd(v.id)} | \`${escapeMd(v.packageName)}\` | \`${escapeMd(v.packageVersion)}\` | \`${escapeMd(formatIntroPath(dep))}\` | ${escapeMd(fixed)} | ${escapeMd(v.summary)} |`
+        `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`
       );
     }
   }
@@ -1103,7 +1115,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("");
     for (const d of deprecatedDeps) {
       const msg = snapshot.metadataByKey[d.key]?.deprecated ?? "";
-      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? "dev" : "prod"}): ${msg}`);
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? "dev" : "prod"}): ${mdText(msg)}`);
     }
     lines.push("");
   }
@@ -1118,8 +1130,8 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("");
     for (const d of scriptDeps) {
       const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
-      const entries = Object.entries(scripts).map(([k, val]) => `${k}=\`${val}\``).join(", ");
-      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? "dev" : "prod"}): ${entries}`);
+      const entries = Object.entries(scripts).map(([k, val]) => `${k}: ${mdText(val)}`).join(", ");
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${d.dev ? "dev" : "prod"}): ${entries}`);
     }
     lines.push("");
   }
@@ -1144,7 +1156,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
       lines.push("| --- | --- | --- | --- | --- | --- | --- |");
       for (const c of allChanges) {
         lines.push(
-          `| ${c.kind} | \`${escapeMd(c.packageName)}\` | \`${escapeMd(c.relevantVersion)}\` | ${escapeMd(c.previousValue)} | ${escapeMd(c.currentValue)} | ${escapeMd(c.source)} | ${escapeMd(c.explanation)} |`
+          `| ${c.kind} | ${mdName(c.packageName)} | ${mdName(c.relevantVersion)} | ${mdText(c.previousValue)} | ${mdText(c.currentValue)} | ${mdText(c.source)} | ${mdText(c.explanation)} |`
         );
       }
     }
@@ -1238,7 +1250,7 @@ function exportSnapshotToSarif(snapshot) {
       }
     ]
   };
-  return JSON.stringify(sarif, null, 2);
+  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
 
 // packages/core/src/lockfileParser.ts
@@ -1396,7 +1408,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
   const root = parsed;
   const lockfileVersion = root.lockfileVersion;
   if (lockfileVersion !== 2 && lockfileVersion !== 3) {
-    const found = typeof lockfileVersion === "number" || typeof lockfileVersion === "string" ? `version ${String(lockfileVersion)}` : "an unrecognized format";
+    const found = typeof lockfileVersion === "number" || typeof lockfileVersion === "string" ? `version ${sanitizeText(String(lockfileVersion)).slice(0, 40)}` : "an unrecognized format";
     throw new LockfileParseError(
       "UNSUPPORTED_VERSION",
       `Unsupported lockfile format (${found}). ${BRAND.name} supports npm package-lock.json versions 2 and 3.`

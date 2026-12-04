@@ -2,6 +2,7 @@ import { BRAND } from './brand';
 import {
   extractLicenseString,
   isPublicNpmRegistryUrl,
+  sanitizeText,
   parseRegistryTarballUrl,
   stripUrlCredentials,
 } from './security';
@@ -256,7 +257,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
   if (lockfileVersion !== 2 && lockfileVersion !== 3) {
     const found =
       typeof lockfileVersion === 'number' || typeof lockfileVersion === 'string'
-        ? `version ${String(lockfileVersion)}`
+        ? `version ${sanitizeText(String(lockfileVersion)).slice(0, 40)}`
         : 'an unrecognized format';
     throw new LockfileParseError(
       'UNSUPPORTED_VERSION',

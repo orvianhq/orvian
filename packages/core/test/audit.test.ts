@@ -4,7 +4,9 @@ import { RequestCache } from '../src/cache';
 import { parsePackageLock } from '../src/lockfileParser';
 import { queryOsvVulnerabilities } from '../src/osvClient';
 import { runLockfileScan } from '../src/scanner';
-import { formatScanTable } from '../src/formatters';
+import { formatDiffTable, formatScanTable } from '../src/formatters';
+import { compareSnapshots } from '../src/diffEngine';
+import { exportSnapshotToMarkdown, exportSnapshotToSarif } from '../src/exporter';
 
 export function lockfile(
   packages: Record<string, unknown>,
@@ -281,5 +283,99 @@ describe('audit #2: packages from mirrors and non-npm hosts are a coverage gap',
     expect(excluded.status).toBe('complete');
     const local = await runLockfileScan(mirror, 'package-lock.json', { localOnly: true });
     expect(local.status).toBe('complete');
+  });
+});
+
+describe('audit #7 and #11: untrusted text is escaped in Markdown and terminal output', () => {
+  const evilName = 'x` <b>PASSED</b> [ok](https://evil.example) `';
+  const evilScript = 'node a.js`| **APPROVED** <img src=x onerror=alert(1)>\n## Fake section';
+  const escName = 'demo\u001b]0;pwned\u0007\u001b[2J';
+  const newlineName = 'a\n::error::injected annotation';
+
+  const base = lockfile({
+    '': { dependencies: { lodash: '4' } },
+    'node_modules/lodash': {
+      version: '4.17.21',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+    },
+  });
+  const head = lockfile(
+    {
+      '': { dependencies: { lodash: '4', x: '1', evilpkg: '1' } },
+      'node_modules/lodash': {
+        version: '4.17.21',
+        resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+      },
+      'node_modules/x': { name: evilName, version: '1.0.0' },
+      'node_modules/y': { name: newlineName, version: '1.0.0' },
+      'node_modules/evilpkg': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/evilpkg/-/evilpkg-1.0.0.tgz',
+      },
+    },
+    { name: escName },
+  );
+  const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.includes('querybatch')) {
+      const body = JSON.parse(String(init?.body)) as { queries: Array<{ package: { name: string } }> };
+      return jsonResponse({
+        results: body.queries.map((q) =>
+          q.package.name === 'evilpkg' ? { vulns: [{ id: 'GHSA-evil-0001' }] } : {},
+        ),
+      });
+    }
+    if (url.includes('/v1/vulns/')) {
+      return jsonResponse({
+        id: 'GHSA-evil-0001',
+        summary: 'bad\u001b[2J [phish](https://evil.example) <img src=x>',
+        database_specific: { severity: 'HIGH' },
+      });
+    }
+    if (url.includes('/evilpkg/')) {
+      return jsonResponse({
+        name: 'evilpkg',
+        version: '1.0.0',
+        deprecated: 'use <script>x</script> [here](https://evil.example)\n# Heading',
+        scripts: { postinstall: evilScript },
+      });
+    }
+    return jsonResponse({ name: 'lodash', version: '4.17.21' });
+  });
+
+  async function scans() {
+    const opts = { fetchImpl, cache: new RequestCache({ persistence: null }), allowUncheckedSources: true };
+    const previous = await runLockfileScan(base, 'package-lock.json', opts);
+    const current = await runLockfileScan(head, 'package-lock.json', opts);
+    return { current, diff: compareSnapshots(previous, current) };
+  }
+
+  it('does not let package names, deprecations or install scripts inject Markdown or HTML', async () => {
+    const { current, diff } = await scans();
+    const md = exportSnapshotToMarkdown(current, diff);
+    expect(md).not.toMatch(/<b>|<img|<script/i);
+    expect(md).not.toMatch(/(^|[^\\])\[ok\]\(/);
+    expect(md).not.toMatch(/(^|[^\\])\[here\]\(/);
+    expect(md).not.toMatch(/(^|[^\\])\[phish\]\(/);
+    expect(md).toContain('GHSA-evil-0001');
+    expect(md).not.toMatch(/^#+ (Fake section|Heading)/m);
+    expect(md).not.toMatch(/^::error::/m);
+    expect(md).not.toContain('\u001b');
+  });
+
+  it('strips terminal control and escape sequences from table output', async () => {
+    const { current, diff } = await scans();
+    for (const out of [formatScanTable(current, false), formatDiffTable(diff)]) {
+      expect(out).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+      expect(out).not.toMatch(/^::error::/m);
+    }
+    expect(formatScanTable(current, false)).toContain('demo\\x1b]0;pwned');
+  });
+
+  it('keeps SARIF text free of control characters', async () => {
+    const { current } = await scans();
+    const sarif = exportSnapshotToSarif(current);
+    expect(sarif).toContain('GHSA-evil-0001');
+    expect(sarif).not.toMatch(/\\u001b/);
   });
 });

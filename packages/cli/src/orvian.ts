@@ -11,7 +11,7 @@ import {
 } from '@orvian/core/exporter';
 import { LockfileParseError } from '@orvian/core/lockfileParser';
 import { runLockfileScan } from '@orvian/core/scanner';
-import { normalizeExcludedNamespaces } from '@orvian/core/security';
+import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
 import { normalizeStoredSnapshot } from '@orvian/core/storage';
 import { describeNotChecked } from '@orvian/core/coverage';
 import type { ScanSnapshot } from '@orvian/core/types';
@@ -239,7 +239,7 @@ export async function runCli(
   try {
     parsed = parseArgv(argv);
   } catch (err) {
-    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    io.stderr(`Error: ${sanitizeText(err instanceof Error ? err.message : String(err))}\n`);
     return 2;
   }
 
@@ -435,9 +435,9 @@ export async function runCli(
     return 2;
   } catch (err) {
     if (err instanceof LockfileParseError) {
-      io.stderr(`Lockfile error (${err.code}): ${err.message}\n`);
+      io.stderr(`Lockfile error (${err.code}): ${sanitizeText(err.message)}\n`);
     } else {
-      io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+      io.stderr(`Error: ${sanitizeText(err instanceof Error ? err.message : String(err))}\n`);
     }
     return 2;
   }

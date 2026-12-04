@@ -143,6 +143,23 @@ export function integrityConflicts(a: string, b: string): boolean {
   return compared;
 }
 
+// C0/C1 control characters (including ESC, CR, LF, BEL), DEL, and bidirectional overrides.
+const UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Makes untrusted text safe to print: control characters, terminal escape sequences and
+ * bidi overrides are replaced with a visible escape (for example ESC becomes "\x1b").
+ * The result never contains a line break.
+ */
+export function sanitizeText(value: unknown): string {
+  return String(value ?? '').replace(UNSAFE_TEXT_RE, (ch) => {
+    const code = ch.charCodeAt(0);
+    return code <= 0xff
+      ? `\\x${code.toString(16).padStart(2, '0')}`
+      : `\\u${code.toString(16).padStart(4, '0')}`;
+  });
+}
+
 export function normalizeExcludedNamespaces(raw: readonly string[] | string | undefined): string[] {
   if (!raw) return [];
   const items = typeof raw === 'string' ? raw.split(/[\s,]+/) : raw;

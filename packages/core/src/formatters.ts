@@ -1,6 +1,7 @@
 import { BRAND } from './brand';
 import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { SEVERITY_RANK } from './cvss';
+import { sanitizeText } from './security';
 import type {
   DependencyRecord,
   ScanSnapshot,
@@ -167,7 +168,8 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
     );
   }
 
-  return lines.join('\n');
+  // Every line may contain lockfile or registry text: neutralise control sequences.
+  return lines.map(sanitizeText).join('\n');
 }
 
 export function formatDiffTable(diff: SnapshotDiff): string {
@@ -210,5 +212,6 @@ export function formatDiffTable(diff: SnapshotDiff): string {
     lines.push('No differences detected between snapshots.');
   }
 
-  return lines.join('\n');
+  // Every line may contain lockfile or registry text: neutralise control sequences.
+  return lines.map(sanitizeText).join('\n');
 }
