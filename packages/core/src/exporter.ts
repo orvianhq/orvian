@@ -1,5 +1,5 @@
 import { BRAND } from './brand';
-import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { sanitizeText } from './security';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
 
@@ -148,7 +148,7 @@ export function exportSnapshotToMarkdown(
   lines.push(`- Scanned: ${snapshot.createdAt}`);
   lines.push(`- Exported: ${exportedAt}`);
   lines.push(
-    `- Status: ${snapshot.status}${snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(', ')})` : ''}`,
+    `- Status: ${describeStatus(snapshot)}`,
   );
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) lines.push(`- ${notChecked}`);

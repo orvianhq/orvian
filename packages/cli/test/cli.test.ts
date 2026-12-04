@@ -104,6 +104,7 @@ describe('Orvian CLI', () => {
       expect(strict.code).toBe(2);
       expect(strict.out).not.toMatch(/Status: complete/);
       expect(strict.err).toMatch(/not checked/i);
+      expect(strict.err).toMatch(/If (this|that) is expected.*--allow-unchecked-sources/);
 
       const allowPartialOnly = await run(['scan', '--allow-partial']);
       expect(allowPartialOnly.code).toBe(2);

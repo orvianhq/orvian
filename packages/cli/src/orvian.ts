@@ -15,7 +15,7 @@ const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
 import { normalizeStoredSnapshot } from '@orvian/core/storage';
-import { describeNotChecked } from '@orvian/core/coverage';
+import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/coverage';
 import type { ScanSnapshot } from '@orvian/core/types';
 import {
   countNewAdvisoryThresholdBreaches,
@@ -95,7 +95,7 @@ function incompleteMessage(snapshot: ScanSnapshot, allowPartial: boolean): strin
   if (snapshot.status !== 'partial') return undefined;
   const reasons = snapshot.incompleteReasons ?? ['upstream'];
   if (reasons.includes('unchecked-sources') && snapshot.coverage) {
-    return `Not checked: ${describeNotChecked(snapshot.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Re-run with --allow-unchecked-sources to accept this, or use --exclude-scope for packages that must never be sent.\n`;
+    return `Not checked: ${describeNotChecked(snapshot.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, you install through a company npm mirror or use git dependencies), re-run with --allow-unchecked-sources; the packages will still be listed as not checked.\n`;
   }
   if (reasons.includes('upstream') && !allowPartial) {
     return 'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n';
