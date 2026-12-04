@@ -17,14 +17,23 @@ We ran an internal security review of this repository shortly after making it pu
 - **Workspace lockfiles.** Workspace folders and links were counted as production dependencies, and workspace-only dependencies had no introduction path. (#13)
 - **Source changes missing from diffs.** A package moving to another host, or changing integrity at the same version, is now reported. (#14)
 - **Action input handling.** An invalid lockfile now exits 2 instead of crashing with exit 1. Workflow commands are escaped, and lockfiles that are symlinks or resolve outside `GITHUB_WORKSPACE` are refused. (#15)
-- **Resource limits.** File sizes are checked before reading, response bodies are size-capped and covered by the timeout, and redirects are refused. (#16)
+- **Resource limits.** File sizes are checked before reading, response bodies are size-capped and covered by the timeout, and redirects are refused. (#16) GitHub API redirects are followed only while they stay on `https://api.github.com`, so renamed repositories can still be imported. (#23)
 
-Known limitations from the same review that are not changed yet: the "fixed in" version is not narrowed to the installed version's range, `devOptional` packages are counted as production, baseline snapshot files are only size-checked rather than schema-validated, and maintainer changes compare publish-time maintainers of different versions.
+The lower-severity items from the same review were fixed afterwards:
+
+- **"Fixed in" versions** now come from the affected range that contains the installed version, compared by SemVer precedence. Fixes for other release lines are no longer shown. (#19)
+- **Dependency scope** follows the lockfile's own `dev`, `optional` and `devOptional` flags: `devOptional` and `optional` packages are counted as optional, not production. `--prod-only` still evaluates everything `npm ci --omit=dev` installs. (#20)
+- **Baseline snapshots** read by `orvian compare` are schema-validated, with an error that names the invalid field. (#21)
+- **Maintainer differences** are described as what they are: the maintainers recorded when two versions were published, not who maintains a package today. (#22)
+- Messages about packages that are not checked explain why and when `--allow-unchecked-sources` is appropriate. (#18)
+
+There are no open items from this review.
 
 ### Behaviour changes
 
 - New exit conditions: lockfile source findings (exit 1), packages that cannot be checked (exit 2 unless `--allow-unchecked-sources`), and an unreadable base lockfile with `fail-on-new` in the Action (exit 2).
 - New options: CLI `--allow-unchecked-sources`, Action input `allow-unchecked-sources`, Action output `base-compared`.
+- Reports show three dependency scopes (production, optional, development) instead of two.
 - `--allow-partial` only covers upstream API failures.
 
 Initial public source release. Version `0.2.0` in the package manifests; not yet tagged and not published to npm.
