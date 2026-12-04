@@ -12,6 +12,61 @@ function makeResponse(body: unknown, status = 200): Response {
 }
 
 describe('Orvian CLI', () => {
+  describe('baseline snapshot validation (audit #17)', () => {
+    const lock = JSON.stringify({
+      name: 'v',
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: { lodash: '4' } },
+        'node_modules/lodash': {
+          version: '4.17.21',
+          resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+        },
+      },
+    });
+
+    async function compareWith(baseline: unknown) {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-snap-'));
+      try {
+        await fs.writeFile(path.join(dir, 'package-lock.json'), lock);
+        await fs.writeFile(path.join(dir, 'baseline.json'), typeof baseline === 'string' ? baseline : JSON.stringify(baseline));
+        let err = '';
+        const code = await runCli(['compare', 'baseline.json', '--local-only'], {
+          stdout: () => {},
+          stderr: (t) => (err += t),
+          cwd: dir,
+        });
+        return { code, err };
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    it.each([
+      ['dependencies is not an array', { kind: 'orvian-snapshot', snapshot: { dependencies: { length: 1e9 } } }, /dependencies must be an array/],
+      ['a dependency name is not a string', { dependencies: [{ key: 'a@1', name: 5, resolvedVersion: '1', direct: true, dev: false, sourceType: 'registry' }] }, /dependencies\[0\]\.name must be a string/],
+      ['an unknown severity', { dependencies: [], vulnerabilities: [{ id: 'X', packageKey: 'a@1', packageName: 'a', packageVersion: '1', severity: 'evil', summary: 's', fixedVersions: [] }] }, /vulnerabilities\[0\]\.severity/],
+      ['metadataByKey is an array', { dependencies: [], metadataByKey: [] }, /metadataByKey must be an object/],
+    ])('rejects a snapshot where %s with a clear message', async (_label, baseline, message) => {
+      const { code, err } = await compareWith(baseline);
+      expect(code).toBe(2);
+      expect(err).toMatch(/Invalid snapshot/);
+      expect(err).toMatch(message);
+    });
+
+    it('accepts snapshots written by orvian snapshot', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-snap-ok-'));
+      try {
+        await fs.writeFile(path.join(dir, 'package-lock.json'), lock);
+        const io = { stdout: () => {}, stderr: () => {}, cwd: dir };
+        expect(await runCli(['snapshot', '--local-only', '--output', 'baseline.json'], io)).toBe(0);
+        expect(await runCli(['compare', 'baseline.json', '--local-only'], io)).toBe(0);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('rejects oversized lockfiles and snapshots before reading them (audit #15)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-big-'));
     try {

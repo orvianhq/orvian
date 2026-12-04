@@ -15,6 +15,7 @@ const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
 import { normalizeStoredSnapshot } from '@orvian/core/storage';
+import { validateSnapshot } from '@orvian/core/snapshotSchema';
 import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/coverage';
 import type { ScanSnapshot } from '@orvian/core/types';
 import {
@@ -218,11 +219,12 @@ async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnap
 
   if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
-    if (obj.kind === 'orvian-snapshot' && obj.snapshot && typeof obj.snapshot === 'object') {
-      return normalizeStoredSnapshot(obj.snapshot as ScanSnapshot);
+    // Envelopes written by `orvian snapshot`, or bare snapshot objects; both are validated.
+    if (obj.kind === 'orvian-snapshot') {
+      return normalizeStoredSnapshot(validateSnapshot(obj.snapshot));
     }
-    if (typeof obj.id === 'string' && Array.isArray(obj.dependencies)) {
-      return normalizeStoredSnapshot(parsed as ScanSnapshot);
+    if ('dependencies' in obj) {
+      return normalizeStoredSnapshot(validateSnapshot(parsed));
     }
   }
 

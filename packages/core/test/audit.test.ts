@@ -667,3 +667,16 @@ describe('audit #10: scope follows the lockfile dev / optional / devOptional fla
     expect(countThresholdBreaches(snap, 'high', true)).toBe(1);
   });
 });
+
+describe('audit #17: snapshot validator does not let input reach object prototypes', () => {
+  it('ignores __proto__ and unknown keys', async () => {
+    const { validateSnapshot } = await import('../src/snapshotSchema');
+    const raw = JSON.parse(
+      '{"dependencies":[],"__proto__":{"polluted":1},"metadataByKey":{"__proto__":{"key":"a@1","name":"a","version":"1","status":"ok"}},"extra":"dropped"}',
+    );
+    const snap = validateSnapshot(raw) as unknown as Record<string, unknown>;
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(snap.extra).toBeUndefined();
+    expect(Object.getPrototypeOf(snap.metadataByKey)).toBeNull();
+  });
+});
