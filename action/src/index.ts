@@ -8,7 +8,7 @@ import {
   isValidFailThreshold,
 } from '@orvian/core/formatters';
 import { RequestCache } from '@orvian/core/cache';
-import { compareSnapshots } from '@orvian/core/diffEngine';
+import { compareSnapshots, dependencySource } from '@orvian/core/diffEngine';
 import {
   exportSnapshotToJson,
   exportSnapshotToMarkdown,
@@ -18,7 +18,7 @@ import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/covera
 import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
-import type { SnapshotDiff } from '@orvian/core/types';
+import type { ScanSnapshot, SnapshotDiff } from '@orvian/core/types';
 
 export interface ActionEnv {
   [key: string]: string | undefined;
@@ -119,6 +119,65 @@ function escapeCommandData(value: string): string {
   return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 }
 
+const ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
+const MAX_LISTED_CHANGES = 10;
+
+/** Parses allowed-sources: comma-separated hosts (host or host:port), compared case-insensitively. */
+function parseAllowedSources(raw: string): Set<string> {
+  const hosts = raw
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (hosts.length === 0) {
+    throw new Error('allowed-sources must list at least one host, for example registry.npmjs.org.');
+  }
+  for (const host of hosts) {
+    if (!ALLOWED_SOURCE_RE.test(host)) {
+      throw new Error(
+        `Invalid allowed-sources entry "${host}". Use host names such as registry.npmjs.org or npm.example.com:8443, without a scheme or path.`,
+      );
+    }
+  }
+  return new Set(hosts);
+}
+
+function listChanges(items: string[]): string {
+  const shown = items.slice(0, MAX_LISTED_CHANGES).join('; ');
+  const rest = items.length - MAX_LISTED_CHANGES;
+  return rest > 0 ? `${shown}; and ${rest} more` : shown;
+}
+
+interface SourceGateResult {
+  integrityChanges: string[];
+  disallowedSources: string[];
+}
+
+/** Integrity changes at the same version, and source changes to sources not in allowed-sources. */
+function evaluateSourceGate(
+  diff: SnapshotDiff,
+  current: ScanSnapshot,
+  allowedSources: ReadonlySet<string>,
+): SourceGateResult {
+  const integrityChanges: string[] = [];
+  const disallowedSources: string[] = [];
+  for (const change of diff.dependencyChanges) {
+    if (change.kind === 'integrity_changed') {
+      integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === 'source_changed') {
+      const sources = new Set(
+        current.dependencies.filter((d) => d.name === change.packageName).map(dependencySource),
+      );
+      const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
+      if (disallowed.length > 0) {
+        disallowedSources.push(
+          `${change.packageName} (${change.previousValue} -> ${disallowed.join(', ')})`,
+        );
+      }
+    }
+  }
+  return { integrityChanges, disallowedSources };
+}
+
 type CommandKind = 'error' | 'warning' | 'notice';
 
 interface ActionOptions {
@@ -163,6 +222,15 @@ async function runGitHubActionUnchecked(
   const writeSummary = getBoolInput(env, 'write-summary', true);
   const generateSarif = getBoolInput(env, 'generate-sarif', false);
   const excludeScopes = normalizeExcludedNamespaces(getInput(env, 'exclude-scopes', ''));
+  const failOnIntegrityChange = getBoolInput(env, 'fail-on-integrity-change', true);
+  const failOnSourceChange = getBoolInput(env, 'fail-on-source-change', true);
+  let allowedSources: Set<string>;
+  try {
+    allowedSources = parseAllowedSources(getInput(env, 'allowed-sources', 'registry.npmjs.org'));
+  } catch (err) {
+    command('error', err instanceof Error ? err.message : String(err));
+    return 2;
+  }
 
   if (!isValidFailThreshold(failOnRaw)) {
     command('error', `Invalid fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.`);
@@ -322,6 +390,30 @@ async function runGitHubActionUnchecked(
       'error', `Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? '' : 's'}: the lockfile does not match what npm would install. See the job summary.`,
     );
     return 1;
+  }
+
+  if (diff) {
+    const gate = evaluateSourceGate(diff, current, allowedSources);
+    let gateFailed = false;
+    if (gate.integrityChanges.length > 0) {
+      gateFailed ||= failOnIntegrityChange;
+      command(
+        failOnIntegrityChange ? 'error' : 'warning',
+        sanitizeText(
+          `Integrity changed without a version change compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile now points at different content.${failOnIntegrityChange ? ' Set fail-on-integrity-change: false to only warn.' : ''}`,
+        ),
+      );
+    }
+    if (gate.disallowedSources.length > 0) {
+      gateFailed ||= failOnSourceChange;
+      command(
+        failOnSourceChange ? 'error' : 'warning',
+        sanitizeText(
+          `Resolved source changed to a source not in allowed-sources (${[...allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? ' Set fail-on-source-change: false to only warn.' : ''}`,
+        ),
+      );
+    }
+    if (gateFailed) return 1;
   }
 
   if (baseUnreadableReason && failOnNewRaw !== 'none') {

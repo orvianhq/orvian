@@ -46,7 +46,7 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
 }
 
 /** Where a dependency is fetched from: URL host, or a short label for non-URL sources. */
-function sourceOf(dep: DependencyRecord): string {
+export function dependencySource(dep: DependencyRecord): string {
   if (dep.sourceType === 'local') return 'local';
   if (!dep.resolvedUrl) return 'no resolved URL';
   try {
@@ -59,7 +59,7 @@ function sourceOf(dep: DependencyRecord): string {
 }
 
 function sourceSet(deps: readonly DependencyRecord[]): string {
-  return Array.from(new Set(deps.map(sourceOf))).sort().join(', ');
+  return Array.from(new Set(deps.map(dependencySource))).sort().join(', ');
 }
 
 function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
