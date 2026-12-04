@@ -243,7 +243,66 @@ describe('Orvian Node 24 GitHub Action', () => {
     }
   });
 
-  it('only warns when the base cannot be read and fail-on-new is none', async () => {
+  async function runWithoutBase(extra: Record<string, string>, files?: Record<string, string>) {
+    const dir = await gitRepo(files ?? { 'package-lock.json': vulnerableLock });
+    try {
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: dir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+          ...extra,
+        },
+      });
+      return { code, logs: logs.join('\n'), dir };
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('fails closed (exit 2) by default when the base cannot be read, for the source and integrity gate', async () => {
+    const { code, logs } = await runWithoutBase({});
+    expect(code).toBe(2);
+    expect(logs).toMatch(/::error::.*source and integrity.*fetch-depth: 0/);
+  });
+
+  it('fails closed when only one of the source and integrity checks is enabled', async () => {
+    expect((await runWithoutBase({ 'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false' })).code).toBe(2);
+    expect((await runWithoutBase({ 'INPUT_FAIL-ON-SOURCE-CHANGE': 'false' })).code).toBe(2);
+  });
+
+  it('fails closed (exit 2) by default when the base lockfile cannot be parsed', async () => {
+    const dir = await gitRepo({ 'package-lock.json': 'not json' });
+    try {
+      execFileSync('git', ['branch', '-q', 'main'], { cwd: dir });
+      await fs.writeFile(path.join(dir, 'package-lock.json'), vulnerableLock);
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: dir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+        },
+      });
+      expect(code).toBe(2);
+      expect(logs.join('\n')).toMatch(/::error::.*source and integrity/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('only warns when the base cannot be read and fail-on-new and both gate checks are off', async () => {
     const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
     try {
       const logs: string[] = [];
@@ -259,6 +318,8 @@ describe('Orvian Node 24 GitHub Action', () => {
           INPUT_LOCKFILE: 'package-lock.json',
           'INPUT_LOCAL-ONLY': 'true',
           'INPUT_COMPARE-BASE': 'true',
+          'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false',
+          'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
         },
       });
       expect(code).toBe(0);
