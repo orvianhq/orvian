@@ -1969,6 +1969,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
   const allVulnIds = /* @__PURE__ */ new Set();
   let failedBatches = 0;
   let totalBatches = 0;
+  let unfinishedPagination = 0;
   for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -1977,6 +1978,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     let pending = slice.map((dep) => ({
       dep
     }));
+    const failedBeforeSlice = failedBatches;
     let pageGuard = 0;
     while (pending.length > 0 && pageGuard < 5) {
       pageGuard++;
@@ -2000,7 +2002,13 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
           fetchImpl,
           allowedOrigins: OSV_ALLOWED_ORIGINS
         });
-        const results = Array.isArray(response?.results) ? response.results : [];
+        const rawResults = response?.results;
+        if (!Array.isArray(rawResults) || rawResults.length !== pending.length || rawResults.some((r) => !r || typeof r !== "object" || Array.isArray(r))) {
+          throw new Error(
+            `malformed response: expected ${pending.length} results, received ${Array.isArray(rawResults) ? rawResults.length : "none"}`
+          );
+        }
+        const results = rawResults;
         const nextPending = [];
         for (let idx = 0; idx < pending.length; idx++) {
           const item = pending[idx];
@@ -2035,6 +2043,14 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
         break;
       }
     }
+    if (pending.length > 0 && failedBatches === failedBeforeSlice) {
+      unfinishedPagination += pending.length;
+    }
+  }
+  if (unfinishedPagination > 0) {
+    warnings.push(
+      `OSV pagination did not finish for ${unfinishedPagination} ${unfinishedPagination === 1 ? "package" : "packages"}; results for them may be incomplete.`
+    );
   }
   if (failedBatches > 0 && failedBatches === totalBatches) {
     return {
@@ -2158,7 +2174,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     if (pkgCmp !== 0) return pkgCmp;
     return a.id.localeCompare(b.id);
   });
-  const status = failedBatches > 0 || failedDetailCount > 0 ? "partial" : "ok";
+  const status = failedBatches > 0 || failedDetailCount > 0 || unfinishedPagination > 0 ? "partial" : "ok";
   return {
     findings,
     status,

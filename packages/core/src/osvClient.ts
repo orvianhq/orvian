@@ -189,6 +189,7 @@ export async function queryOsvVulnerabilities(
 
   let failedBatches = 0;
   let totalBatches = 0;
+  let unfinishedPagination = 0;
 
   for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
     if (signal?.aborted) {
@@ -200,6 +201,7 @@ export async function queryOsvVulnerabilities(
       dep,
     }));
 
+    const failedBeforeSlice = failedBatches;
     let pageGuard = 0;
     while (pending.length > 0 && pageGuard < 5) {
       pageGuard++;
@@ -225,7 +227,19 @@ export async function queryOsvVulnerabilities(
           allowedOrigins: OSV_ALLOWED_ORIGINS,
         });
 
-        const results = Array.isArray(response?.results) ? response.results : [];
+        // OSV returns exactly one result object per query, in order. Anything else is a
+        // truncated or malformed response and must not be read as "no advisories".
+        const rawResults: unknown = response?.results;
+        if (
+          !Array.isArray(rawResults) ||
+          rawResults.length !== pending.length ||
+          rawResults.some((r) => !r || typeof r !== 'object' || Array.isArray(r))
+        ) {
+          throw new Error(
+            `malformed response: expected ${pending.length} results, received ${Array.isArray(rawResults) ? rawResults.length : 'none'}`,
+          );
+        }
+        const results = rawResults as OsvBatchResultEntry[];
         const nextPending: Array<{ dep: DependencyRecord; pageToken?: string }> = [];
 
         for (let idx = 0; idx < pending.length; idx++) {
@@ -264,6 +278,17 @@ export async function queryOsvVulnerabilities(
         break;
       }
     }
+
+    // A failed batch is already counted; only flag slices that stopped at the page limit.
+    if (pending.length > 0 && failedBatches === failedBeforeSlice) {
+      unfinishedPagination += pending.length;
+    }
+  }
+
+  if (unfinishedPagination > 0) {
+    warnings.push(
+      `OSV pagination did not finish for ${unfinishedPagination} ${unfinishedPagination === 1 ? 'package' : 'packages'}; results for them may be incomplete.`,
+    );
   }
 
   if (failedBatches > 0 && failedBatches === totalBatches) {
@@ -409,7 +434,8 @@ export async function queryOsvVulnerabilities(
     return a.id.localeCompare(b.id);
   });
 
-  const status = failedBatches > 0 || failedDetailCount > 0 ? 'partial' : 'ok';
+  const status =
+    failedBatches > 0 || failedDetailCount > 0 || unfinishedPagination > 0 ? 'partial' : 'ok';
 
   return {
     findings,
