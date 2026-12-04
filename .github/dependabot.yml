@@ -8,6 +8,10 @@ updates:
       time: '06:00'
       timezone: America/Toronto
     open-pull-requests-limit: 5
+    ignore:
+      # Major upgrades are done deliberately, not via automated PRs.
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
     groups:
       dev-dependencies:
         dependency-type: development
@@ -28,3 +32,7 @@ updates:
       time: '06:00'
       timezone: America/Toronto
     open-pull-requests-limit: 3
+    ignore:
+      # Major upgrades are done deliberately, not via automated PRs.
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
