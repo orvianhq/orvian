@@ -115,7 +115,7 @@ async function appendOutput(filePath: string | undefined, key: string, value: st
 }
 
 /** Workflow command data escaping, as in @actions/core: keeps a message on one line. */
-function escapeCommandData(value: string): string {
+export function escapeCommandData(value: string): string {
   return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 }
 

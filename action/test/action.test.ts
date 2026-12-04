@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { runGitHubAction } from '../src/index';
+import { escapeCommandData, runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
   it('rejects an oversized lockfile before reading it (audit #15)', async () => {
@@ -65,6 +65,32 @@ describe('Orvian Node 24 GitHub Action', () => {
         expect(code).toBe(2);
         expect(logs).not.toMatch(/^::error::pwned/m);
         expect(logs.split('\n').filter((l) => l.startsWith('::'))).toHaveLength(1);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('escapes %, CR and LF in workflow command data', () => {
+      expect(escapeCommandData('a%b\r\nc')).toBe('a%25b%0D%0Ac');
+      expect(escapeCommandData('%0A::error::x')).toBe('%250A::error::x');
+    });
+
+    it('keeps an unsanitized input value on one workflow command line', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-cmd-raw-'));
+      try {
+        await fs.writeFile(
+          path.join(dir, 'package-lock.json'),
+          JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }),
+        );
+        // fail-on reaches the annotation without sanitizeText, so only escaping protects it.
+        const { code, logs } = await runIn(dir, {
+          'INPUT_FAIL-ON': 'high\r\n::error::injected %0A',
+        });
+        expect(code).toBe(2);
+        const commandLines = logs.split('\n').filter((l) => l.startsWith('::'));
+        expect(commandLines).toHaveLength(1);
+        expect(logs).not.toMatch(/^::error::injected/m);
+        expect(commandLines[0]).toContain('high%0D%0A::error::injected %250a');
       } finally {
         await fs.rm(dir, { recursive: true, force: true });
       }
