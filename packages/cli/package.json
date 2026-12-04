@@ -1,5 +1,5 @@
 {
-  "name": "@orvian/cli",
+  "name": "@orvianlabs/cli",
   "version": "0.2.0",
   "description": "Static dependency analysis, OSV advisory matching, npm metadata inspection and snapshot comparison for npm lockfiles.",
   "type": "module",

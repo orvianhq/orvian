@@ -1,4 +1,4 @@
-# @orvian/cli
+# @orvianlabs/cli
 
 Static dependency inventory, OSV advisory matching, npm registry metadata inspection and snapshot comparison for npm `package-lock.json` (versions 2 and 3).
 
