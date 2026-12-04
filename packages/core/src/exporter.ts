@@ -265,7 +265,7 @@ export function exportSnapshotToMarkdown(
     lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
     lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
     lines.push(
-      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}`,
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`,
     );
     lines.push('');
 

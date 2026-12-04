@@ -1,3 +1,4 @@
+import { integrityConflicts } from './security';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
@@ -44,6 +45,23 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
   return entries.length > 0 ? entries.join('; ') : 'None';
 }
 
+/** Where a dependency is fetched from: URL host, or a short label for non-URL sources. */
+function sourceOf(dep: DependencyRecord): string {
+  if (dep.sourceType === 'local') return 'local';
+  if (!dep.resolvedUrl) return 'no resolved URL';
+  try {
+    const url = new URL(dep.resolvedUrl);
+    if (url.protocol === 'https:' || url.protocol === 'http:') return url.host;
+    return url.host ? `${url.protocol}//${url.host}` : url.protocol;
+  } catch {
+    return dep.resolvedUrl.slice(0, 80);
+  }
+}
+
+function sourceSet(deps: readonly DependencyRecord[]): string {
+  return Array.from(new Set(deps.map(sourceOf))).sort().join(', ');
+}
+
 function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -66,6 +84,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
   let addedDependencies = 0;
   let removedDependencies = 0;
   let versionChanges = 0;
+  let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
 
   const observedAt = current.completedAt ?? current.createdAt;
@@ -131,6 +150,45 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         source: 'lockfile',
         explanation: `Resolved version changed from ${prevVersions} to ${currVersions}.`,
       });
+    }
+
+    // Source host changes: npm will fetch this package from somewhere else.
+    const prevSources = sourceSet(prevDeps);
+    const currSources = sourceSet(currDeps);
+    if (prevSources !== currSources) {
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-src:${name}:${prevSources}->${currSources}`,
+        kind: 'source_changed',
+        classification: 'security',
+        packageName: name,
+        relevantVersion: currVersions,
+        previousValue: prevSources,
+        currentValue: currSources,
+        observedAt,
+        source: 'lockfile',
+        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}. Check that the new source is expected.`,
+      });
+    } else {
+      // Same version and source but different integrity: the tarball itself changed.
+      for (const currDep of currDeps) {
+        const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+        if (!prevDep?.integrity || !currDep.integrity) continue;
+        if (!integrityConflicts(prevDep.integrity, currDep.integrity)) continue;
+        sourceChanges++;
+        dependencyChanges.push({
+          id: `dep-int:${name}@${currDep.resolvedVersion}`,
+          kind: 'integrity_changed',
+          classification: 'security',
+          packageName: name,
+          relevantVersion: currDep.resolvedVersion,
+          previousValue: prevDep.integrity.slice(0, 80),
+          currentValue: currDep.integrity.slice(0, 80),
+          observedAt,
+          source: 'lockfile',
+          explanation: `Integrity of ${name}@${currDep.resolvedVersion} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
+        });
+      }
     }
 
     // Metadata comparison for registry packages present in both scans
@@ -323,6 +381,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
       newAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_added').length,
       resolvedAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_resolved').length,
       metadataChanges: metadataChanges.length,
+      sourceChanges,
     },
   };
 }

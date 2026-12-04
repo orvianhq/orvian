@@ -736,6 +736,20 @@ function formatScripts(scripts) {
   );
   return entries.length > 0 ? entries.join("; ") : "None";
 }
+function sourceOf(dep) {
+  if (dep.sourceType === "local") return "local";
+  if (!dep.resolvedUrl) return "no resolved URL";
+  try {
+    const url = new URL(dep.resolvedUrl);
+    if (url.protocol === "https:" || url.protocol === "http:") return url.host;
+    return url.host ? `${url.protocol}//${url.host}` : url.protocol;
+  } catch {
+    return dep.resolvedUrl.slice(0, 80);
+  }
+}
+function sourceSet(deps) {
+  return Array.from(new Set(deps.map(sourceOf))).sort().join(", ");
+}
 function arraysEqual(a, b) {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
@@ -755,6 +769,7 @@ function compareSnapshots(previous, current) {
   let addedDependencies = 0;
   let removedDependencies = 0;
   let versionChanges = 0;
+  let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
   const observedAt = current.completedAt ?? current.createdAt;
   for (const name of allNames) {
@@ -813,6 +828,42 @@ function compareSnapshots(previous, current) {
         source: "lockfile",
         explanation: `Resolved version changed from ${prevVersions} to ${currVersions}.`
       });
+    }
+    const prevSources = sourceSet(prevDeps);
+    const currSources = sourceSet(currDeps);
+    if (prevSources !== currSources) {
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-src:${name}:${prevSources}->${currSources}`,
+        kind: "source_changed",
+        classification: "security",
+        packageName: name,
+        relevantVersion: currVersions,
+        previousValue: prevSources,
+        currentValue: currSources,
+        observedAt,
+        source: "lockfile",
+        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}. Check that the new source is expected.`
+      });
+    } else {
+      for (const currDep of currDeps) {
+        const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+        if (!prevDep?.integrity || !currDep.integrity) continue;
+        if (!integrityConflicts(prevDep.integrity, currDep.integrity)) continue;
+        sourceChanges++;
+        dependencyChanges.push({
+          id: `dep-int:${name}@${currDep.resolvedVersion}`,
+          kind: "integrity_changed",
+          classification: "security",
+          packageName: name,
+          relevantVersion: currDep.resolvedVersion,
+          previousValue: prevDep.integrity.slice(0, 80),
+          currentValue: currDep.integrity.slice(0, 80),
+          observedAt,
+          source: "lockfile",
+          explanation: `Integrity of ${name}@${currDep.resolvedVersion} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
+        });
+      }
     }
     const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
     const currRep = selectRepresentativeMetadata(currDeps, current.metadataByKey);
@@ -959,7 +1010,8 @@ function compareSnapshots(previous, current) {
       versionChanges,
       newAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_added").length,
       resolvedAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_resolved").length,
-      metadataChanges: metadataChanges.length
+      metadataChanges: metadataChanges.length,
+      sourceChanges
     }
   };
 }
@@ -1150,7 +1202,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
     lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
     lines.push(
-      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}`
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`
     );
     lines.push("");
     const allChanges = [
@@ -2760,6 +2812,11 @@ async function runGitHubAction(options) {
   log(
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
   );
+  if (diff && diff.summary.sourceChanges > 0) {
+    log(
+      `::warning::${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
+    );
+  }
   const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
   if (lockfileIssueCount > 0) {
     log(

@@ -181,7 +181,7 @@ export function formatDiffTable(diff: SnapshotDiff): string {
   lines.push(`Baseline: ${diff.previousScanCreatedAt}`);
   lines.push(`Current:  ${diff.currentScanCreatedAt}`);
   lines.push(
-    `Summary:  +${diff.summary.addedDependencies} added, -${diff.summary.removedDependencies} removed, ${diff.summary.versionChanges} updated, +${diff.summary.newAdvisories} new advisories, -${diff.summary.resolvedAdvisories} resolved advisories, ${diff.summary.metadataChanges} metadata changes`,
+    `Summary:  +${diff.summary.addedDependencies} added, -${diff.summary.removedDependencies} removed, ${diff.summary.versionChanges} updated, +${diff.summary.newAdvisories} new advisories, -${diff.summary.resolvedAdvisories} resolved advisories, ${diff.summary.metadataChanges} metadata changes, ${diff.summary.sourceChanges ?? 0} source or integrity changes`,
   );
 
   if (diff.unavailableMetadataComparisons > 0) {

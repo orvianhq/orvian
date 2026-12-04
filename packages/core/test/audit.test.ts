@@ -445,3 +445,57 @@ describe('audit #8: workspace (monorepo) lockfiles', () => {
     expect(snap.stats.localPackages).toBe(4);
   });
 });
+
+describe('audit #3: diffs report source host and integrity changes', () => {
+  const entry = (version: string, host: string, integrity?: string) => ({
+    version,
+    resolved: `https://${host}/lodash/-/lodash-${version}.tgz`,
+    ...(integrity ? { integrity } : {}),
+  });
+  const scan = (pkg: Record<string, unknown>) =>
+    runLockfileScan(
+      lockfile({ '': { dependencies: { lodash: '4' } }, 'node_modules/lodash': pkg }),
+      'package-lock.json',
+      { localOnly: true },
+    );
+
+  it('reports a package whose resolved host moved, same version', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org')),
+      await scan(entry('4.17.21', 'evil.example')),
+    );
+    const change = diff.dependencyChanges.find((c) => c.kind === 'source_changed');
+    expect(change).toMatchObject({
+      packageName: 'lodash',
+      previousValue: 'registry.npmjs.org',
+      currentValue: 'evil.example',
+    });
+    expect(diff.summary.sourceChanges).toBe(1);
+    expect(formatDiffTable(diff)).toMatch(/source_changed.*registry\.npmjs\.org -> evil\.example/);
+  });
+
+  it('reports a host move that comes with a version change', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.20', 'registry.npmjs.org')),
+      await scan(entry('4.17.21', 'npm.mirror.example')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind).sort()).toEqual([
+      'source_changed',
+      'version_changed',
+    ]);
+  });
+
+  it('reports changed integrity for the same version and host', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-BBB')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['integrity_changed']);
+  });
+
+  it('reports nothing when sources are unchanged', async () => {
+    const pkg = entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA');
+    const diff = compareSnapshots(await scan(pkg), await scan(pkg));
+    expect(diff.dependencyChanges).toEqual([]);
+  });
+});

@@ -247,6 +247,12 @@ export async function runGitHubAction(options?: {
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`,
   );
 
+  if (diff && diff.summary.sourceChanges > 0) {
+    log(
+      `::warning::${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? '' : 's'} compared with the base branch. See the job summary.`,
+    );
+  }
+
   const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
   if (lockfileIssueCount > 0) {
     log(
