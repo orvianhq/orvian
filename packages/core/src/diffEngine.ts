@@ -257,7 +257,10 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         currentValue: currMeta.maintainers.length ? currMeta.maintainers.join(', ') : 'None listed',
         observedAt: metaObservedAt,
         source: 'npm registry',
-        explanation: `Maintainer list changed (${parts.join('; ')}). Maintainer changes are informational and are not proof of compromise.`,
+        explanation:
+          prevRep.dep.resolvedVersion === currRep.dep.resolvedVersion
+            ? `The maintainers listed in the npm manifest of ${name}@${relevantVersion} differ between the two scans (${parts.join('; ')}). This is informational and not proof of compromise.`
+            : `Maintainers recorded when ${name}@${prevRep.dep.resolvedVersion} and ${name}@${currRep.dep.resolvedVersion} were published differ (${parts.join('; ')}). Each npm version manifest keeps the maintainers at publish time, so this compares two versions, not who maintains the package today. This is informational and not proof of compromise.`,
       });
     }
 
