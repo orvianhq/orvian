@@ -474,6 +474,41 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(1);
     });
 
+    const httpLock = (integrity: string) =>
+      lock('registry.npmjs.org', integrity).replace(
+        'https://registry.npmjs.org/',
+        'http://registry.npmjs.org/',
+      );
+
+    it('fails (exit 1) by default when a source moves from https to http on the same host', async () => {
+      const { code, logs } = await runPr(lock('registry.npmjs.org', sha('A')), httpLock(sha('A')));
+      expect(code).toBe(1);
+      expect(logs).toMatch(/::error::.*lodash \(registry\.npmjs\.org -> http:\/\/registry\.npmjs\.org\)/);
+    });
+
+    it('fails (exit 1) by default when a newly added dependency resolves over http', async () => {
+      const { code } = await runPr(
+        JSON.stringify({ name: 'pr', lockfileVersion: 3, packages: { '': {} } }),
+        httpLock(sha('A')),
+      );
+      expect(code).toBe(1);
+    });
+
+    it('only warns about an https to http move when fail-on-source-change is false', async () => {
+      const { code, logs } = await runPr(lock('registry.npmjs.org', sha('A')), httpLock(sha('A')), {
+        'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
+      });
+      expect(code).toBe(0);
+      expect(logs).toMatch(/::warning::.*http:\/\/registry\.npmjs\.org/);
+    });
+
+    it('accepts a move from http back to https on an allowed host', async () => {
+      const { code } = await runPr(httpLock(sha('A')), lock('registry.npmjs.org', sha('A')), {
+        'INPUT_FAIL-ON-SOURCE-CHANGE': 'true',
+      });
+      expect(code).toBe(0);
+    });
+
     it('accepts a source change to a host listed in allowed-sources', async () => {
       const { code, logs } = await runPr(
         lock('registry.npmjs.org', sha('A')),

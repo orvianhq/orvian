@@ -476,6 +476,21 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     expect(formatDiffTable(diff)).toMatch(/source_changed.*registry\.npmjs\.org -> evil\.example/);
   });
 
+  it('reports a move from https to http on the same host as an insecure source change', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org')),
+      await scan({ ...entry('4.17.21', 'registry.npmjs.org'), resolved: 'http://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz' }),
+    );
+    const change = diff.dependencyChanges.find((c) => c.kind === 'source_changed');
+    expect(change).toMatchObject({
+      packageName: 'lodash',
+      previousValue: 'registry.npmjs.org',
+      currentValue: 'http://registry.npmjs.org',
+    });
+    expect(change?.explanation).toMatch(/insecure/i);
+    expect(diff.summary.sourceChanges).toBe(1);
+  });
+
   it('reports a host move that comes with a version change', async () => {
     const diff = compareSnapshots(
       await scan(entry('4.17.20', 'registry.npmjs.org')),
