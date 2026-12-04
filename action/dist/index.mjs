@@ -142,6 +142,28 @@ function integrityConflicts(a, b) {
   }
   return compared;
 }
+var INTEGRITY_ALGORITHM_STRENGTH = {
+  sha1: 1,
+  sha256: 2,
+  sha384: 3,
+  sha512: 4
+};
+function strongestAlgorithm(parsed) {
+  let strongest = 0;
+  for (const algo of parsed.keys()) {
+    strongest = Math.max(strongest, INTEGRITY_ALGORITHM_STRENGTH[algo] ?? 0);
+  }
+  return strongest;
+}
+function integrityChange(previous, current) {
+  const before = parseIntegrity(previous ?? "");
+  if (before.size === 0) return void 0;
+  const after = parseIntegrity(current ?? "");
+  if (after.size === 0) return "removed";
+  if (integrityConflicts(previous, current)) return "conflict";
+  if (strongestAlgorithm(after) < strongestAlgorithm(before)) return "downgraded";
+  return void 0;
+}
 var UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 function sanitizeText(value) {
   return String(value ?? "").replace(UNSAFE_TEXT_RE, (ch) => {
@@ -873,20 +895,21 @@ function compareSnapshots(previous, current) {
     } else {
       for (const currDep of currDeps) {
         const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
-        if (!prevDep?.integrity || !currDep.integrity) continue;
-        if (!integrityConflicts(prevDep.integrity, currDep.integrity)) continue;
+        const change = integrityChange(prevDep?.integrity, currDep.integrity);
+        if (!prevDep?.integrity || !change) continue;
+        const id = `${name}@${currDep.resolvedVersion}`;
         sourceChanges++;
         dependencyChanges.push({
-          id: `dep-int:${name}@${currDep.resolvedVersion}`,
+          id: `dep-int:${id}`,
           kind: "integrity_changed",
           classification: "security",
           packageName: name,
           relevantVersion: currDep.resolvedVersion,
           previousValue: prevDep.integrity.slice(0, 80),
-          currentValue: currDep.integrity.slice(0, 80),
+          currentValue: currDep.integrity?.slice(0, 80) || "None",
           observedAt,
           source: "lockfile",
-          explanation: `Integrity of ${name}@${currDep.resolvedVersion} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
+          explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
         });
       }
     }
@@ -3119,7 +3142,7 @@ async function runGitHubActionUnchecked(options, log) {
       command(
         failOnIntegrityChange ? "error" : "warning",
         sanitizeText(
-          `Integrity changed without a version change compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile now points at different content.${failOnIntegrityChange ? " Set fail-on-integrity-change: false to only warn." : ""}`
+          `Integrity changed, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? " Set fail-on-integrity-change: false to only warn." : ""}`
         )
       );
     }

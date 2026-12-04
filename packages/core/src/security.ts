@@ -145,7 +145,9 @@ function parseIntegrity(value: string): Map<string, Set<string>> {
 
 /**
  * True when two SRI integrity strings share a hash algorithm but no hash value for it.
- * Strings with no algorithm in common cannot be compared and are not a conflict.
+ * Strings with no algorithm in common cannot be compared and are not a conflict; this is
+ * what the registry check needs (npm may store a sha512 the registry never published).
+ * To compare two lockfile versions of one entry, use integrityChange.
  */
 export function integrityConflicts(a: string, b: string): boolean {
   const left = parseIntegrity(a);
@@ -158,6 +160,45 @@ export function integrityConflicts(a: string, b: string): boolean {
     for (const h of hashes) if (other.has(h)) return false;
   }
   return compared;
+}
+
+const INTEGRITY_ALGORITHM_STRENGTH: Readonly<Record<string, number>> = {
+  sha1: 1,
+  sha256: 2,
+  sha384: 3,
+  sha512: 4,
+};
+
+function strongestAlgorithm(parsed: Map<string, Set<string>>): number {
+  let strongest = 0;
+  for (const algo of parsed.keys()) {
+    strongest = Math.max(strongest, INTEGRITY_ALGORITHM_STRENGTH[algo] ?? 0);
+  }
+  return strongest;
+}
+
+/** How a lockfile entry's integrity changed between two lockfiles, at the same version. */
+export type IntegrityChange = 'removed' | 'downgraded' | 'conflict';
+
+/**
+ * Compares the integrity of one lockfile entry before and after a change.
+ * - removed: the previous entry had integrity, the current one has none
+ * - conflict: an algorithm in common, but no hash value in common
+ * - downgraded: the strongest algorithm is weaker than before (for example sha512 to
+ *   sha1 only), even if a weaker hash still matches
+ * Adding integrity, or adding a stronger algorithm, is not a change.
+ */
+export function integrityChange(
+  previous: string | undefined,
+  current: string | undefined,
+): IntegrityChange | undefined {
+  const before = parseIntegrity(previous ?? '');
+  if (before.size === 0) return undefined;
+  const after = parseIntegrity(current ?? '');
+  if (after.size === 0) return 'removed';
+  if (integrityConflicts(previous!, current!)) return 'conflict';
+  if (strongestAlgorithm(after) < strongestAlgorithm(before)) return 'downgraded';
+  return undefined;
 }
 
 // C0/C1 control characters (including ESC, CR, LF, BEL), DEL, and bidirectional overrides.
