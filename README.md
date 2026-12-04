@@ -113,7 +113,7 @@ npm installs the tarball named by an entry's `resolved` URL (verified against `i
 
 - An absence of known advisories does not prove a dependency is safe.
 - Published advisory severity is not the same as exploitability in a given project.
-- Deprecations, maintainer changes and install scripts are informational and are not evidence of compromise.
+- Deprecations, install scripts and maintainer differences are informational and are not evidence of compromise. Maintainer differences compare the maintainers recorded when each version was published, not who maintains a package today.
 - If OSV or the npm registry cannot be reached, the scan is reported as partial and exits `2` unless `--allow-partial` is set. Failed lookups are never reported as clean.
 
 ## Documentation

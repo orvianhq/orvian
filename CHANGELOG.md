@@ -32,7 +32,7 @@ Initial public source release. Version `0.2.0` in the package manifests; not yet
 ### Core (`packages/core`)
 - npm `package-lock.json` v2/v3 parser with dependency paths (`introducedBy`) and production/development classification.
 - OSV batch advisory matching with withdrawn-advisory filtering and CVSS v3 base score calculation.
-- npm registry metadata inspection (deprecations, install scripts) and maintainer-list changes between snapshots.
+- npm registry metadata inspection (deprecations, install scripts) and differences in publish-time maintainers between the versions in two snapshots.
 - Snapshot comparison and JSON, Markdown and SARIF 2.1.0 export.
 - HTTPS origin allowlist, input validation, private-registry exclusion and URL credential stripping.
 - Bounded concurrency, timeouts, retries and cancellation for network calls. Failed lookups are reported as partial, never as clean.
