@@ -9,7 +9,7 @@ const outFile = path.join(rootDir, 'action', 'dist', 'index.mjs');
 await fs.mkdir(path.dirname(outFile), { recursive: true });
 
 await build({
-  entryPoints: [path.join(rootDir, 'action', 'src', 'index.ts')],
+  entryPoints: [path.join(rootDir, 'action', 'src', 'main.ts')],
   outfile: outFile,
   bundle: true,
   platform: 'node',
