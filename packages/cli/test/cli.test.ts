@@ -38,8 +38,17 @@ describe('Orvian CLI', () => {
       });
       expect(code).toBe(1);
       expect(out).toMatch(/lockfile source findings \(1\)/i);
-      expect(out).not.toContain('lodash@4.17.21 ');
+      expect(out).toMatch(/says lodash@4\.17\.21 but its resolved tarball is lodash@4\.17\.20/);
       expect(err).toMatch(/lockfile source finding/i);
+
+      let json = '';
+      await runCli(['scan', '--local-only', '--format', 'json'], {
+        stdout: (t) => (json += t),
+        stderr: () => {},
+        cwd: tmpDir,
+      });
+      const report = JSON.parse(json) as { dependencies: Array<{ name: string; resolvedVersion: string }> };
+      expect(report.dependencies.map((d) => `${d.name}@${d.resolvedVersion}`)).toEqual(['lodash@4.17.20']);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

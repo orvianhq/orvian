@@ -66,9 +66,19 @@ Options:
 
 Exit codes:
   0  Completed without exceeding failure thresholds
-  1  Failure threshold exceeded (--fail-on or --fail-on-new)
+  1  Failure threshold exceeded (--fail-on or --fail-on-new), or the lockfile
+     does not match what npm would install (lockfile source findings)
   2  Invalid usage, unreadable lockfile, or incomplete scan (unless --allow-partial)
 `;
+
+function reportLockfileIssues(snapshot: ScanSnapshot, io: CliIo): boolean {
+  const count = snapshot.lockfileIssues?.length ?? 0;
+  if (count === 0) return false;
+  io.stderr(
+    `Lockfile source findings: ${count}. The lockfile does not match what npm would install; see the report.\n`,
+  );
+  return true;
+}
 
 interface ParsedArgs {
   command: string | undefined;
@@ -269,6 +279,8 @@ export async function runCli(
 
       await emitOutput(rendered, outputPath, cwd, io);
 
+      if (reportLockfileIssues(snapshot, io)) return 1;
+
       if (snapshot.status === 'partial' && !allowPartial) {
         io.stderr(
           'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n',
@@ -302,6 +314,8 @@ export async function runCli(
         snapshot,
       };
       await emitOutput(JSON.stringify(envelope, null, 2), outputPath, cwd, io);
+
+      if (reportLockfileIssues(snapshot, io)) return 1;
 
       if (snapshot.status === 'partial' && !allowPartial) {
         io.stderr(
@@ -369,6 +383,8 @@ export async function runCli(
       }
 
       await emitOutput(rendered, outputPath, cwd, io);
+
+      if (reportLockfileIssues(current, io)) return 1;
 
       if (current.status === 'partial' && !allowPartial) {
         io.stderr(

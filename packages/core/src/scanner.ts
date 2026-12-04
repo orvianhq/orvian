@@ -2,9 +2,15 @@ import { RequestCache, sharedRequestCache } from './cache';
 import { LockfileParseError, parsePackageLock, type ParsedLockfile } from './lockfileParser';
 import { fetchNpmPackageMetadata } from './npmClient';
 import { queryOsvVulnerabilities } from './osvClient';
-import { matchesExcludedNamespace, normalizeExcludedNamespaces } from './security';
+import {
+  integrityConflicts,
+  matchesExcludedNamespace,
+  normalizeExcludedNamespaces,
+} from './security';
 import { computeScanStats } from './stats';
 import type {
+  DependencyRecord,
+  LockfileIssue,
   PackageMetadata,
   ScanProgress,
   ScanSnapshot,
@@ -78,6 +84,33 @@ export interface RunScanOptions {
   now?: () => string;
 }
 
+/**
+ * Compares lockfile integrity with the registry's dist.integrity for the same version.
+ * A disagreement means the lockfile does not describe the published tarball.
+ */
+function appendIntegrityIssues(
+  issues: LockfileIssue[],
+  warnings: string[],
+  dependencies: readonly DependencyRecord[],
+  metadataByKey: Readonly<Record<string, PackageMetadata>>,
+): void {
+  for (const dep of dependencies) {
+    const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
+    if (!dep.integrity || !registryIntegrity) continue;
+    if (!integrityConflicts(dep.integrity, registryIntegrity)) continue;
+    const message = `${dep.paths[0] ?? dep.key}: lockfile integrity for ${dep.name}@${dep.resolvedVersion} does not match the integrity published by the npm registry.`;
+    issues.push({
+      kind: 'integrity_mismatch',
+      path: dep.paths[0] ?? dep.key,
+      packageKey: dep.key,
+      claimed: dep.integrity.slice(0, 120),
+      actual: registryIntegrity.slice(0, 120),
+      message,
+    });
+    warnings.push(message);
+  }
+}
+
 export async function runLockfileScan(
   rawText: string,
   fileName: string,
@@ -103,13 +136,15 @@ export async function runLockfileScan(
     vulnerabilities: VulnerabilityFinding[];
     vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
     withdrawnAdvisoriesFiltered: number;
+    lockfileIssues: LockfileIssue[];
   } = {
     metadataByKey: {},
     vulnerabilities: [],
     vulnerabilityQueryStatus: localOnly ? 'skipped' : 'pending',
     withdrawnAdvisoriesFiltered: 0,
+    lockfileIssues: [...parsed.issues],
   };
-  const warnings = [...parsed.warnings];
+  const warnings = [...parsed.warnings, ...parsed.issues.map((i) => i.message)];
 
   const queryableCount = localOnly
     ? 0
@@ -142,6 +177,7 @@ export async function runLockfileScan(
     vulnerabilities: state.vulnerabilities,
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    lockfileIssues: state.lockfileIssues,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -276,6 +312,8 @@ export async function runLockfileScan(
     return cancelledSnapshot;
   }
 
+  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.dependencies, state.metadataByKey);
+
   const finalStats = computeScanStats(
     parsed.dependencies,
     state.metadataByKey,
@@ -327,13 +365,17 @@ export async function rescanSnapshotDependencies(
     vulnerabilities: VulnerabilityFinding[];
     vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
     withdrawnAdvisoriesFiltered: number;
+    lockfileIssues: LockfileIssue[];
   } = {
     metadataByKey: {},
     vulnerabilities: [],
     vulnerabilityQueryStatus: localOnly ? 'skipped' : 'pending',
     withdrawnAdvisoriesFiltered: 0,
+    lockfileIssues: (sourceSnapshot.lockfileIssues ?? []).filter(
+      (i) => i.kind !== 'integrity_mismatch',
+    ),
   };
-  const warnings: string[] = [];
+  const warnings: string[] = state.lockfileIssues.map((i) => i.message);
 
   const queryableCount = localOnly
     ? 0
@@ -366,6 +408,7 @@ export async function rescanSnapshotDependencies(
     vulnerabilities: state.vulnerabilities,
     vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
     withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    lockfileIssues: state.lockfileIssues,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       sourceSnapshot.dependencies,
@@ -476,6 +519,8 @@ export async function rescanSnapshotDependencies(
     });
     return cancelled;
   }
+
+  appendIntegrityIssues(state.lockfileIssues, warnings, sourceSnapshot.dependencies, state.metadataByKey);
 
   const finalStats = computeScanStats(
     sourceSnapshot.dependencies,

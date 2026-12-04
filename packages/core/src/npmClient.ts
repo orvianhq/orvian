@@ -30,6 +30,13 @@ interface RawNpmVersionManifest {
   scripts?: unknown;
   maintainers?: unknown;
   _npmUser?: unknown;
+  dist?: unknown;
+}
+
+function extractDistIntegrity(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const integrity = (raw as Record<string, unknown>).integrity;
+  return typeof integrity === 'string' && integrity.trim() ? integrity.trim().slice(0, 1024) : undefined;
 }
 
 export interface FetchNpmMetadataOptions {
@@ -209,6 +216,7 @@ export async function fetchNpmPackageMetadata(
               publisher: extractPublisher(raw._npmUser),
               installScripts: extractInstallScripts(raw.scripts),
               license: extractLicenseString(raw.license) ?? dep.licenseFromLockfile,
+              registryIntegrity: extractDistIntegrity(raw.dist),
               description:
                 typeof raw.description === 'string'
                   ? raw.description.trim().slice(0, 500)

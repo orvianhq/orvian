@@ -44,7 +44,7 @@ Without `--local-only`, package names and versions are sent to `api.osv.dev` and
 ## Exit codes
 
 - `0`: completed without exceeding configured thresholds
-- `1`: `--fail-on` or `--fail-on-new` threshold exceeded
+- `1`: `--fail-on` or `--fail-on-new` threshold exceeded, or lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball)
 - `2`: invalid usage, missing or unsupported lockfile, or incomplete upstream data without `--allow-partial`
 
 ## Safety

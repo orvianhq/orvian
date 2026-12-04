@@ -57,7 +57,7 @@ orvian snapshot --output baseline.json
 orvian compare baseline.json --lockfile ./package-lock.json --fail-on-new high
 ```
 
-Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` threshold was exceeded, `2` invalid usage, unreadable or unsupported lockfile, or incomplete upstream data without `--allow-partial`.
+Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` threshold was exceeded or the lockfile does not match what npm would install (see below), `2` invalid usage, unreadable or unsupported lockfile, or incomplete upstream data without `--allow-partial`.
 
 See [`packages/cli/README.md`](packages/cli/README.md) for all options.
 
@@ -96,6 +96,10 @@ npm run build        # packages/cli/dist and action/dist
 ```
 
 If you change anything under `packages/core/src` or `action/src`, run `npm run build:action` and commit the updated `action/dist/index.mjs`. CI fails if the committed bundle does not match the source.
+
+## Lockfile source checks
+
+npm installs the tarball named by an entry's `resolved` URL (verified against `integrity`), not the `version` field. For packages on the public registry, Orvian checks that the tarball path matches the entry's name and version and, when registry metadata is fetched, that the lockfile `integrity` matches the registry's published `dist.integrity`. Disagreements are reported as lockfile source findings, the package is reported under the identity of the tarball, and the CLI and Action exit `1`.
 
 ## Limitations
 

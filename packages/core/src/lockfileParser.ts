@@ -2,9 +2,15 @@ import { BRAND } from './brand';
 import {
   extractLicenseString,
   isPublicNpmRegistryUrl,
+  parseRegistryTarballUrl,
   stripUrlCredentials,
 } from './security';
-import type { DependencyEdge, DependencyRecord, DependencySourceType } from './types';
+import type {
+  DependencyEdge,
+  DependencyRecord,
+  DependencySourceType,
+  LockfileIssue,
+} from './types';
 
 export const MAX_LOCKFILE_BYTES = 15 * 1024 * 1024; // 15 MB
 export const MAX_PACKAGE_ENTRIES = 15_000;
@@ -33,6 +39,8 @@ export interface ParsedLockfile {
   fileName: string;
   dependencies: DependencyRecord[];
   dependencyEdges: DependencyEdge[];
+  /** Entries whose name or version disagree with their resolved registry tarball */
+  issues: LockfileIssue[];
   warnings: string[];
 }
 
@@ -289,6 +297,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
   const byKey = new Map<string, DependencyRecord>();
   const pathToKey = new Map<string, string>();
   const rawEntryByPath = new Map<string, RawLockfilePackage>();
+  const issues: LockfileIssue[] = [];
   let skippedInvalidEntries = 0;
 
   for (const [pkgPath, rawEntry] of packageEntries) {
@@ -308,22 +317,54 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
       continue;
     }
 
-    const actualName = explicitName ?? pathName ?? pkgPath;
-    const version =
+    const claimedName = explicitName ?? pathName ?? pkgPath;
+    const claimedVersion =
       typeof entry.version === 'string' && entry.version.trim()
         ? entry.version.trim()
         : entry.link === true
           ? 'local'
           : '';
+    let actualName = claimedName;
+    let version = claimedVersion;
 
     if (!actualName) {
       skippedInvalidEntries++;
       continue;
     }
 
-    const sourceType = classifySourceType(pkgPath, entry);
-    const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
-    const aliasName = isAlias ? pathName : undefined;
+    let sourceType = classifySourceType(pkgPath, entry);
+
+    // npm installs the tarball named by "resolved" (verified against "integrity"), not the
+    // "version" field. Report what would actually be installed and flag any disagreement.
+    let pendingIssue: Omit<LockfileIssue, 'packageKey'> | undefined;
+    if (sourceType === 'registry' && typeof entry.resolved === 'string') {
+      const tarball = parseRegistryTarballUrl(entry.resolved.trim());
+      const claimed = `${claimedName}@${claimedVersion || '(no version)'}`;
+      if (!tarball) {
+        sourceType = 'unknown';
+        pendingIssue = {
+          kind: 'unrecognized_registry_tarball',
+          path: pkgPath,
+          claimed,
+          actual: stripUrlCredentials(entry.resolved) ?? '',
+          message: `${pkgPath}: resolved URL is on a public registry but is not a recognisable tarball path, so the installed package cannot be identified. Not checked.`,
+        };
+      } else if (tarball.name !== claimedName || tarball.version !== claimedVersion) {
+        const kind =
+          tarball.name !== claimedName ? 'tarball_name_mismatch' : 'tarball_version_mismatch';
+        actualName = tarball.name;
+        version = tarball.version;
+        pendingIssue = {
+          kind,
+          path: pkgPath,
+          claimed,
+          actual: `${tarball.name}@${tarball.version}`,
+          message: `${pkgPath}: lockfile entry says ${claimed} but its resolved tarball is ${tarball.name}@${tarball.version}. npm installs the tarball; reporting ${tarball.name}@${tarball.version}.`,
+        };
+      }
+    }
+
+    const aliasName = pathName && pathName !== actualName ? pathName : undefined;
 
     const directKey = aliasName ?? actualName;
     const direct =
@@ -341,6 +382,11 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
 
     pathToKey.set(pkgPath, key);
     rawEntryByPath.set(pkgPath, entry);
+    if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
+    const lockfileClaim =
+      pendingIssue && pendingIssue.kind !== 'unrecognized_registry_tarball'
+        ? { name: claimedName, version: claimedVersion }
+        : undefined;
 
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
 
@@ -383,6 +429,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
         versionCountForPackage: 1,
         hasInstallScriptInLockfile: entry.hasInstallScript === true,
         licenseFromLockfile: extractLicenseString(entry.license),
+        ...(lockfileClaim ? { lockfileClaim } : {}),
       });
     }
   }
@@ -459,6 +506,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     fileName,
     dependencies,
     dependencyEdges,
+    issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings,
   };
 }

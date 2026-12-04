@@ -20,6 +20,7 @@ export interface ExportedJsonReport {
     status: ScanSnapshot['status'];
     vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
     withdrawnAdvisoriesFiltered: number;
+    lockfileIssues: NonNullable<ScanSnapshot['lockfileIssues']>;
     warnings: string[];
     stats: ScanSnapshot['stats'];
   };
@@ -65,6 +66,7 @@ export function exportSnapshotToJson(
       status: snapshot.status,
       vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
       withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
+      lockfileIssues: snapshot.lockfileIssues ?? [],
       warnings: snapshot.warnings,
       stats: snapshot.stats,
     },
@@ -126,6 +128,24 @@ export function exportSnapshotToMarkdown(
   lines.push('');
   lines.push(`> ${REPORT_DISCLAIMER}`);
   lines.push('');
+
+  const lockfileIssues = snapshot.lockfileIssues ?? [];
+  if (lockfileIssues.length > 0) {
+    lines.push('## Lockfile Source Findings');
+    lines.push('');
+    lines.push(
+      'These lockfile entries do not agree with what npm would install. Review them before merging.',
+    );
+    lines.push('');
+    lines.push('| Finding | Lockfile path | Lockfile says | Resolved / registry |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const issue of lockfileIssues) {
+      lines.push(
+        `| ${issue.kind} | \`${escapeMd(issue.path)}\` | \`${escapeMd(issue.claimed)}\` | \`${escapeMd(issue.actual)}\` |`,
+      );
+    }
+    lines.push('');
+  }
 
   lines.push('## Summary');
   lines.push('');
@@ -300,6 +320,25 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
         aliases: vuln.aliases,
         observedAt: vuln.observedAt,
       },
+    });
+  }
+
+  for (const issue of snapshot.lockfileIssues ?? []) {
+    const ruleId = `orvian/${issue.kind}`;
+    if (!rulesById.has(ruleId)) {
+      rulesById.set(ruleId, {
+        id: ruleId,
+        name: issue.kind,
+        shortDescription: { text: 'Lockfile entry does not match what npm would install' },
+        properties: { tags: ['security', 'dependency', 'lockfile'] },
+      });
+    }
+    results.push({
+      ruleId,
+      level: 'error',
+      message: { text: issue.message },
+      locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
+      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual },
     });
   }
 
