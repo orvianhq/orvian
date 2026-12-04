@@ -4,6 +4,29 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+### Security: internal security audit (2026-12-04)
+
+We ran an internal security review of this repository shortly after making it public. It was not an independent or third-party audit. It found the issues below, and all of them were fixed before any tagged release or npm publication. Each fix has a regression test that reproduces the original problem.
+
+- **Lockfile entries that disagree with their tarball (high).** A pull request could set an entry's `version` to a clean release while `resolved`/`integrity` pointed at a different tarball, which is what npm installs. Orvian now compares public-registry tarball URLs and registry integrity with each entry. It reports and checks the tarball's identity, records a lockfile source finding, and the CLI and Action exit 1. (#8)
+- **Private package names sent to OSV and npm.** Entries without a `resolved` URL (npm's `omit-lockfile-registry-resolved`) were treated as public. They are now never sent and are reported as not checked. (#7)
+- **`fail-on-new` failed open.** With a shallow checkout the base branch was missing and the Action passed. It now exits 2 when `fail-on-new` is set and the base lockfile cannot be read. `fetch-depth: 0` is documented as required. (#9)
+- **Malformed or truncated OSV responses counted as clean.** They now mark the scan partial, as does unfinished pagination. (#10)
+- **Registry mirrors and non-npm sources reported as a complete scan.** Packages that cannot be checked are now listed as not checked by reason, and the scan is partial (exit 2) unless `--allow-unchecked-sources` is given. (#11)
+- **Injection through untrusted text.** Package names, deprecation messages, install scripts and advisory summaries could inject Markdown or HTML into job summaries and terminal escape sequences into CLI output. All such text is now escaped. (#12)
+- **Workspace lockfiles.** Workspace folders and links were counted as production dependencies, and workspace-only dependencies had no introduction path. (#13)
+- **Source changes missing from diffs.** A package moving to another host, or changing integrity at the same version, is now reported. (#14)
+- **Action input handling.** An invalid lockfile now exits 2 instead of crashing with exit 1. Workflow commands are escaped, and lockfiles that are symlinks or resolve outside `GITHUB_WORKSPACE` are refused. (#15)
+- **Resource limits.** File sizes are checked before reading, response bodies are size-capped and covered by the timeout, and redirects are refused. (#16)
+
+Known limitations from the same review that are not changed yet: the "fixed in" version is not narrowed to the installed version's range, `devOptional` packages are counted as production, baseline snapshot files are only size-checked rather than schema-validated, and maintainer changes compare publish-time maintainers of different versions.
+
+### Behaviour changes
+
+- New exit conditions: lockfile source findings (exit 1), packages that cannot be checked (exit 2 unless `--allow-unchecked-sources`), and an unreadable base lockfile with `fail-on-new` in the Action (exit 2).
+- New options: CLI `--allow-unchecked-sources`, Action input `allow-unchecked-sources`, Action output `base-compared`.
+- `--allow-partial` only covers upstream API failures.
+
 Initial public source release. Version `0.2.0` in the package manifests; not yet tagged and not published to npm.
 
 ### Core (`packages/core`)
