@@ -2698,11 +2698,24 @@ async function appendOutput(filePath, key, value) {
   await fs.appendFile(filePath, `${key}=${value}
 `, "utf8");
 }
+function escapeCommandData(value) {
+  return value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
 async function runGitHubAction(options) {
-  const env = options?.env ?? process.env;
-  const cwd = options?.cwd ?? process.cwd();
   const log = options?.log ?? ((m) => process.stdout.write(`${m}
 `));
+  try {
+    return await runGitHubActionUnchecked(options, log);
+  } catch (err) {
+    const message = err instanceof LockfileParseError ? `Lockfile error (${err.code}): ${err.message}` : `Orvian could not complete: ${err instanceof Error ? err.message : String(err)}`;
+    log(`::error::${escapeCommandData(sanitizeText(message))}`);
+    return 2;
+  }
+}
+async function runGitHubActionUnchecked(options, log) {
+  const env = options?.env ?? process.env;
+  const cwd = options?.cwd ?? process.cwd();
+  const command = (kind, message) => log(`::${kind}::${escapeCommandData(message)}`);
   const lockfileInput = getInput(env, "lockfile", "package-lock.json");
   const failOnRaw = getInput(env, "fail-on", "none").toLowerCase();
   const failOnNewRaw = getInput(env, "fail-on-new", "none").toLowerCase();
@@ -2715,31 +2728,48 @@ async function runGitHubAction(options) {
   const generateSarif = getBoolInput(env, "generate-sarif", false);
   const excludeScopes = normalizeExcludedNamespaces(getInput(env, "exclude-scopes", ""));
   if (!isValidFailThreshold(failOnRaw)) {
-    log(`::error::Invalid fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.`);
+    command("error", `Invalid fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.`);
     return 2;
   }
   if (!isValidFailThreshold(failOnNewRaw)) {
-    log(`::error::Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
+    command("error", `Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
     return 2;
   }
   let relLockfile;
   try {
     relLockfile = validateSafeRelativePath(lockfileInput);
   } catch (err) {
-    log(`::error::${err instanceof Error ? err.message : String(err)}`);
+    command("error", `${err instanceof Error ? err.message : String(err)}`);
     return 2;
   }
   const resolvedLockfile = path.resolve(cwd, relLockfile);
   const workspaceRoot = path.resolve(cwd);
   if (!resolvedLockfile.startsWith(workspaceRoot + path.sep) && resolvedLockfile !== workspaceRoot) {
-    log("::error::Lockfile path escapes repository workspace.");
+    command("error", "Lockfile path escapes repository workspace.");
+    return 2;
+  }
+  const realWorkspace = await fs.realpath(path.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
+  let lockfileStat;
+  try {
+    lockfileStat = await fs.lstat(resolvedLockfile);
+  } catch {
+    command("error", `Could not read lockfile at "${relLockfile}".`);
+    return 2;
+  }
+  if (lockfileStat.isSymbolicLink()) {
+    command("error", `Lockfile "${relLockfile}" is a symlink; refusing to follow it.`);
+    return 2;
+  }
+  const realLockfile = await fs.realpath(resolvedLockfile);
+  if (!realLockfile.startsWith(realWorkspace + path.sep)) {
+    command("error", `Lockfile "${relLockfile}" resolves outside the workspace; refusing to read it.`);
     return 2;
   }
   let rawLockfile;
   try {
-    rawLockfile = await fs.readFile(resolvedLockfile, "utf8");
+    rawLockfile = await fs.readFile(realLockfile, "utf8");
   } catch {
-    log(`::error::Could not read lockfile at "${relLockfile}".`);
+    command("error", `Could not read lockfile at "${relLockfile}".`);
     return 2;
   }
   const outDir = path.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
@@ -2764,23 +2794,31 @@ async function runGitHubAction(options) {
     if (base.kind === "unreadable") {
       baseUnreadableReason = base.reason;
       const message = `Could not compare against the base branch: ${base.reason}. The base lockfile must be readable for pull request comparisons; use actions/checkout with fetch-depth: 0.`;
-      log(failOnNewRaw === "none" ? `::warning::${message}` : `::error::${message}`);
+      command(failOnNewRaw === "none" ? "warning" : "error", message);
     } else {
       if (base.kind === "absent") {
-        log(`::notice::${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`);
+        command("notice", `${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`);
       }
-      const baseline = await runLockfileScan(
-        base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
-        path.basename(relLockfile),
-        {
-          cache,
-          fetchImpl: options?.fetchImpl,
-          localOnly,
-          excludeNamespaces: excludeScopes,
-          allowUncheckedSources
-        }
-      );
-      diff = compareSnapshots(baseline, current);
+      try {
+        const baseline = await runLockfileScan(
+          base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
+          path.basename(relLockfile),
+          {
+            cache,
+            fetchImpl: options?.fetchImpl,
+            localOnly,
+            excludeNamespaces: excludeScopes,
+            allowUncheckedSources
+          }
+        );
+        diff = compareSnapshots(baseline, current);
+      } catch (err) {
+        baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
+        command(
+          failOnNewRaw === "none" ? "warning" : "error",
+          `Could not compare against the base branch: ${baseUnreadableReason}.`
+        );
+      }
     }
   }
   const jsonContent = exportSnapshotToJson(current, diff);
@@ -2813,48 +2851,55 @@ async function runGitHubAction(options) {
     `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
   );
   if (diff && diff.summary.sourceChanges > 0) {
-    log(
-      `::warning::${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
+    command(
+      "warning",
+      `${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
     );
   }
   const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
   if (lockfileIssueCount > 0) {
-    log(
-      `::error::Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what npm would install. See the job summary.`
+    command(
+      "error",
+      `Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what npm would install. See the job summary.`
     );
     return 1;
   }
   if (baseUnreadableReason && failOnNewRaw !== "none") {
-    log(
-      "::error::fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
+    command(
+      "error",
+      "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
     );
     return 2;
   }
   const reasons = current.incompleteReasons ?? (current.status === "partial" ? ["upstream"] : []);
   if (reasons.includes("unchecked-sources") && current.coverage) {
-    log(
-      `::error::Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`
+    command(
+      "error",
+      `Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`
     );
     return 2;
   }
   if (reasons.includes("upstream") && !allowPartial) {
-    log(
-      "::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
+    command(
+      "error",
+      "Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
     );
     return 2;
   }
   const totalBreaches = countThresholdBreaches(current, failOnRaw, prodOnly);
   if (totalBreaches > 0) {
-    log(
-      `::error::Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`
+    command(
+      "error",
+      `Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`
     );
     return 1;
   }
   if (diff) {
     const newBreaches = countNewAdvisoryThresholdBreaches(diff, current, failOnNewRaw, prodOnly);
     if (newBreaches > 0) {
-      log(
-        `::error::Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`
+      command(
+        "error",
+        `Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`
       );
       return 1;
     }
@@ -2865,6 +2910,8 @@ var isMain = typeof process !== "undefined" && process.argv[1] && import.meta.ur
 if (isMain) {
   runGitHubAction().then((code) => {
     process.exitCode = code;
+  }).catch(() => {
+    process.exitCode = 2;
   });
 }
 export {

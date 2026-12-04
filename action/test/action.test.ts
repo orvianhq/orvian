@@ -6,6 +6,91 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  describe('audit #9 and #16: invalid input and lockfile location', () => {
+    async function runIn(dir: string, extra: Record<string, string> = {}) {
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: dir,
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'false',
+          ...extra,
+        },
+      });
+      return { code, logs: logs.join('\n') };
+    }
+
+    it('exits 2 with an annotation, not a crash, for an invalid lockfile', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-invalid-'));
+      try {
+        await fs.writeFile(path.join(dir, 'package-lock.json'), 'not json');
+        const { code, logs } = await runIn(dir);
+        expect(code).toBe(2);
+        expect(logs).toMatch(/::error::.*INVALID_JSON/);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('escapes untrusted text in workflow commands', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-cmd-'));
+      try {
+        await fs.writeFile(
+          path.join(dir, 'package-lock.json'),
+          JSON.stringify({ lockfileVersion: '3\n::error::pwned%0A', packages: {} }),
+        );
+        const { code, logs } = await runIn(dir);
+        expect(code).toBe(2);
+        expect(logs).not.toMatch(/^::error::pwned/m);
+        expect(logs.split('\n').filter((l) => l.startsWith('::'))).toHaveLength(1);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a lockfile that is a symlink', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-symlink-'));
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-outside-'));
+      try {
+        await fs.writeFile(
+          path.join(outside, 'secret-lock.json'),
+          JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }),
+        );
+        await fs.symlink(path.join(outside, 'secret-lock.json'), path.join(dir, 'package-lock.json'));
+        const { code, logs } = await runIn(dir);
+        expect(code).toBe(2);
+        expect(logs).toMatch(/::error::.*symlink/i);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses a lockfile that resolves outside GITHUB_WORKSPACE through a linked directory', async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-ws-'));
+      const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-outside-'));
+      try {
+        await fs.writeFile(
+          path.join(outside, 'package-lock.json'),
+          JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }),
+        );
+        await fs.symlink(outside, path.join(dir, 'linked'));
+        const { code, logs } = await runIn(dir, {
+          GITHUB_WORKSPACE: dir,
+          INPUT_LOCKFILE: 'linked/package-lock.json',
+        });
+        expect(code).toBe(2);
+        expect(logs).toMatch(/::error::.*outside the workspace/i);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    });
+  });
+
   it('exits 2 for unchecked sources unless allow-unchecked-sources is set (audit #2)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-mirror-'));
     try {
