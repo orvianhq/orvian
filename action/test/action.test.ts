@@ -272,6 +272,129 @@ describe('Orvian Node 24 GitHub Action', () => {
     }
   });
 
+  describe('pull request source and integrity gate', () => {
+    const sha = (c: string) => `sha512-${c.repeat(86)}==`;
+    function lock(resolvedHost: string, integrity: string): string {
+      return JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { lodash: '4.17.21' } },
+          'node_modules/lodash': {
+            version: '4.17.21',
+            resolved: `https://${resolvedHost}/lodash/-/lodash-4.17.21.tgz`,
+            integrity,
+          },
+        },
+      });
+    }
+
+    async function runPr(baseLock: string, headLock: string, extra: Record<string, string> = {}) {
+      const dir = await gitRepo({ 'package-lock.json': baseLock });
+      try {
+        execFileSync('git', ['branch', '-q', 'main'], { cwd: dir });
+        await fs.writeFile(path.join(dir, 'package-lock.json'), headLock);
+        const logs: string[] = [];
+        const code = await runGitHubAction({
+          cwd: dir,
+          log: (m) => logs.push(m),
+          env: {
+            RUNNER_TEMP: dir,
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_BASE_REF: 'main',
+            INPUT_LOCKFILE: 'package-lock.json',
+            'INPUT_LOCAL-ONLY': 'true',
+            'INPUT_COMPARE-BASE': 'true',
+            ...extra,
+          },
+        });
+        return { code, logs: logs.join('\n') };
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    it('fails (exit 1) by default when integrity changes at the same version', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', sha('B')),
+      );
+      expect(code).toBe(1);
+      expect(logs).toMatch(/::error::.*integrity.*lodash@4\.17\.21/i);
+    });
+
+    it('only warns about an integrity change when fail-on-integrity-change is false', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', sha('B')),
+        { 'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false' },
+      );
+      expect(code).toBe(0);
+      expect(logs).toMatch(/::warning::.*integrity/i);
+    });
+
+    it('fails (exit 1) by default when a source moves to a host not in allowed-sources', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('evil.example.com', sha('A')),
+        { 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' },
+      );
+      expect(code).toBe(1);
+      expect(logs).toMatch(/::error::.*lodash.*evil\.example\.com.*allowed-sources/);
+    });
+
+    it('fails for a new host even when allow-unchecked-sources is set', async () => {
+      const { code } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('evil.example.com', sha('A')),
+        { 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true', 'INPUT_ALLOW-PARTIAL': 'true' },
+      );
+      expect(code).toBe(1);
+    });
+
+    it('accepts a source change to a host listed in allowed-sources', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('npm.corp.example', sha('A')),
+        {
+          'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org, NPM.corp.example',
+          'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+        },
+      );
+      expect(code).toBe(0);
+      expect(logs).not.toMatch(/::error::/);
+    });
+
+    it('accepts a source change back to registry.npmjs.org with the default allowed-sources', async () => {
+      const { code } = await runPr(
+        lock('npm.corp.example', sha('A')),
+        lock('registry.npmjs.org', sha('A')),
+        { 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' },
+      );
+      expect(code).toBe(0);
+    });
+
+    it('only warns about a source change when fail-on-source-change is false', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('evil.example.com', sha('A')),
+        { 'INPUT_FAIL-ON-SOURCE-CHANGE': 'false', 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' },
+      );
+      expect(code).toBe(0);
+      expect(logs).toMatch(/::warning::.*evil\.example\.com/);
+    });
+
+    it('rejects an invalid allowed-sources value with exit 2', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', sha('A')),
+        { 'INPUT_ALLOWED-SOURCES': 'https://evil.example.com/path' },
+      );
+      expect(code).toBe(2);
+      expect(logs).toMatch(/::error::.*allowed-sources/);
+    });
+  });
+
   it('exits 1 on lockfile source findings and reports them in the summary (audit #1)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-mismatch-'));
     try {
