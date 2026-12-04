@@ -68,4 +68,9 @@ jobs:
           INPUT_LOCAL-ONLY: 'true'
           INPUT_COMPARE-BASE: 'false'
           INPUT_GENERATE-SARIF: 'true'
+          # The runner passes '' for optional inputs left at their empty default.
+          INPUT_EXCLUDE-SCOPES: ''
+          INPUT_JSON-OUTPUT: ''
+          INPUT_MARKDOWN-OUTPUT: ''
+          INPUT_SARIF-OUTPUT: ''
         run: node action/dist/index.mjs

@@ -2271,8 +2271,8 @@ var SAFE_GIT_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 function getInput(env, name, fallback = "") {
   const key = `INPUT_${name.toUpperCase()}`;
   const underscoreKey = `INPUT_${name.replace(/-/g, "_").toUpperCase()}`;
-  const raw = env[key] ?? env[underscoreKey];
-  return raw !== void 0 ? raw.trim() : fallback;
+  const raw = (env[key] ?? env[underscoreKey])?.trim();
+  return raw ? raw : fallback;
 }
 function getBoolInput(env, name, fallback = false) {
   const val = getInput(env, name, fallback ? "true" : "false").toLowerCase();
