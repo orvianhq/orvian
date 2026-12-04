@@ -256,6 +256,23 @@ describe('security and GitHub import helpers', () => {
     expect(stripUrlCredentials('vendor/foo@1.0.0/pkg.tgz')).toBe('vendor/foo@1.0.0/pkg.tgz');
   });
 
+  it('strips scheme://user:pass@ credentials from values the URL parser rejects', () => {
+    const unparseable = [
+      'https://alice:secret@exa mple.com/pkg.tgz?token=abc',
+      'git+ssh://alice:secret@github.com:notaport/org/repo.git#tok',
+      'https://ghp_tokenvalue@bad host/pkg.tgz',
+    ];
+    for (const input of unparseable) {
+      expect(() => new URL(input), input).toThrow();
+    }
+    expect(stripUrlCredentials(unparseable[0])).toBe('https://exa mple.com/pkg.tgz');
+    expect(stripUrlCredentials(unparseable[1])).toBe('git+ssh://github.com:notaport/org/repo.git');
+    expect(stripUrlCredentials(unparseable[2])).toBe('https://bad host/pkg.tgz');
+    for (const input of unparseable) {
+      expect(stripUrlCredentials(input), input).not.toMatch(/alice|secret|ghp_|token|tok$/);
+    }
+  });
+
   it('does not keep a query token from a relative resolved value in parsed dependencies', () => {
     const parsed = parsePackageLock(
       JSON.stringify({
