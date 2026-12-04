@@ -495,6 +495,51 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['integrity_changed']);
   });
 
+  it('reports integrity removed at the same version as integrity_changed', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+      await scan(entry('4.17.21', 'registry.npmjs.org')),
+    );
+    expect(diff.dependencyChanges).toHaveLength(1);
+    expect(diff.dependencyChanges[0]).toMatchObject({
+      kind: 'integrity_changed',
+      previousValue: 'sha512-AAA',
+      currentValue: 'None',
+    });
+    expect(diff.dependencyChanges[0]!.explanation).toMatch(/removed/);
+    expect(diff.summary.sourceChanges).toBe(1);
+  });
+
+  it('reports a downgrade to a weaker algorithm with no hash in common', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha1-BBB')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['integrity_changed']);
+    expect(diff.dependencyChanges[0]!.explanation).toMatch(/weaker/);
+  });
+
+  it('reports a downgrade that drops sha512 but keeps a matching sha1', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA sha1-SAME')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha1-SAME')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['integrity_changed']);
+  });
+
+  it('does not report integrity added, or a stronger algorithm added alongside a matching hash', async () => {
+    const added = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+    );
+    expect(added.dependencyChanges).toEqual([]);
+    const strengthened = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha1-SAME')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA sha1-SAME')),
+    );
+    expect(strengthened.dependencyChanges).toEqual([]);
+  });
+
   it('reports nothing when sources are unchanged', async () => {
     const pkg = entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA');
     const diff = compareSnapshots(await scan(pkg), await scan(pkg));

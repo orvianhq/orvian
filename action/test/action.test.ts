@@ -349,6 +349,41 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(logs).toMatch(/::error::.*integrity.*lodash@4\.17\.21/i);
     });
 
+    it('fails (exit 1) by default when integrity is removed at the same version', async () => {
+      const withoutIntegrity = JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { lodash: '4.17.21' } },
+          'node_modules/lodash': {
+            version: '4.17.21',
+            resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+          },
+        },
+      });
+      const { code, logs } = await runPr(lock('registry.npmjs.org', sha('A')), withoutIntegrity);
+      expect(code).toBe(1);
+      expect(logs).toMatch(/::error::.*lodash@4\.17\.21/);
+    });
+
+    it('fails (exit 1) by default when integrity is downgraded from sha512 to sha1 only', async () => {
+      const { code } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', `sha1-${'B'.repeat(27)}=`),
+      );
+      expect(code).toBe(1);
+    });
+
+    it('only warns about removed integrity when fail-on-integrity-change is false', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', `sha1-${'B'.repeat(27)}=`),
+        { 'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false' },
+      );
+      expect(code).toBe(0);
+      expect(logs).toMatch(/::warning::.*lodash@4\.17\.21/);
+    });
+
     it('only warns about an integrity change when fail-on-integrity-change is false', async () => {
       const { code, logs } = await runPr(
         lock('registry.npmjs.org', sha('A')),
