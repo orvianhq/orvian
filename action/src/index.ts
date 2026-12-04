@@ -29,8 +29,9 @@ const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 function getInput(env: ActionEnv, name: string, fallback = ''): string {
   const key = `INPUT_${name.toUpperCase()}`;
   const underscoreKey = `INPUT_${name.replace(/-/g, '_').toUpperCase()}`;
-  const raw = env[key] ?? env[underscoreKey];
-  return raw !== undefined ? raw.trim() : fallback;
+  const raw = (env[key] ?? env[underscoreKey])?.trim();
+  // The Actions runner passes every declared input, using '' for empty defaults.
+  return raw ? raw : fallback;
 }
 
 function getBoolInput(env: ActionEnv, name: string, fallback = false): boolean {

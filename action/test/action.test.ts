@@ -5,6 +5,52 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  it('treats empty optional inputs as unset, as the Actions runner passes them', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-empty-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({
+          name: 'empty-inputs',
+          version: '1.0.0',
+          lockfileVersion: 3,
+          packages: { '': { name: 'empty-inputs' } },
+        }),
+      );
+      const outputFile = path.join(tmpDir, 'gh-output.txt');
+      await fs.writeFile(outputFile, '');
+
+      // The runner sets every declared input, using '' for empty defaults.
+      const code = await runGitHubAction({
+        cwd: tmpDir,
+        log: () => {},
+        env: {
+          RUNNER_TEMP: tmpDir,
+          GITHUB_OUTPUT: outputFile,
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_FAIL-ON': 'none',
+          'INPUT_FAIL-ON-NEW': 'none',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_EXCLUDE-SCOPES': '',
+          'INPUT_COMPARE-BASE': 'false',
+          'INPUT_WRITE-SUMMARY': 'false',
+          'INPUT_GENERATE-SARIF': 'false',
+          'INPUT_JSON-OUTPUT': '',
+          'INPUT_MARKDOWN-OUTPUT': '',
+          'INPUT_SARIF-OUTPUT': '',
+        },
+      });
+
+      expect(code).toBe(0);
+      const outputs = await fs.readFile(outputFile, 'utf8');
+      const jsonReport = /^json-report=(.+)$/m.exec(outputs)?.[1];
+      expect(jsonReport).toBe(path.join(tmpDir, 'orvian-action-reports', 'orvian-report.json'));
+      await expect(fs.stat(jsonReport ?? '')).resolves.toBeTruthy();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('writes Markdown summary, JSON report, SARIF report and outputs in local-only mode', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-test-'));
     try {
