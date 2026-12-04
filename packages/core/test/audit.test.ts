@@ -708,3 +708,85 @@ describe('audit #18: maintainer changes are described as publish-time maintainer
     expect(change?.explanation).not.toMatch(/^Maintainer list changed/);
   });
 });
+
+describe('GitHub import: redirects allowed only within https://api.github.com', () => {
+  const lockBody = JSON.stringify({ name: 'app', lockfileVersion: 3, packages: { '': {} } });
+
+  function githubMock(apiRedirectTo: string | null, opts: { loop?: boolean } = {}) {
+    const calls: Array<{ url: string; redirect?: RequestRedirect }> = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, redirect: init?.redirect });
+      if (url === 'https://api.github.com/repos/old-owner/old-name') {
+        return apiRedirectTo
+          ? new Response(null, { status: 301, headers: { Location: apiRedirectTo } })
+          : jsonResponse({ default_branch: 'main', full_name: 'old-owner/old-name' });
+      }
+      if (url === 'https://api.github.com/repositories/42') {
+        return opts.loop
+          ? new Response(null, { status: 301, headers: { Location: '/repositories/42' } })
+          : jsonResponse({ default_branch: 'trunk', full_name: 'new-owner/new-name' });
+      }
+      if (url === 'https://raw.githubusercontent.com/new-owner/new-name/trunk/package-lock.json') {
+        return new Response(lockBody, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    return { fetchImpl, calls };
+  }
+
+  it('imports a renamed repository by following the API redirect and using the canonical name', async () => {
+    const { fetchPublicGitHubLockfile } = await import('../src/githubImport');
+    const { fetchImpl, calls } = githubMock('https://api.github.com/repositories/42');
+    const result = await fetchPublicGitHubLockfile('old-owner/old-name', 'package-lock.json', { fetchImpl });
+    expect(result.sourceLabel).toBe('GitHub: new-owner/new-name@trunk');
+    expect(calls.find((c) => c.url.startsWith('https://api.github.com'))?.redirect).toBe('manual');
+    expect(calls.find((c) => c.url.startsWith('https://raw.githubusercontent.com'))?.redirect).toBe('error');
+  });
+
+  it.each([
+    ['another origin', 'https://evil.example/repos/x'],
+    ['raw.githubusercontent.com', 'https://raw.githubusercontent.com/x/y/main/package-lock.json'],
+    ['plain http', 'http://api.github.com/repositories/42'],
+  ])('refuses an API redirect to %s without requesting it', async (_label, target) => {
+    const { fetchPublicGitHubLockfile } = await import('../src/githubImport');
+    const { fetchImpl, calls } = githubMock(target);
+    await expect(
+      fetchPublicGitHubLockfile('old-owner/old-name', 'package-lock.json', { fetchImpl }),
+    ).rejects.toThrow(/redirect/i);
+    expect(calls.map((c) => c.url)).not.toContain(target);
+  });
+
+  it('stops redirect loops', async () => {
+    const { fetchPublicGitHubLockfile } = await import('../src/githubImport');
+    const { fetchImpl } = githubMock('https://api.github.com/repositories/42', { loop: true });
+    await expect(
+      fetchPublicGitHubLockfile('old-owner/old-name', 'package-lock.json', { fetchImpl }),
+    ).rejects.toThrow(/redirect/i);
+  });
+
+  it('in browsers, lets fetch follow but requires the final URL to be on api.github.com', async () => {
+    const { fetchJsonWithRetry } = await import('../src/http');
+    const g = globalThis as Record<string, unknown>;
+    const hadDocument = 'document' in g;
+    g.document = g.document ?? {};
+    try {
+      const respondFrom = (finalUrl: string) =>
+        vi.fn<typeof fetch>(async (_input, init) => {
+          expect(init?.redirect).toBe('follow');
+          const res = jsonResponse({ ok: true });
+          Object.defineProperty(res, 'url', { value: finalUrl });
+          return res;
+        });
+      const opts = { retries: 0, allowedOrigins: new Set(['https://api.github.com']), redirects: 'same-origin' as const };
+      await expect(
+        fetchJsonWithRetry('https://api.github.com/repos/a/b', { ...opts, fetchImpl: respondFrom('https://api.github.com/repositories/1') }),
+      ).resolves.toEqual({ ok: true });
+      await expect(
+        fetchJsonWithRetry('https://api.github.com/repos/a/b', { ...opts, fetchImpl: respondFrom('https://raw.githubusercontent.com/a/b') }),
+      ).rejects.toThrow(/redirect|origin/i);
+    } finally {
+      if (!hadDocument) delete g.document;
+    }
+  });
+});
