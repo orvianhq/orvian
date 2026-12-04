@@ -379,3 +379,69 @@ describe('audit #7 and #11: untrusted text is escaped in Markdown and terminal o
     expect(sarif).not.toMatch(/\\u001b/);
   });
 });
+
+describe('audit #8: workspace (monorepo) lockfiles', () => {
+  const mono = lockfile({
+    '': { name: 'mono', workspaces: ['packages/*'], devDependencies: { typescript: '^5' } },
+    'packages/web': {
+      name: 'web',
+      version: '1.0.0',
+      dependencies: { react: '^18', shared: '*' },
+      devDependencies: { vitest: '^5' },
+    },
+    'packages/shared': { name: 'shared', version: '1.0.0', dependencies: { react: '^19' } },
+    'node_modules/web': { resolved: 'packages/web', link: true },
+    'node_modules/shared': { resolved: 'packages/shared', link: true },
+    'node_modules/typescript': {
+      version: '5.9.3',
+      dev: true,
+      resolved: 'https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz',
+    },
+    'node_modules/react': {
+      version: '19.0.0',
+      resolved: 'https://registry.npmjs.org/react/-/react-19.0.0.tgz',
+    },
+    'packages/web/node_modules/react': {
+      version: '18.3.1',
+      resolved: 'https://registry.npmjs.org/react/-/react-18.3.1.tgz',
+      dependencies: { 'loose-envify': '^1' },
+    },
+    'node_modules/loose-envify': {
+      version: '1.4.0',
+      resolved: 'https://registry.npmjs.org/loose-envify/-/loose-envify-1.4.0.tgz',
+    },
+    'node_modules/vitest': {
+      version: '5.1.2',
+      dev: true,
+      resolved: 'https://registry.npmjs.org/vitest/-/vitest-5.1.2.tgz',
+    },
+  });
+
+  it('does not count workspace folders or links as production dependencies', async () => {
+    const snap = await runLockfileScan(mono, 'package-lock.json', { localOnly: true });
+    expect(snap.stats.localPackages).toBe(4);
+    expect(snap.stats.totalDependencies).toBe(5);
+    expect(snap.stats.productionDependencies).toBe(3);
+    expect(snap.stats.devDependencies).toBe(2);
+  });
+
+  it('marks workspace dependencies as direct and gives transitive ones an introduction path', () => {
+    const byKey = new Map(parsePackageLock(mono).dependencies.map((d) => [d.key, d]));
+    expect(byKey.get('react@18.3.1')?.direct).toBe(true); // nested under packages/web
+    expect(byKey.get('react@19.0.0')?.direct).toBe(true); // workspace "shared"
+    expect(byKey.get('vitest@5.1.2')?.direct).toBe(true); // workspace devDependency
+    expect(byKey.get('typescript@5.9.3')?.direct).toBe(true); // root devDependency
+    expect(byKey.get('loose-envify@1.4.0')?.introducedBy).toEqual([
+      ['react@18.3.1', 'loose-envify@1.4.0'],
+    ]);
+  });
+
+  it('reports no production dependencies for this repository, which has none', async () => {
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    const real = await fs.readFile(path.resolve(__dirname, '../../../package-lock.json'), 'utf8');
+    const snap = await runLockfileScan(real, 'package-lock.json', { localOnly: true });
+    expect(snap.stats.productionDependencies).toBe(0);
+    expect(snap.stats.localPackages).toBe(4);
+  });
+});
