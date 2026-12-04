@@ -12,6 +12,27 @@ function makeResponse(body: unknown, status = 200): Response {
 }
 
 describe('Orvian CLI', () => {
+  it('does not echo control sequences from an invalid lockfile to the terminal (audit #11)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-esc-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'package-lock.json'),
+        JSON.stringify({ lockfileVersion: '3\u001b[2J\n::error::pwned', packages: {} }),
+      );
+      let err = '';
+      const code = await runCli(['scan', '--local-only'], {
+        stdout: () => {},
+        stderr: (t) => (err += t),
+        cwd: tmpDir,
+      });
+      expect(code).toBe(2);
+      expect(err).not.toContain('\u001b');
+      expect(err).not.toMatch(/^::error::/m);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('exits 2 for packages from a registry mirror unless --allow-unchecked-sources is given (audit #2)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-mirror-'));
     try {
