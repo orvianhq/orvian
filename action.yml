@@ -40,19 +40,19 @@ inputs:
     required: false
     default: 'false'
   fail-on-integrity-change:
-    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes, is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn.'
+    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes, is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
     required: false
     default: 'true'
   allowed-sources:
-    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list, or a newly added dependency resolved from such a host, fails the action (exit 1), also with allow-unchecked-sources. Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, file: and missing resolved sources are never in this list; new workspace links are not checked.'
+    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list, or a newly added dependency resolved from such a host, fails the action (exit 1), also with allow-unchecked-sources. Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, file: and missing resolved sources are never in this list; new workspace links are not checked. Requires actions/checkout with fetch-depth: 0 (see fail-on-source-change).'
     required: false
     default: 'registry.npmjs.org'
   fail-on-source-change:
-    description: 'Exit 1 when a pull request changes a resolved source to, or adds a dependency from, a host not in allowed-sources. Set to false to only warn.'
+    description: 'Exit 1 when a pull request changes a resolved source to, or adds a dependency from, a host not in allowed-sources. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
     required: false
     default: 'true'
   compare-base:
-    description: 'Compare against the base branch lockfile on pull_request events via git show. Requires actions/checkout with fetch-depth: 0.'
+    description: 'Compare against the base branch lockfile on pull_request events via git show. Requires actions/checkout with fetch-depth: 0. If the base lockfile cannot be read, the action exits 2 while fail-on-new, fail-on-integrity-change or fail-on-source-change is enabled (the last two are by default), and only warns otherwise. Set to false to skip the comparison and those checks.'
     required: false
     default: 'true'
   write-summary:

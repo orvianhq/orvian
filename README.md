@@ -84,7 +84,7 @@ jobs:
           fail-on-new: high
 ```
 
-**`fetch-depth: 0` is required for pull request comparisons.** With the default shallow checkout the base branch is not available. If `fail-on-new` is set and the base lockfile cannot be read, the action fails closed with exit code `2` instead of passing. If the base branch exists but has no lockfile yet, every dependency counts as new.
+**`fetch-depth: 0` is required for pull request comparisons.** With the default shallow checkout the base branch is not available. If the base lockfile cannot be read, the action fails closed with exit code `2` instead of passing whenever a check needs it: `fail-on-new`, or the source and integrity checks below, which are on by default. With `fail-on-new: none` and both `fail-on-integrity-change` and `fail-on-source-change` set to `'false'` it only warns. `compare-base: 'false'` skips the comparison and these checks. If the base branch exists but has no lockfile yet, every dependency counts as new.
 
 **Source and integrity changes fail pull requests by default.** When the base branch is compared, the action exits `1` if:
 

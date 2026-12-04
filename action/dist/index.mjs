@@ -3059,12 +3059,13 @@ async function runGitHubActionUnchecked(options, log) {
   let baseUnreadableReason;
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
+  const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange;
   if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
     if (base.kind === "unreadable") {
       baseUnreadableReason = base.reason;
       const message = `Could not compare against the base branch: ${base.reason}. The base lockfile must be readable for pull request comparisons; use actions/checkout with fetch-depth: 0.`;
-      command(failOnNewRaw === "none" ? "warning" : "error", message);
+      command(needsBase ? "error" : "warning", message);
     } else {
       if (base.kind === "absent") {
         command("notice", `${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`);
@@ -3085,7 +3086,7 @@ async function runGitHubActionUnchecked(options, log) {
       } catch (err) {
         baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
         command(
-          failOnNewRaw === "none" ? "warning" : "error",
+          needsBase ? "error" : "warning",
           `Could not compare against the base branch: ${baseUnreadableReason}.`
         );
       }
@@ -3157,11 +3158,19 @@ async function runGitHubActionUnchecked(options, log) {
     }
     if (gateFailed) return 1;
   }
-  if (baseUnreadableReason && failOnNewRaw !== "none") {
-    command(
-      "error",
-      "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
-    );
+  if (baseUnreadableReason && needsBase) {
+    if (failOnNewRaw !== "none") {
+      command(
+        "error",
+        "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
+      );
+    }
+    if (failOnIntegrityChange || failOnSourceChange) {
+      command(
+        "error",
+        "The source and integrity checks (fail-on-integrity-change, fail-on-source-change) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison."
+      );
+    }
     return 2;
   }
   const reasons = current.incompleteReasons ?? (current.status === "partial" ? ["upstream"] : []);
