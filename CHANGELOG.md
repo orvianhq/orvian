@@ -29,10 +29,18 @@ The lower-severity items from the same review were fixed afterwards:
 
 There are no open items from this review.
 
+### Further fixes
+
+- **Action exited 0 without scanning when started through a symlinked path.** Its "is main module" check compared paths and was false for a symlink. The bundle now starts from a separate entry file (`action/src/main.ts`) that always runs the scan, as the CLI does. (#26)
+- **Source and integrity changes in pull requests only warned.** With the base branch compared, the Action now exits 1 when a package's `integrity` changes at the same version, when a package's resolved source changes to a host not in the new `allowed-sources` input (default `registry.npmjs.org`), or when a newly added dependency resolves from such a host. This also applies with `allow-unchecked-sources`. Registry mirror users add their host to `allowed-sources`. `fail-on-integrity-change: 'false'` and `fail-on-source-change: 'false'` turn these into warnings. New workspace links are not checked. (#27)
+- **Credentials in relative and non-standard `resolved` values.** Query strings, fragments and `user:secret@` prefixes were kept in values that are not absolute URLs, such as relative paths, `//host/...` and scp-style git remotes. They are now stripped. `file:../x` keeps its relative form instead of becoming `file:///x`. (#29)
+- **Workflow command escaping had no effective test.** The existing test passed with escaping removed. New tests fail if `escapeCommandData` stops encoding `%`, CR and LF, or if annotations stop using it. (#28)
+
 ### Behaviour changes
 
 - New exit conditions: lockfile source findings (exit 1), packages that cannot be checked (exit 2 unless `--allow-unchecked-sources`), and an unreadable base lockfile with `fail-on-new` in the Action (exit 2).
-- New options: CLI `--allow-unchecked-sources`, Action input `allow-unchecked-sources`, Action output `base-compared`.
+- New exit condition in the Action on pull requests (exit 1): integrity changed at the same version, or a changed or newly added dependency resolves from a host not in `allowed-sources`. (#27)
+- New options: CLI `--allow-unchecked-sources`, Action inputs `allow-unchecked-sources`, `allowed-sources`, `fail-on-integrity-change` and `fail-on-source-change`, Action output `base-compared`.
 - Reports show three dependency scopes (production, optional, development) instead of two.
 - `--allow-partial` only covers upstream API failures.
 
