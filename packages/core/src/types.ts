@@ -128,7 +128,10 @@ export interface VulnerabilityFinding {
 }
 
 export interface ScanStats {
+  /** Third-party packages (excludes workspace folders and links) */
   totalDependencies: number;
+  /** Workspace folders, workspace links and other local folders (project code) */
+  localPackages?: number;
   directDependencies: number;
   transitiveDependencies: number;
   productionDependencies: number;

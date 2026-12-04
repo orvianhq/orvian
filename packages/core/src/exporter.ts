@@ -180,6 +180,9 @@ export function exportSnapshotToMarkdown(
   lines.push(
     `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`,
   );
+  if (stats.localPackages) {
+    lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
+  }
   lines.push(
     `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`,
   );
