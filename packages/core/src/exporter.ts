@@ -1,0 +1,324 @@
+import { BRAND } from './brand';
+import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
+
+export interface ExportedJsonReport {
+  tool: string;
+  toolVersion: string;
+  exportedAt: string;
+  disclaimer: string;
+  scan: {
+    id: string;
+    projectName: string;
+    projectVersion?: string;
+    fileName: string;
+    sourceLabel?: string;
+    localOnly?: boolean;
+    excludedNamespaces?: string[];
+    lockfileVersion: 2 | 3;
+    createdAt: string;
+    completedAt?: string;
+    status: ScanSnapshot['status'];
+    vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
+    withdrawnAdvisoriesFiltered: number;
+    warnings: string[];
+    stats: ScanSnapshot['stats'];
+  };
+  vulnerabilities: ScanSnapshot['vulnerabilities'];
+  dependencies: Array<{
+    name: string;
+    resolvedVersion: string;
+    direct: boolean;
+    dev: boolean;
+    sourceType: string;
+    aliasNames: string[];
+    paths: string[];
+    introducedBy: string[][];
+    metadata: ScanSnapshot['metadataByKey'][string] | null;
+  }>;
+  comparison?: SnapshotDiff;
+}
+
+const REPORT_DISCLAIMER =
+  'Results reflect OSV advisories and npm registry metadata observed at scan time. Advisory severity reflects the published vulnerability record and does not confirm exploitability in your project. An absence of findings does not prove software is safe. Informational metadata changes are not proof of compromise or malicious behavior.';
+
+export function exportSnapshotToJson(
+  snapshot: ScanSnapshot,
+  diff?: SnapshotDiff | null,
+  exportedAt = new Date().toISOString(),
+): string {
+  const payload: ExportedJsonReport = {
+    tool: BRAND.name,
+    toolVersion: BRAND.version,
+    exportedAt,
+    disclaimer: REPORT_DISCLAIMER,
+    scan: {
+      id: snapshot.id,
+      projectName: snapshot.projectName,
+      projectVersion: snapshot.projectVersion,
+      fileName: snapshot.fileName,
+      sourceLabel: snapshot.sourceLabel,
+      localOnly: snapshot.localOnly,
+      excludedNamespaces: snapshot.excludedNamespaces,
+      lockfileVersion: snapshot.lockfileVersion,
+      createdAt: snapshot.createdAt,
+      completedAt: snapshot.completedAt,
+      status: snapshot.status,
+      vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
+      withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
+      warnings: snapshot.warnings,
+      stats: snapshot.stats,
+    },
+    vulnerabilities: snapshot.vulnerabilities,
+    dependencies: snapshot.dependencies.map((dep) => ({
+      name: dep.name,
+      resolvedVersion: dep.resolvedVersion,
+      direct: dep.direct,
+      dev: dep.dev,
+      sourceType: dep.sourceType,
+      aliasNames: dep.aliasNames,
+      paths: dep.paths,
+      introducedBy: dep.introducedBy,
+      metadata: snapshot.metadataByKey[dep.key] ?? null,
+    })),
+  };
+
+  if (diff) {
+    payload.comparison = diff;
+  }
+
+  return JSON.stringify(payload, null, 2);
+}
+
+function escapeMd(text: string): string {
+  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+function formatIntroPath(dep: DependencyRecord | undefined): string {
+  if (!dep) return 'Unknown';
+  if (dep.direct) return 'Direct';
+  const chain = dep.introducedBy?.[0];
+  if (!chain || chain.length === 0) return 'Transitive';
+  return chain.join(' -> ');
+}
+
+export function exportSnapshotToMarkdown(
+  snapshot: ScanSnapshot,
+  diff?: SnapshotDiff | null,
+  exportedAt = new Date().toISOString(),
+): string {
+  const lines: string[] = [];
+  const { stats } = snapshot;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+
+  lines.push(`# ${BRAND.name} Dependency Report: ${snapshot.projectName}`);
+  lines.push('');
+  lines.push(`- File: \`${snapshot.fileName}\` (lockfileVersion ${snapshot.lockfileVersion})`);
+  if (snapshot.sourceLabel) {
+    lines.push(`- Origin: ${snapshot.sourceLabel}`);
+  }
+  if (snapshot.localOnly) {
+    lines.push('- Mode: Local-only inventory (no external API queries performed)');
+  }
+  lines.push(`- Scanned: ${snapshot.createdAt}`);
+  lines.push(`- Exported: ${exportedAt}`);
+  lines.push(`- Status: ${snapshot.status}`);
+  lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
+  lines.push('');
+  lines.push(`> ${REPORT_DISCLAIMER}`);
+  lines.push('');
+
+  lines.push('## Summary');
+  lines.push('');
+  lines.push(
+    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`,
+  );
+  lines.push(
+    `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`,
+  );
+  lines.push(`- Deprecated packages: ${stats.deprecatedCount}`);
+  lines.push(`- Packages with install scripts: ${stats.installScriptCount}`);
+  lines.push(
+    `- Registry metadata checked: ${stats.metadataChecked} (Unavailable: ${stats.metadataUnavailable}, Skipped: ${stats.metadataSkipped})`,
+  );
+  lines.push('');
+
+  if (snapshot.warnings.length > 0) {
+    lines.push('## Warnings');
+    lines.push('');
+    for (const w of snapshot.warnings) {
+      lines.push(`- ${w}`);
+    }
+    lines.push('');
+  }
+
+  lines.push('## Known Vulnerabilities');
+  lines.push('');
+  if (snapshot.vulnerabilityQueryStatus === 'skipped') {
+    lines.push('Vulnerability queries were skipped (local-only inventory mode).');
+  } else if (snapshot.vulnerabilityQueryStatus === 'unavailable') {
+    lines.push('Vulnerability data was unavailable due to an upstream OSV API failure.');
+  } else if (snapshot.vulnerabilities.length === 0) {
+    lines.push('No known vulnerabilities found for checked public registry packages.');
+  } else {
+    lines.push(
+      '| Severity | Scope | Advisory | Package | Version | Path | Fixed In | Summary |',
+    );
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const v of snapshot.vulnerabilities) {
+      const dep = depByKey.get(v.packageKey);
+      const scope = dep?.dev ? 'Dev' : 'Prod';
+      const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(', ') : 'None listed';
+      lines.push(
+        `| ${v.severity.toUpperCase()} | ${scope} | ${escapeMd(v.id)} | \`${escapeMd(v.packageName)}\` | \`${escapeMd(v.packageVersion)}\` | \`${escapeMd(formatIntroPath(dep))}\` | ${escapeMd(fixed)} | ${escapeMd(v.summary)} |`,
+      );
+    }
+  }
+  lines.push('');
+
+  const deprecatedDeps = snapshot.dependencies.filter(
+    (d) => snapshot.metadataByKey[d.key]?.deprecated,
+  );
+  if (deprecatedDeps.length > 0) {
+    lines.push('## Deprecated Packages');
+    lines.push('');
+    for (const d of deprecatedDeps) {
+      const msg = snapshot.metadataByKey[d.key]?.deprecated ?? '';
+      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? 'dev' : 'prod'}): ${msg}`);
+    }
+    lines.push('');
+  }
+
+  const scriptDeps = snapshot.dependencies.filter((d) => {
+    const meta = snapshot.metadataByKey[d.key];
+    return meta && Object.keys(meta.installScripts).length > 0;
+  });
+  if (scriptDeps.length > 0) {
+    lines.push('## Declared Installation Lifecycle Scripts');
+    lines.push('');
+    lines.push('Declared install scripts are informational and are not proof of malicious behavior.');
+    lines.push('');
+    for (const d of scriptDeps) {
+      const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
+      const entries = Object.entries(scripts)
+        .map(([k, val]) => `${k}=\`${val}\``)
+        .join(', ');
+      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? 'dev' : 'prod'}): ${entries}`);
+    }
+    lines.push('');
+  }
+
+  if (diff) {
+    lines.push('## Comparison Against Previous Scan');
+    lines.push('');
+    lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
+    lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
+    lines.push(
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}`,
+    );
+    lines.push('');
+
+    const allChanges = [
+      ...diff.advisoryChanges,
+      ...diff.dependencyChanges,
+      ...diff.metadataChanges,
+    ];
+    if (allChanges.length === 0) {
+      lines.push('No differences detected between the two scans.');
+    } else {
+      lines.push('| Type | Package | Version | Previous | Current | Source | Explanation |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+      for (const c of allChanges) {
+        lines.push(
+          `| ${c.kind} | \`${escapeMd(c.packageName)}\` | \`${escapeMd(c.relevantVersion)}\` | ${escapeMd(c.previousValue)} | ${escapeMd(c.currentValue)} | ${escapeMd(c.source)} | ${escapeMd(c.explanation)} |`,
+        );
+      }
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+function sarifLevel(severity: SeverityLevel): 'error' | 'warning' | 'note' {
+  if (severity === 'critical' || severity === 'high') return 'error';
+  if (severity === 'medium') return 'warning';
+  return 'note';
+}
+
+/**
+ * Exports vulnerability findings in SARIF 2.1.0 format for CI and code scanning workflows.
+ */
+export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  const rulesById = new Map<string, Record<string, unknown>>();
+  const results: Array<Record<string, unknown>> = [];
+
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!rulesById.has(vuln.id)) {
+      rulesById.set(vuln.id, {
+        id: vuln.id,
+        name: vuln.id,
+        shortDescription: { text: vuln.summary },
+        fullDescription: { text: vuln.details },
+        helpUri: vuln.references[0]?.url ?? `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`,
+        properties: {
+          tags: ['security', 'dependency', 'osv'],
+          'security-severity':
+            vuln.cvssScore !== undefined ? vuln.cvssScore.toFixed(1) : undefined,
+        },
+      });
+    }
+
+    const dep = depByKey.get(vuln.packageKey);
+    const pathNote = formatIntroPath(dep);
+    const scopeNote = dep?.dev ? 'development' : 'production';
+    const fixedNote =
+      vuln.fixedVersions.length > 0
+        ? ` Fixed in: ${vuln.fixedVersions.join(', ')}.`
+        : ' No fixed version listed in OSV.';
+
+    results.push({
+      ruleId: vuln.id,
+      level: sarifLevel(vuln.severity),
+      message: {
+        text: `${vuln.packageName}@${vuln.packageVersion} (${scopeNote}, path: ${pathNote}): ${vuln.summary}.${fixedNote} Advisory severity (${vuln.severity.toUpperCase()}) does not confirm exploitability in this project.`,
+      },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: {
+              uri: snapshot.fileName,
+            },
+          },
+        },
+      ],
+      properties: {
+        packageName: vuln.packageName,
+        packageVersion: vuln.packageVersion,
+        dependencyScope: scopeNote,
+        dependencyPath: pathNote,
+        aliases: vuln.aliases,
+        observedAt: vuln.observedAt,
+      },
+    });
+  }
+
+  const sarif = {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: BRAND.name,
+            version: BRAND.version,
+            rules: Array.from(rulesById.values()),
+          },
+        },
+        results,
+      },
+    ],
+  };
+
+  return JSON.stringify(sarif, null, 2);
+}

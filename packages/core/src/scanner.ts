@@ -1,0 +1,504 @@
+import { RequestCache, sharedRequestCache } from './cache';
+import { LockfileParseError, parsePackageLock, type ParsedLockfile } from './lockfileParser';
+import { fetchNpmPackageMetadata } from './npmClient';
+import { queryOsvVulnerabilities } from './osvClient';
+import { matchesExcludedNamespace, normalizeExcludedNamespaces } from './security';
+import { computeScanStats } from './stats';
+import type {
+  PackageMetadata,
+  ScanProgress,
+  ScanSnapshot,
+  VulnerabilityFinding,
+} from './types';
+
+function createScanId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function parseLockfileOffThread(
+  rawText: string,
+  fileName: string,
+): Promise<ParsedLockfile> {
+  if (typeof Worker !== 'undefined' && rawText.length > 131_072) {
+    try {
+      return await new Promise<ParsedLockfile>((resolve, reject) => {
+        const worker = new Worker(new URL('./lockfileWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+
+        worker.onmessage = (event: MessageEvent) => {
+          worker.terminate();
+          const data = event.data as
+            | { ok: true; result: ParsedLockfile }
+            | { ok: false; code?: string; message: string };
+          if (data.ok) {
+            resolve(data.result);
+          } else if (data.code) {
+            reject(
+              new LockfileParseError(
+                data.code as LockfileParseError['code'],
+                data.message,
+              ),
+            );
+          } else {
+            reject(new Error(data.message));
+          }
+        };
+
+        worker.onerror = () => {
+          worker.terminate();
+          try {
+            resolve(parsePackageLock(rawText, fileName));
+          } catch (err) {
+            reject(err);
+          }
+        };
+
+        worker.postMessage({ rawText, fileName });
+      });
+    } catch (err) {
+      if (err instanceof LockfileParseError) throw err;
+    }
+  }
+
+  return parsePackageLock(rawText, fileName);
+}
+
+export interface RunScanOptions {
+  signal?: AbortSignal;
+  cache?: RequestCache;
+  fetchImpl?: typeof fetch;
+  localOnly?: boolean;
+  excludeNamespaces?: readonly string[];
+  sourceLabel?: string;
+  onUpdate?: (snapshot: ScanSnapshot, progress: ScanProgress) => void;
+  now?: () => string;
+}
+
+export async function runLockfileScan(
+  rawText: string,
+  fileName: string,
+  options: RunScanOptions = {},
+): Promise<ScanSnapshot> {
+  const {
+    signal,
+    cache = sharedRequestCache,
+    fetchImpl,
+    localOnly = false,
+    sourceLabel,
+    onUpdate,
+    now = () => new Date().toISOString(),
+  } = options;
+  const excludedNamespaces = normalizeExcludedNamespaces(options.excludeNamespaces);
+
+  const parsed = await parseLockfileOffThread(rawText, fileName);
+  const createdAt = now();
+  const id = createScanId();
+
+  const state: {
+    metadataByKey: Record<string, PackageMetadata>;
+    vulnerabilities: VulnerabilityFinding[];
+    vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
+    withdrawnAdvisoriesFiltered: number;
+  } = {
+    metadataByKey: {},
+    vulnerabilities: [],
+    vulnerabilityQueryStatus: localOnly ? 'skipped' : 'pending',
+    withdrawnAdvisoriesFiltered: 0,
+  };
+  const warnings = [...parsed.warnings];
+
+  const queryableCount = localOnly
+    ? 0
+    : parsed.dependencies.filter(
+        (d) =>
+          d.sourceType === 'registry' && !matchesExcludedNamespace(d.name, excludedNamespaces),
+      ).length;
+
+  let osvDone = localOnly;
+  let metadataCompleted = 0;
+
+  const buildSnapshot = (
+    status: ScanSnapshot['status'],
+    completedAt?: string,
+  ): ScanSnapshot => ({
+    id,
+    projectName: parsed.projectName,
+    projectVersion: parsed.projectVersion,
+    lockfileVersion: parsed.lockfileVersion,
+    fileName: parsed.fileName,
+    sourceLabel,
+    localOnly,
+    excludedNamespaces: excludedNamespaces.length > 0 ? excludedNamespaces : undefined,
+    createdAt,
+    completedAt,
+    status,
+    dependencies: parsed.dependencies,
+    dependencyEdges: parsed.dependencyEdges,
+    metadataByKey: state.metadataByKey,
+    vulnerabilities: state.vulnerabilities,
+    vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
+    withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    warnings: Array.from(new Set(warnings)),
+    stats: computeScanStats(
+      parsed.dependencies,
+      state.metadataByKey,
+      state.vulnerabilities,
+      state.withdrawnAdvisoriesFiltered,
+    ),
+  });
+
+  if (localOnly) {
+    const observedAt = now();
+    for (const dep of parsed.dependencies) {
+      state.metadataByKey[dep.key] = {
+        key: dep.key,
+        name: dep.name,
+        version: dep.resolvedVersion,
+        status: 'skipped',
+        error: 'Local-only inventory mode enabled. No external requests were made.',
+        maintainers: [],
+        installScripts: {},
+        license: dep.licenseFromLockfile,
+        observedAt,
+        source: 'lockfile',
+      };
+    }
+    const localSnapshot = buildSnapshot('complete', observedAt);
+    onUpdate?.(localSnapshot, {
+      phase: 'complete',
+      osvDone: true,
+      metadataCompleted: 0,
+      metadataTotal: 0,
+    });
+    return localSnapshot;
+  }
+
+  onUpdate?.(buildSnapshot('scanning'), {
+    phase: 'scanning',
+    osvDone: false,
+    metadataCompleted: 0,
+    metadataTotal: queryableCount,
+  });
+
+  if (signal?.aborted) {
+    const cancelled = buildSnapshot('cancelled', now());
+    onUpdate?.(cancelled, {
+      phase: 'cancelled',
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount,
+    });
+    return cancelled;
+  }
+
+  const osvPromise = queryOsvVulnerabilities(parsed.dependencies, {
+    signal,
+    cache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now,
+  })
+    .then((res) => {
+      state.vulnerabilities = res.findings;
+      state.vulnerabilityQueryStatus = res.status;
+      state.withdrawnAdvisoriesFiltered = res.withdrawnFiltered;
+      warnings.push(...res.warnings);
+      osvDone = true;
+      onUpdate?.(buildSnapshot('scanning'), {
+        phase: 'scanning',
+        osvDone,
+        metadataCompleted,
+        metadataTotal: queryableCount,
+      });
+    })
+    .catch((err) => {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+      state.vulnerabilityQueryStatus = 'unavailable';
+      warnings.push(
+        `OSV vulnerability lookup failed (${err instanceof Error ? err.message : 'network error'}).`,
+      );
+      osvDone = true;
+      onUpdate?.(buildSnapshot('scanning'), {
+        phase: 'scanning',
+        osvDone,
+        metadataCompleted,
+        metadataTotal: queryableCount,
+      });
+    });
+
+  const npmPromise = fetchNpmPackageMetadata(parsed.dependencies, {
+    signal,
+    cache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now,
+    onProgress: (completed, total, batch) => {
+      if (batch.length > 0) {
+        const next = { ...state.metadataByKey };
+        for (const item of batch) {
+          next[item.key] = item;
+        }
+        state.metadataByKey = next;
+      }
+      metadataCompleted = completed;
+      onUpdate?.(buildSnapshot('scanning'), {
+        phase: 'scanning',
+        osvDone,
+        metadataCompleted,
+        metadataTotal: total,
+      });
+    },
+  }).catch((err) => {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return;
+    }
+    warnings.push(
+      `npm registry metadata lookup interrupted (${err instanceof Error ? err.message : 'network error'}).`,
+    );
+  });
+
+  await Promise.all([osvPromise, npmPromise]);
+
+  if (signal?.aborted) {
+    const cancelledSnapshot = buildSnapshot('cancelled', now());
+    onUpdate?.(cancelledSnapshot, {
+      phase: 'cancelled',
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount,
+    });
+    return cancelledSnapshot;
+  }
+
+  const finalStats = computeScanStats(
+    parsed.dependencies,
+    state.metadataByKey,
+    state.vulnerabilities,
+    state.withdrawnAdvisoriesFiltered,
+  );
+
+  if (finalStats.metadataUnavailable > 0) {
+    warnings.push(
+      `Metadata unavailable for ${finalStats.metadataUnavailable} registry ${finalStats.metadataUnavailable === 1 ? 'package' : 'packages'}.`,
+    );
+  }
+
+  const isPartial =
+    state.vulnerabilityQueryStatus !== 'ok' || finalStats.metadataUnavailable > 0;
+  const finalStatus: ScanSnapshot['status'] = isPartial ? 'partial' : 'complete';
+
+  const finalSnapshot = buildSnapshot(finalStatus, now());
+  onUpdate?.(finalSnapshot, {
+    phase: 'complete',
+    osvDone: true,
+    metadataCompleted: queryableCount,
+    metadataTotal: queryableCount,
+  });
+
+  return finalSnapshot;
+}
+
+export async function rescanSnapshotDependencies(
+  sourceSnapshot: ScanSnapshot,
+  options: Omit<RunScanOptions, 'cache'> = {},
+): Promise<ScanSnapshot> {
+  const {
+    signal,
+    fetchImpl,
+    localOnly = sourceSnapshot.localOnly ?? false,
+    onUpdate,
+    now = () => new Date().toISOString(),
+  } = options;
+  const excludedNamespaces = normalizeExcludedNamespaces(
+    options.excludeNamespaces ?? sourceSnapshot.excludedNamespaces,
+  );
+  const freshCache = new RequestCache({ persistence: null });
+  const createdAt = now();
+  const id = createScanId();
+
+  const state: {
+    metadataByKey: Record<string, PackageMetadata>;
+    vulnerabilities: VulnerabilityFinding[];
+    vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
+    withdrawnAdvisoriesFiltered: number;
+  } = {
+    metadataByKey: {},
+    vulnerabilities: [],
+    vulnerabilityQueryStatus: localOnly ? 'skipped' : 'pending',
+    withdrawnAdvisoriesFiltered: 0,
+  };
+  const warnings: string[] = [];
+
+  const queryableCount = localOnly
+    ? 0
+    : sourceSnapshot.dependencies.filter(
+        (d) =>
+          d.sourceType === 'registry' && !matchesExcludedNamespace(d.name, excludedNamespaces),
+      ).length;
+
+  let osvDone = localOnly;
+  let metadataCompleted = 0;
+
+  const buildSnapshot = (
+    status: ScanSnapshot['status'],
+    completedAt?: string,
+  ): ScanSnapshot => ({
+    id,
+    projectName: sourceSnapshot.projectName,
+    projectVersion: sourceSnapshot.projectVersion,
+    lockfileVersion: sourceSnapshot.lockfileVersion,
+    fileName: sourceSnapshot.fileName,
+    sourceLabel: options.sourceLabel ?? sourceSnapshot.sourceLabel,
+    localOnly,
+    excludedNamespaces: excludedNamespaces.length > 0 ? excludedNamespaces : undefined,
+    createdAt,
+    completedAt,
+    status,
+    dependencies: sourceSnapshot.dependencies,
+    dependencyEdges: sourceSnapshot.dependencyEdges ?? [],
+    metadataByKey: state.metadataByKey,
+    vulnerabilities: state.vulnerabilities,
+    vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
+    withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    warnings: Array.from(new Set(warnings)),
+    stats: computeScanStats(
+      sourceSnapshot.dependencies,
+      state.metadataByKey,
+      state.vulnerabilities,
+      state.withdrawnAdvisoriesFiltered,
+    ),
+  });
+
+  if (localOnly) {
+    const observedAt = now();
+    for (const dep of sourceSnapshot.dependencies) {
+      state.metadataByKey[dep.key] = {
+        key: dep.key,
+        name: dep.name,
+        version: dep.resolvedVersion,
+        status: 'skipped',
+        error: 'Local-only inventory mode enabled. No external requests were made.',
+        maintainers: [],
+        installScripts: {},
+        license: dep.licenseFromLockfile,
+        observedAt,
+        source: 'lockfile',
+      };
+    }
+    const localSnapshot = buildSnapshot('complete', observedAt);
+    onUpdate?.(localSnapshot, {
+      phase: 'complete',
+      osvDone: true,
+      metadataCompleted: 0,
+      metadataTotal: 0,
+    });
+    return localSnapshot;
+  }
+
+  onUpdate?.(buildSnapshot('scanning'), {
+    phase: 'scanning',
+    osvDone: false,
+    metadataCompleted: 0,
+    metadataTotal: queryableCount,
+  });
+
+  const osvPromise = queryOsvVulnerabilities(sourceSnapshot.dependencies, {
+    signal,
+    cache: freshCache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now,
+  })
+    .then((res) => {
+      state.vulnerabilities = res.findings;
+      state.vulnerabilityQueryStatus = res.status;
+      state.withdrawnAdvisoriesFiltered = res.withdrawnFiltered;
+      warnings.push(...res.warnings);
+      osvDone = true;
+      onUpdate?.(buildSnapshot('scanning'), {
+        phase: 'scanning',
+        osvDone,
+        metadataCompleted,
+        metadataTotal: queryableCount,
+      });
+    })
+    .catch((err) => {
+      if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      state.vulnerabilityQueryStatus = 'unavailable';
+      warnings.push(
+        `OSV vulnerability lookup failed (${err instanceof Error ? err.message : 'network error'}).`,
+      );
+      osvDone = true;
+    });
+
+  const npmPromise = fetchNpmPackageMetadata(sourceSnapshot.dependencies, {
+    signal,
+    cache: freshCache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now,
+    onProgress: (completed, total, batch) => {
+      if (batch.length > 0) {
+        const next = { ...state.metadataByKey };
+        for (const item of batch) next[item.key] = item;
+        state.metadataByKey = next;
+      }
+      metadataCompleted = completed;
+      onUpdate?.(buildSnapshot('scanning'), {
+        phase: 'scanning',
+        osvDone,
+        metadataCompleted,
+        metadataTotal: total,
+      });
+    },
+  }).catch((err) => {
+    if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+    warnings.push(
+      `npm registry metadata lookup interrupted (${err instanceof Error ? err.message : 'network error'}).`,
+    );
+  });
+
+  await Promise.all([osvPromise, npmPromise]);
+
+  if (signal?.aborted) {
+    const cancelled = buildSnapshot('cancelled', now());
+    onUpdate?.(cancelled, {
+      phase: 'cancelled',
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount,
+    });
+    return cancelled;
+  }
+
+  const finalStats = computeScanStats(
+    sourceSnapshot.dependencies,
+    state.metadataByKey,
+    state.vulnerabilities,
+    state.withdrawnAdvisoriesFiltered,
+  );
+  if (finalStats.metadataUnavailable > 0) {
+    warnings.push(
+      `Metadata unavailable for ${finalStats.metadataUnavailable} registry ${finalStats.metadataUnavailable === 1 ? 'package' : 'packages'}.`,
+    );
+  }
+  const finalStatus: ScanSnapshot['status'] =
+    state.vulnerabilityQueryStatus !== 'ok' || finalStats.metadataUnavailable > 0
+      ? 'partial'
+      : 'complete';
+
+  const finalSnapshot = buildSnapshot(finalStatus, now());
+  onUpdate?.(finalSnapshot, {
+    phase: 'complete',
+    osvDone: true,
+    metadataCompleted: queryableCount,
+    metadataTotal: queryableCount,
+  });
+  return finalSnapshot;
+}

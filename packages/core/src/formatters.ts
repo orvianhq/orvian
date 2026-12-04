@@ -1,0 +1,193 @@
+import { BRAND } from './brand';
+import { SEVERITY_RANK } from './cvss';
+import type {
+  DependencyRecord,
+  ScanSnapshot,
+  SeverityLevel,
+  SnapshotDiff,
+} from './types';
+
+export type FailThreshold = 'critical' | 'high' | 'medium' | 'low' | 'none';
+
+export function isValidFailThreshold(val: string): val is FailThreshold {
+  return val === 'critical' || val === 'high' || val === 'medium' || val === 'low' || val === 'none';
+}
+
+export function severityMeetsThreshold(
+  severity: SeverityLevel,
+  threshold: FailThreshold,
+): boolean {
+  if (threshold === 'none') return false;
+  return SEVERITY_RANK[severity] >= SEVERITY_RANK[threshold];
+}
+
+export function countThresholdBreaches(
+  snapshot: ScanSnapshot,
+  threshold: FailThreshold,
+  prodOnly: boolean,
+): number {
+  if (threshold === 'none') return 0;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  let count = 0;
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+export function countNewAdvisoryThresholdBreaches(
+  diff: SnapshotDiff,
+  current: ScanSnapshot,
+  threshold: FailThreshold,
+  prodOnly: boolean,
+): number {
+  if (threshold === 'none') return 0;
+  const depByKey = new Map(current.dependencies.map((d) => [d.key, d]));
+  const newIds = new Set(
+    diff.advisoryChanges
+      .filter((c) => c.kind === 'advisory_added')
+      .map((c) => `${c.packageName}::${c.currentValue.split(' ')[0]}`),
+  );
+
+  let count = 0;
+  for (const vuln of current.vulnerabilities) {
+    if (!newIds.has(`${vuln.packageName}::${vuln.id}`)) continue;
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+function pad(text: string, width: number): string {
+  if (text.length >= width) return text.slice(0, width - 1) + '…';
+  return text + ' '.repeat(width - text.length);
+}
+
+function formatIntroPath(dep: DependencyRecord | undefined): string {
+  if (!dep) return 'unknown';
+  if (dep.direct) return 'direct';
+  const chain = dep.introducedBy?.[0];
+  return chain && chain.length > 0 ? chain.join(' -> ') : 'transitive';
+}
+
+export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): string {
+  const lines: string[] = [];
+  const { stats } = snapshot;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+
+  lines.push(`${BRAND.name} Scan — ${snapshot.projectName}${snapshot.projectVersion ? `@${snapshot.projectVersion}` : ''}`);
+  lines.push(`File: ${snapshot.fileName} (lockfileVersion ${snapshot.lockfileVersion}) | Status: ${snapshot.status}`);
+  lines.push(`Scanned: ${snapshot.createdAt} | OSV: ${snapshot.vulnerabilityQueryStatus}`);
+  if (snapshot.localOnly) {
+    lines.push('Mode: local-only inventory (no external API queries performed)');
+  }
+  if (snapshot.excludedNamespaces?.length) {
+    lines.push(`Excluded scopes: ${snapshot.excludedNamespaces.join(', ')}`);
+  }
+  lines.push('');
+  lines.push(
+    `Dependencies: ${stats.totalDependencies} total (${stats.productionDependencies} prod, ${stats.devDependencies} dev | ${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive)`,
+  );
+  lines.push(
+    `Advisories:   ${stats.totalVulnerabilities} total (critical: ${stats.severityCounts.critical}, high: ${stats.severityCounts.high}, medium: ${stats.severityCounts.medium}, low: ${stats.severityCounts.low})`,
+  );
+  lines.push(
+    `Metadata:     ${stats.deprecatedCount} deprecated, ${stats.installScriptCount} install scripts (checked: ${stats.metadataChecked}, unavailable: ${stats.metadataUnavailable}, skipped: ${stats.metadataSkipped})`,
+  );
+
+  if (snapshot.warnings.length > 0) {
+    lines.push('');
+    lines.push('Warnings:');
+    for (const w of snapshot.warnings) {
+      lines.push(`  - ${w}`);
+    }
+  }
+
+  const visibleVulns = prodOnly
+    ? snapshot.vulnerabilities.filter((v) => !depByKey.get(v.packageKey)?.dev)
+    : snapshot.vulnerabilities;
+
+  lines.push('');
+  if (snapshot.vulnerabilityQueryStatus === 'skipped') {
+    lines.push('Vulnerabilities: skipped (local-only mode).');
+  } else if (snapshot.vulnerabilityQueryStatus === 'unavailable') {
+    lines.push('Vulnerabilities: UNAVAILABLE (OSV API failed; not a clean result).');
+  } else if (visibleVulns.length === 0) {
+    lines.push(
+      prodOnly
+        ? 'No known vulnerabilities found in production dependencies.'
+        : 'No known vulnerabilities found for checked public registry packages.',
+    );
+    lines.push('Note: An absence of findings does not prove software is safe.');
+  } else {
+    lines.push(`Known Vulnerabilities (${visibleVulns.length}${prodOnly ? ', production only' : ''}):`);
+    lines.push(
+      `${pad('SEVERITY', 10)} ${pad('SCOPE', 6)} ${pad('ADVISORY', 21)} ${pad('PACKAGE', 28)} ${pad('FIXED', 12)} PATH`,
+    );
+    lines.push('-'.repeat(98));
+    for (const v of visibleVulns) {
+      const dep = depByKey.get(v.packageKey);
+      lines.push(
+        `${pad(v.severity.toUpperCase(), 10)} ${pad(dep?.dev ? 'dev' : 'prod', 6)} ${pad(v.id, 21)} ${pad(`${v.packageName}@${v.packageVersion}`, 28)} ${pad(v.fixedVersions[0] ?? '-', 12)} ${formatIntroPath(dep)}`,
+      );
+    }
+    lines.push('');
+    lines.push(
+      'Note: Published advisory severity does not confirm exploitability in your project.',
+    );
+  }
+
+  return lines.join('\n');
+}
+
+export function formatDiffTable(diff: SnapshotDiff): string {
+  const lines: string[] = [];
+  lines.push(`${BRAND.name} Snapshot Comparison`);
+  lines.push(`Baseline: ${diff.previousScanCreatedAt}`);
+  lines.push(`Current:  ${diff.currentScanCreatedAt}`);
+  lines.push(
+    `Summary:  +${diff.summary.addedDependencies} added, -${diff.summary.removedDependencies} removed, ${diff.summary.versionChanges} updated, +${diff.summary.newAdvisories} new advisories, -${diff.summary.resolvedAdvisories} resolved advisories, ${diff.summary.metadataChanges} metadata changes`,
+  );
+
+  if (diff.unavailableMetadataComparisons > 0) {
+    lines.push(
+      `Notice:   Metadata diff skipped for ${diff.unavailableMetadataComparisons} packages due to unavailable data.`,
+    );
+  }
+
+  const sections: Array<{ title: string; items: typeof diff.advisoryChanges }> = [
+    { title: 'Confirmed Security Advisory Changes', items: diff.advisoryChanges },
+    { title: 'Dependency Tree Changes', items: diff.dependencyChanges },
+    { title: 'Informational Metadata Changes', items: diff.metadataChanges },
+  ];
+
+  let totalPrinted = 0;
+  for (const section of sections) {
+    if (section.items.length === 0) continue;
+    totalPrinted += section.items.length;
+    lines.push('');
+    lines.push(`${section.title} (${section.items.length}):`);
+    for (const c of section.items) {
+      lines.push(
+        `  [${c.kind}] ${c.packageName} (${c.relevantVersion}): ${c.previousValue} -> ${c.currentValue}`,
+      );
+      lines.push(`    ${c.explanation}`);
+    }
+  }
+
+  if (totalPrinted === 0) {
+    lines.push('');
+    lines.push('No differences detected between snapshots.');
+  }
+
+  return lines.join('\n');
+}

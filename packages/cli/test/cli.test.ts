@@ -1,0 +1,183 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { runCli } from '../src/orvian';
+
+function makeResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('Orvian CLI', () => {
+  it('prints help and version cleanly', async () => {
+    let out = '';
+    const codeHelp = await runCli(['--help'], {
+      stdout: (t) => (out += t),
+      stderr: () => {},
+    });
+    expect(codeHelp).toBe(0);
+    expect(out).toContain('Orvian CLI');
+    expect(out).toContain('orvian scan');
+
+    let ver = '';
+    const codeVer = await runCli(['--version'], {
+      stdout: (t) => (ver += t),
+      stderr: () => {},
+    });
+    expect(codeVer).toBe(0);
+    expect(ver.trim()).toMatch(/^orvian \d+\.\d+\.\d+/);
+  });
+
+  it('runs scan, threshold enforcement, SARIF output, snapshot and compare end-to-end', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-test-'));
+    try {
+      const lock1Path = path.join(tmpDir, 'lock1.json');
+      const lock2Path = path.join(tmpDir, 'lock2.json');
+      const snap1Path = path.join(tmpDir, 'baseline.json');
+
+      await fs.writeFile(
+        lock1Path,
+        JSON.stringify({
+          name: 'cli-fixture',
+          version: '1.0.0',
+          lockfileVersion: 3,
+          packages: {
+            '': { name: 'cli-fixture', dependencies: { lodash: '4.17.21' } },
+            'node_modules/lodash': {
+              version: '4.17.21',
+              resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+            },
+          },
+        }),
+      );
+
+      await fs.writeFile(
+        lock2Path,
+        JSON.stringify({
+          name: 'cli-fixture',
+          version: '1.1.0',
+          lockfileVersion: 3,
+          packages: {
+            '': { name: 'cli-fixture', dependencies: { lodash: '4.17.20' } },
+            'node_modules/lodash': {
+              version: '4.17.20',
+              resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+            },
+          },
+        }),
+      );
+
+      const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        if (url === 'https://api.osv.dev/v1/querybatch') {
+          const body = JSON.parse(String(init?.body)) as {
+            queries: Array<{ version: string }>;
+          };
+          return makeResponse({
+            results: body.queries.map((q) =>
+              q.version === '4.17.20' ? { vulns: [{ id: 'GHSA-35jh-r3h4-6jhm' }] } : {},
+            ),
+          });
+        }
+        if (url === 'https://api.osv.dev/v1/vulns/GHSA-35jh-r3h4-6jhm') {
+          return makeResponse({
+            id: 'GHSA-35jh-r3h4-6jhm',
+            summary: 'Command Injection in lodash',
+            severity: [
+              { type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:H/UI:N/S:U/C:H/I:H/A:H' },
+            ],
+            affected: [
+              {
+                package: { name: 'lodash', ecosystem: 'npm' },
+                ranges: [{ events: [{ introduced: '0' }, { fixed: '4.17.21' }] }],
+              },
+            ],
+          });
+        }
+        if (url.includes('/lodash/')) {
+          return makeResponse({
+            name: 'lodash',
+            version: '4.17.20',
+            maintainers: [{ name: 'jdalton' }],
+            license: 'MIT',
+          });
+        }
+        return makeResponse({}, 404);
+      });
+
+      // 1. Capture baseline snapshot on clean lock1
+      const snapCode = await runCli(
+        ['snapshot', '--lockfile', lock1Path, '--output', snap1Path],
+        {
+          stdout: () => {},
+          stderr: () => {},
+          fetchImpl: fetchMock,
+          cwd: tmpDir,
+        },
+      );
+      expect(snapCode).toBe(0);
+
+      // 2. Scan vulnerable lock2 with --fail-on high -> exits 1
+      let scanOut = '';
+      let scanErr = '';
+      const scanCode = await runCli(
+        ['scan', '--lockfile', lock2Path, '--format', 'sarif', '--fail-on', 'high'],
+        {
+          stdout: (t) => (scanOut += t),
+          stderr: (t) => (scanErr += t),
+          fetchImpl: fetchMock,
+          cwd: tmpDir,
+        },
+      );
+      expect(scanCode).toBe(1);
+      expect(scanErr).toContain('Threshold exceeded');
+      const sarif = JSON.parse(scanOut);
+      expect(sarif.version).toBe('2.1.0');
+      expect(sarif.runs[0].results[0].ruleId).toBe('GHSA-35jh-r3h4-6jhm');
+
+      // 3. Compare baseline against lock2 with --fail-on-new high -> exits 1 and reports new advisory
+      let diffOut = '';
+      const diffCode = await runCli(
+        [
+          'compare',
+          snap1Path,
+          '--lockfile',
+          lock2Path,
+          '--format',
+          'markdown',
+          '--fail-on-new',
+          'high',
+        ],
+        {
+          stdout: (t) => (diffOut += t),
+          stderr: () => {},
+          fetchImpl: fetchMock,
+          cwd: tmpDir,
+        },
+      );
+      expect(diffCode).toBe(1);
+      expect(diffOut).toContain('## Comparison Against Previous Scan');
+      expect(diffOut).toContain('advisory_added');
+
+      // 4. Local-only mode exits 0 with zero network calls
+      const neverFetch = vi.fn<typeof fetch>(() => {
+        throw new Error('Should not fetch');
+      });
+      let localOut = '';
+      const localCode = await runCli(['scan', '--lockfile', lock1Path, '--local-only'], {
+        stdout: (t) => (localOut += t),
+        stderr: () => {},
+        fetchImpl: neverFetch,
+        cwd: tmpDir,
+      });
+      expect(localCode).toBe(0);
+      expect(neverFetch).not.toHaveBeenCalled();
+      expect(localOut).toContain('local-only inventory');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

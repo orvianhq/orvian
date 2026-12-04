@@ -1,0 +1,418 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { BRAND } from '@orvian/core/brand';
+import { RequestCache } from '@orvian/core/cache';
+import { compareSnapshots } from '@orvian/core/diffEngine';
+import {
+  exportSnapshotToJson,
+  exportSnapshotToMarkdown,
+  exportSnapshotToSarif,
+} from '@orvian/core/exporter';
+import { LockfileParseError } from '@orvian/core/lockfileParser';
+import { runLockfileScan } from '@orvian/core/scanner';
+import { normalizeExcludedNamespaces } from '@orvian/core/security';
+import { normalizeStoredSnapshot } from '@orvian/core/storage';
+import type { ScanSnapshot } from '@orvian/core/types';
+import {
+  countNewAdvisoryThresholdBreaches,
+  countThresholdBreaches,
+  formatDiffTable,
+  formatScanTable,
+  isValidFailThreshold,
+  type FailThreshold,
+} from '@orvian/core/formatters';
+
+export interface CliIo {
+  stdout: (text: string) => void;
+  stderr: (text: string) => void;
+  fetchImpl?: typeof fetch;
+  cwd?: string;
+}
+
+interface SnapshotEnvelope {
+  kind: 'orvian-snapshot';
+  schemaVersion: 1;
+  snapshot: ScanSnapshot;
+}
+
+const HELP_TEXT = `${BRAND.name} CLI (${BRAND.version})
+Static dependency inventory, vulnerability analysis and snapshot comparison.
+
+Usage:
+  orvian scan [options]
+  orvian snapshot [options]
+  orvian compare <baseline.json> [current.json | --lockfile <path>] [options]
+  orvian --help | --version
+
+Commands:
+  scan       Parse a lockfile, match OSV advisories and inspect npm metadata
+  snapshot   Capture a full JSON snapshot file for deterministic comparison
+  compare    Compare a baseline snapshot against a newer snapshot or lockfile
+
+Options:
+  --lockfile <path>          Path to package-lock.json (default: ./package-lock.json)
+  --format <fmt>             Output format: table | json | markdown | sarif (scan)
+                             or table | json | markdown (compare)
+  --output <file>            Write output to file instead of stdout
+  --fail-on <level>          Exit 1 on advisory >= critical|high|medium|low|none (default: none)
+  --fail-on-new <level>      Exit 1 on newly introduced advisory >= level (compare)
+  --prod-only                Evaluate thresholds and table findings on production deps only
+  --local-only               Parse lockfile locally with zero external API requests
+  --exclude-scope <scopes>   Comma-separated scopes/prefixes to skip externally (e.g. @internal)
+  --allow-partial            Exit 0 instead of 2 if upstream APIs return partial/unavailable data
+  -h, --help                 Show this help text
+  -v, --version              Show CLI version
+
+Exit codes:
+  0  Completed without exceeding failure thresholds
+  1  Failure threshold exceeded (--fail-on or --fail-on-new)
+  2  Invalid usage, unreadable lockfile, or incomplete scan (unless --allow-partial)
+`;
+
+interface ParsedArgs {
+  command: string | undefined;
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+}
+
+function parseArgv(argv: readonly string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  const valueFlags = new Set([
+    'lockfile',
+    'format',
+    'output',
+    'fail-on',
+    'fail-on-new',
+    'exclude-scope',
+  ]);
+
+  let i = 0;
+  while (i < argv.length) {
+    const token = argv[i]!;
+    if (token === '-h' || token === '--help') {
+      flags.help = true;
+      i++;
+    } else if (token === '-v' || token === '--version') {
+      flags.version = true;
+      i++;
+    } else if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      if (eqIdx !== -1) {
+        const key = token.slice(2, eqIdx);
+        flags[key] = token.slice(eqIdx + 1);
+        i++;
+      } else {
+        const key = token.slice(2);
+        if (valueFlags.has(key)) {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith('--')) {
+            throw new Error(`Option --${key} requires a value.`);
+          }
+          flags[key] = next;
+          i += 2;
+        } else {
+          flags[key] = true;
+          i++;
+        }
+      }
+    } else {
+      positionals.push(token);
+      i++;
+    }
+  }
+
+  const command = positionals[0];
+  return {
+    command,
+    positionals: positionals.slice(1),
+    flags,
+  };
+}
+
+async function readLockfileText(lockfileFlag: string | undefined, cwd: string): Promise<{
+  rawText: string;
+  fileName: string;
+  resolvedPath: string;
+}> {
+  const target = path.resolve(cwd, lockfileFlag || 'package-lock.json');
+  let rawText: string;
+  try {
+    rawText = await fs.readFile(target, 'utf8');
+  } catch {
+    throw new Error(
+      `Could not read lockfile at "${target}". Specify one with --lockfile <path>.`,
+    );
+  }
+  return {
+    rawText,
+    fileName: path.basename(target),
+    resolvedPath: target,
+  };
+}
+
+async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnapshot> {
+  const resolved = path.resolve(cwd, filePath);
+  let raw: string;
+  try {
+    raw = await fs.readFile(resolved, 'utf8');
+  } catch {
+    throw new Error(`Could not read snapshot file at "${resolved}".`);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`Snapshot file "${resolved}" is not valid JSON.`);
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if (obj.kind === 'orvian-snapshot' && obj.snapshot && typeof obj.snapshot === 'object') {
+      return normalizeStoredSnapshot(obj.snapshot as ScanSnapshot);
+    }
+    if (typeof obj.id === 'string' && Array.isArray(obj.dependencies)) {
+      return normalizeStoredSnapshot(parsed as ScanSnapshot);
+    }
+  }
+
+  throw new Error(
+    `File "${resolved}" is not a valid Orvian snapshot. Create one with "orvian snapshot --output baseline.json".`,
+  );
+}
+
+async function emitOutput(content: string, outputPath: string | undefined, cwd: string, io: CliIo) {
+  if (outputPath) {
+    const resolved = path.resolve(cwd, outputPath);
+    await fs.mkdir(path.dirname(resolved), { recursive: true });
+    await fs.writeFile(resolved, content, 'utf8');
+    io.stderr(`Wrote output to ${resolved}\n`);
+  } else {
+    io.stdout(content.endsWith('\n') ? content : `${content}\n`);
+  }
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo = {
+    stdout: (t) => process.stdout.write(t),
+    stderr: (t) => process.stderr.write(t),
+    cwd: process.cwd(),
+  },
+): Promise<number> {
+  const cwd = io.cwd ?? process.cwd();
+
+  let parsed: ParsedArgs;
+  try {
+    parsed = parseArgv(argv);
+  } catch (err) {
+    io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+
+  if (parsed.flags.version) {
+    io.stdout(`${BRAND.wordmark} ${BRAND.version}\n`);
+    return 0;
+  }
+
+  if (parsed.flags.help || !parsed.command) {
+    io.stdout(HELP_TEXT);
+    return 0;
+  }
+
+  const localOnly = parsed.flags['local-only'] === true;
+  const prodOnly = parsed.flags['prod-only'] === true;
+  const allowPartial = parsed.flags['allow-partial'] === true;
+  const excludeScopes = normalizeExcludedNamespaces(
+    typeof parsed.flags['exclude-scope'] === 'string' ? parsed.flags['exclude-scope'] : undefined,
+  );
+  const outputPath = typeof parsed.flags.output === 'string' ? parsed.flags.output : undefined;
+  const lockfileFlag =
+    typeof parsed.flags.lockfile === 'string' ? parsed.flags.lockfile : undefined;
+
+  try {
+    if (parsed.command === 'scan') {
+      const format = typeof parsed.flags.format === 'string' ? parsed.flags.format : 'table';
+      if (!['table', 'json', 'markdown', 'sarif'].includes(format)) {
+        io.stderr(`Error: Unsupported format "${format}". Use table, json, markdown or sarif.\n`);
+        return 2;
+      }
+
+      const failOnRaw = typeof parsed.flags['fail-on'] === 'string' ? parsed.flags['fail-on'] : 'none';
+      if (!isValidFailThreshold(failOnRaw)) {
+        io.stderr(
+          `Error: Invalid --fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.\n`,
+        );
+        return 2;
+      }
+
+      const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
+      const snapshot = await runLockfileScan(rawText, fileName, {
+        cache: new RequestCache({ persistence: null }),
+        fetchImpl: io.fetchImpl,
+        localOnly,
+        excludeNamespaces: excludeScopes,
+      });
+
+      let rendered: string;
+      if (format === 'json') {
+        rendered = exportSnapshotToJson(snapshot);
+      } else if (format === 'markdown') {
+        rendered = exportSnapshotToMarkdown(snapshot);
+      } else if (format === 'sarif') {
+        rendered = exportSnapshotToSarif(snapshot);
+      } else {
+        rendered = formatScanTable(snapshot, prodOnly);
+      }
+
+      await emitOutput(rendered, outputPath, cwd, io);
+
+      if (snapshot.status === 'partial' && !allowPartial) {
+        io.stderr(
+          'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n',
+        );
+        return 2;
+      }
+
+      const breaches = countThresholdBreaches(snapshot, failOnRaw, prodOnly);
+      if (breaches > 0) {
+        io.stderr(
+          `Threshold exceeded: ${breaches} ${breaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnRaw}".\n`,
+        );
+        return 1;
+      }
+
+      return 0;
+    }
+
+    if (parsed.command === 'snapshot') {
+      const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
+      const snapshot = await runLockfileScan(rawText, fileName, {
+        cache: new RequestCache({ persistence: null }),
+        fetchImpl: io.fetchImpl,
+        localOnly,
+        excludeNamespaces: excludeScopes,
+      });
+
+      const envelope: SnapshotEnvelope = {
+        kind: 'orvian-snapshot',
+        schemaVersion: 1,
+        snapshot,
+      };
+      await emitOutput(JSON.stringify(envelope, null, 2), outputPath, cwd, io);
+
+      if (snapshot.status === 'partial' && !allowPartial) {
+        io.stderr(
+          'Snapshot captured with partial or unavailable upstream data. Pass --allow-partial to accept exit code 0.\n',
+        );
+        return 2;
+      }
+      return 0;
+    }
+
+    if (parsed.command === 'compare') {
+      const baselineArg = parsed.positionals[0];
+      if (!baselineArg) {
+        io.stderr(
+          'Error: "orvian compare" requires a baseline snapshot file path (e.g., orvian compare baseline.json --lockfile ./package-lock.json).\n',
+        );
+        return 2;
+      }
+
+      const format = typeof parsed.flags.format === 'string' ? parsed.flags.format : 'table';
+      if (!['table', 'json', 'markdown'].includes(format)) {
+        io.stderr(`Error: Unsupported compare format "${format}". Use table, json or markdown.\n`);
+        return 2;
+      }
+
+      const failOnNewRaw =
+        typeof parsed.flags['fail-on-new'] === 'string'
+          ? parsed.flags['fail-on-new']
+          : typeof parsed.flags['fail-on'] === 'string'
+            ? parsed.flags['fail-on']
+            : 'none';
+
+      if (!isValidFailThreshold(failOnNewRaw)) {
+        io.stderr(
+          `Error: Invalid threshold "${failOnNewRaw}". Use critical, high, medium, low or none.\n`,
+        );
+        return 2;
+      }
+
+      const baseline = await readSnapshotFile(baselineArg, cwd);
+      const currentSnapshotArg = parsed.positionals[1];
+
+      let current: ScanSnapshot;
+      if (currentSnapshotArg) {
+        current = await readSnapshotFile(currentSnapshotArg, cwd);
+      } else {
+        const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
+        current = await runLockfileScan(rawText, fileName, {
+          cache: new RequestCache({ persistence: null }),
+          fetchImpl: io.fetchImpl,
+          localOnly,
+          excludeNamespaces: excludeScopes,
+        });
+      }
+
+      const diff = compareSnapshots(baseline, current);
+
+      let rendered: string;
+      if (format === 'json') {
+        rendered = exportSnapshotToJson(current, diff);
+      } else if (format === 'markdown') {
+        rendered = exportSnapshotToMarkdown(current, diff);
+      } else {
+        rendered = formatDiffTable(diff);
+      }
+
+      await emitOutput(rendered, outputPath, cwd, io);
+
+      if (current.status === 'partial' && !allowPartial) {
+        io.stderr(
+          'Comparison completed with partial or unavailable upstream data. Pass --allow-partial to ignore.\n',
+        );
+        return 2;
+      }
+
+      const newBreaches = countNewAdvisoryThresholdBreaches(
+        diff,
+        current,
+        failOnNewRaw as FailThreshold,
+        prodOnly,
+      );
+      if (newBreaches > 0) {
+        io.stderr(
+          `Threshold exceeded: ${newBreaches} newly introduced ${newBreaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnNewRaw}".\n`,
+        );
+        return 1;
+      }
+
+      return 0;
+    }
+
+    io.stderr(`Error: Unknown command "${parsed.command}". Run "orvian --help" for usage.\n`);
+    return 2;
+  } catch (err) {
+    if (err instanceof LockfileParseError) {
+      io.stderr(`Lockfile error (${err.code}): ${err.message}\n`);
+    } else {
+      io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
+    return 2;
+  }
+}
+
+// Execute when invoked directly as a CLI binary
+const isMain =
+  typeof process !== 'undefined' &&
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMain) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}

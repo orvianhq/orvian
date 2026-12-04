@@ -1,0 +1,79 @@
+name: 'Orvian Dependency Check'
+description: 'Statically inspect npm package-lock.json dependencies, match OSV advisories, inspect npm metadata and compare pull request changes without installing untrusted packages.'
+author: 'Orvian'
+
+branding:
+  icon: 'shield'
+  color: 'gray-dark'
+
+inputs:
+  lockfile:
+    description: 'Relative path to npm package-lock.json (versions 2 or 3)'
+    required: false
+    default: 'package-lock.json'
+  fail-on:
+    description: 'Exit 1 if any advisory meets or exceeds severity (critical, high, medium, low, none)'
+    required: false
+    default: 'none'
+  fail-on-new:
+    description: 'Exit 1 if a newly introduced PR advisory meets or exceeds severity (critical, high, medium, low, none)'
+    required: false
+    default: 'none'
+  prod-only:
+    description: 'Evaluate thresholds on production dependencies only'
+    required: false
+    default: 'false'
+  local-only:
+    description: 'Parse lockfile locally without external OSV or npm API requests'
+    required: false
+    default: 'false'
+  exclude-scopes:
+    description: 'Comma-separated scopes or prefixes excluded from external lookups (e.g. @internal,@company)'
+    required: false
+    default: ''
+  allow-partial:
+    description: 'Exit 0 instead of 2 when upstream API lookups are partially unavailable'
+    required: false
+    default: 'false'
+  compare-base:
+    description: 'Compare against the base branch lockfile on pull_request events via git show'
+    required: false
+    default: 'true'
+  write-summary:
+    description: 'Write Markdown report to GITHUB_STEP_SUMMARY'
+    required: false
+    default: 'true'
+  generate-sarif:
+    description: 'Write SARIF 2.1.0 report file'
+    required: false
+    default: 'false'
+  json-output:
+    description: 'Optional output path for JSON report'
+    required: false
+    default: ''
+  markdown-output:
+    description: 'Optional output path for Markdown report'
+    required: false
+    default: ''
+  sarif-output:
+    description: 'Optional output path for SARIF 2.1.0 report'
+    required: false
+    default: ''
+
+outputs:
+  json-report:
+    description: 'Path to generated JSON report'
+  markdown-report:
+    description: 'Path to generated Markdown report'
+  sarif-report:
+    description: 'Path to generated SARIF 2.1.0 report (if generate-sarif is true)'
+  vulnerability-count:
+    description: 'Total matched OSV advisories'
+  new-advisory-count:
+    description: 'Newly introduced advisories compared to base branch'
+  scan-status:
+    description: 'Final scan status (complete or partial)'
+
+runs:
+  using: 'node24'
+  main: 'action/dist/index.mjs'

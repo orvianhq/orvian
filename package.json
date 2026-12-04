@@ -1,0 +1,29 @@
+{
+  "name": "orvian-monorepo",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "license": "Apache-2.0",
+  "workspaces": [
+    "packages/core",
+    "packages/cli"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "build": "npm run build:cli && npm run build:action",
+    "build:cli": "node scripts/build-cli.mjs",
+    "build:action": "node scripts/build-action.mjs",
+    "cli": "node packages/cli/dist/orvian.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "esbuild": "0.25.12",
+    "typescript": "5.9.3",
+    "vite": "6.4.6",
+    "vitest": "5.1.2"
+  }
+}

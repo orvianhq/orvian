@@ -1,0 +1,107 @@
+import type {
+  DependencyRecord,
+  PackageMetadata,
+  ScanStats,
+  SeverityLevel,
+  VulnerabilityFinding,
+} from './types';
+
+export function computeScanStats(
+  dependencies: readonly DependencyRecord[],
+  metadataByKey: Readonly<Record<string, PackageMetadata>>,
+  vulnerabilities: readonly VulnerabilityFinding[],
+  withdrawnAdvisoriesFiltered: number,
+): ScanStats {
+  let directDependencies = 0;
+  let transitiveDependencies = 0;
+  let productionDependencies = 0;
+  let devDependencies = 0;
+  let registryDependencies = 0;
+  let privateRegistryDependencies = 0;
+  let nonRegistryDependencies = 0;
+  const duplicateNames = new Set<string>();
+
+  let deprecatedCount = 0;
+  let installScriptCount = 0;
+  let metadataChecked = 0;
+  let metadataUnavailable = 0;
+  let metadataSkipped = 0;
+
+  for (const dep of dependencies) {
+    if (dep.direct) directDependencies++;
+    else transitiveDependencies++;
+
+    if (dep.dev) devDependencies++;
+    else productionDependencies++;
+
+    if (dep.sourceType === 'registry') registryDependencies++;
+    else if (dep.sourceType === 'private-registry') {
+      privateRegistryDependencies++;
+      nonRegistryDependencies++;
+    } else {
+      nonRegistryDependencies++;
+    }
+
+    if (dep.versionCountForPackage > 1) {
+      duplicateNames.add(dep.name);
+    }
+
+    const meta = metadataByKey[dep.key];
+    if (meta) {
+      if (meta.status === 'ok') {
+        metadataChecked++;
+        if (meta.deprecated) deprecatedCount++;
+        if (Object.keys(meta.installScripts).length > 0) {
+          installScriptCount++;
+        }
+      } else if (meta.status === 'unavailable') {
+        metadataUnavailable++;
+        if (dep.hasInstallScriptInLockfile) {
+          installScriptCount++;
+        }
+      } else if (meta.status === 'skipped') {
+        metadataSkipped++;
+        if (dep.hasInstallScriptInLockfile) {
+          installScriptCount++;
+        }
+      }
+    } else if (dep.hasInstallScriptInLockfile) {
+      installScriptCount++;
+    }
+  }
+
+  const severityCounts: Record<SeverityLevel, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    unknown: 0,
+  };
+
+  const vulnerableKeys = new Set<string>();
+  for (const vuln of vulnerabilities) {
+    severityCounts[vuln.severity]++;
+    vulnerableKeys.add(vuln.packageKey);
+  }
+
+  return {
+    totalDependencies: dependencies.length,
+    directDependencies,
+    transitiveDependencies,
+    productionDependencies,
+    devDependencies,
+    registryDependencies,
+    privateRegistryDependencies,
+    nonRegistryDependencies,
+    duplicateVersionPackages: duplicateNames.size,
+    totalVulnerabilities: vulnerabilities.length,
+    vulnerablePackages: vulnerableKeys.size,
+    severityCounts,
+    deprecatedCount,
+    installScriptCount,
+    metadataChecked,
+    metadataUnavailable,
+    metadataSkipped,
+    withdrawnAdvisoriesFiltered,
+  };
+}

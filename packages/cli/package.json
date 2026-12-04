@@ -1,0 +1,43 @@
+{
+  "name": "@orvian/cli",
+  "version": "0.2.0",
+  "description": "Static dependency analysis, OSV advisory matching, npm metadata inspection and snapshot comparison for npm lockfiles.",
+  "type": "module",
+  "bin": {
+    "orvian": "./dist/orvian.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "security",
+    "dependencies",
+    "npm",
+    "lockfile",
+    "osv",
+    "sarif",
+    "supply-chain",
+    "orvian"
+  ],
+  "homepage": "https://orvianlabs.dev/cli",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orvianhq/orvian.git",
+    "directory": "packages/cli"
+  },
+  "bugs": {
+    "url": "https://github.com/orvianhq/orvian/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@orvian/core": "0.2.0"
+  }
+}

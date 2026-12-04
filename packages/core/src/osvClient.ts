@@ -1,0 +1,420 @@
+import { RequestCache, sharedRequestCache } from './cache';
+import {
+  computeCvssV3BaseScore,
+  normalizeSeverityLabel,
+  SEVERITY_RANK,
+  severityFromCvssScore,
+} from './cvss';
+import { fetchJsonWithRetry, runWithConcurrency } from './http';
+import {
+  isValidNpmPackageName,
+  isValidPackageVersion,
+  matchesExcludedNamespace,
+  sanitizeExternalUrl,
+} from './security';
+import type { DependencyRecord, SeverityLevel, VulnerabilityFinding, VulnerabilityReference } from './types';
+
+const OSV_ALLOWED_ORIGINS = new Set(['https://api.osv.dev']);
+const OSV_QUERYBATCH_URL = 'https://api.osv.dev/v1/querybatch';
+const OSV_VULN_URL_PREFIX = 'https://api.osv.dev/v1/vulns/';
+const OSV_BATCH_SIZE = 500;
+const OSV_DETAIL_CONCURRENCY = 6;
+const OSV_VULN_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+interface OsvBatchQuery {
+  package: { name: string; ecosystem: 'npm' };
+  version: string;
+  page_token?: string;
+}
+
+interface OsvBatchResultEntry {
+  vulns?: Array<{ id?: unknown; modified?: unknown }>;
+  next_page_token?: unknown;
+}
+
+interface OsvBatchResponse {
+  results?: OsvBatchResultEntry[];
+}
+
+interface RawOsvVulnerability {
+  id?: unknown;
+  aliases?: unknown;
+  summary?: unknown;
+  details?: unknown;
+  withdrawn?: unknown;
+  published?: unknown;
+  modified?: unknown;
+  severity?: Array<{ type?: unknown; score?: unknown }>;
+  database_specific?: { severity?: unknown };
+  references?: Array<{ type?: unknown; url?: unknown }>;
+  affected?: Array<{
+    package?: { name?: unknown; ecosystem?: unknown };
+    ranges?: Array<{
+      events?: Array<{ introduced?: unknown; fixed?: unknown }>;
+    }>;
+  }>;
+}
+
+export interface OsvQueryResult {
+  findings: VulnerabilityFinding[];
+  status: 'ok' | 'partial' | 'unavailable';
+  withdrawnFiltered: number;
+  warnings: string[];
+}
+
+export interface QueryOsvOptions {
+  signal?: AbortSignal;
+  cache?: RequestCache;
+  fetchImpl?: typeof fetch;
+  excludeNamespaces?: readonly string[];
+  now?: () => string;
+}
+
+function isValidOsvId(id: string): boolean {
+  return /^[A-Za-z0-9._-]{3,128}$/.test(id);
+}
+
+function extractSeverity(raw: RawOsvVulnerability): {
+  severity: SeverityLevel;
+  cvssScore?: number;
+  cvssVector?: string;
+} {
+  let cvssScore: number | undefined;
+  let cvssVector: string | undefined;
+
+  if (Array.isArray(raw.severity)) {
+    for (const item of raw.severity) {
+      if (item && typeof item.score === 'string') {
+        const computed = computeCvssV3BaseScore(item.score);
+        if (computed !== undefined && (cvssScore === undefined || computed > cvssScore)) {
+          cvssScore = computed;
+          cvssVector = item.score;
+        }
+      }
+    }
+  }
+
+  const dbSeverity = normalizeSeverityLabel(raw.database_specific?.severity);
+  if (cvssScore !== undefined) {
+    return {
+      severity: severityFromCvssScore(cvssScore),
+      cvssScore,
+      cvssVector,
+    };
+  }
+
+  if (dbSeverity) {
+    return { severity: dbSeverity, cvssScore, cvssVector };
+  }
+
+  return { severity: 'unknown', cvssScore, cvssVector };
+}
+
+function extractFixedVersions(raw: RawOsvVulnerability, packageName: string): string[] {
+  const fixed = new Set<string>();
+  if (!Array.isArray(raw.affected)) return [];
+
+  for (const aff of raw.affected) {
+    if (!aff || typeof aff !== 'object') continue;
+    const pkg = aff.package;
+    if (pkg && typeof pkg.name === 'string' && pkg.name !== packageName) continue;
+    if (pkg && typeof pkg.ecosystem === 'string' && pkg.ecosystem.toLowerCase() !== 'npm') continue;
+
+    if (!Array.isArray(aff.ranges)) continue;
+    for (const range of aff.ranges) {
+      if (!range || !Array.isArray(range.events)) continue;
+      for (const evt of range.events) {
+        if (evt && typeof evt.fixed === 'string' && evt.fixed.trim()) {
+          fixed.add(evt.fixed.trim());
+        }
+      }
+    }
+  }
+
+  return Array.from(fixed).sort();
+}
+
+function extractReferences(raw: RawOsvVulnerability): VulnerabilityReference[] {
+  if (!Array.isArray(raw.references)) return [];
+  const refs: VulnerabilityReference[] = [];
+  const seen = new Set<string>();
+
+  for (const ref of raw.references) {
+    if (!ref || typeof ref !== 'object') continue;
+    const url = sanitizeExternalUrl(ref.url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    refs.push({
+      type: typeof ref.type === 'string' ? ref.type : undefined,
+      url,
+    });
+    if (refs.length >= 8) break;
+  }
+
+  return refs;
+}
+
+export async function queryOsvVulnerabilities(
+  dependencies: readonly DependencyRecord[],
+  options: QueryOsvOptions = {},
+): Promise<OsvQueryResult> {
+  const {
+    signal,
+    cache = sharedRequestCache,
+    fetchImpl,
+    excludeNamespaces,
+    now = () => new Date().toISOString(),
+  } = options;
+
+  const queryable = dependencies.filter(
+    (d) =>
+      d.sourceType === 'registry' &&
+      !matchesExcludedNamespace(d.name, excludeNamespaces) &&
+      isValidNpmPackageName(d.name) &&
+      isValidPackageVersion(d.resolvedVersion),
+  );
+
+  if (queryable.length === 0) {
+    return {
+      findings: [],
+      status: 'ok',
+      withdrawnFiltered: 0,
+      warnings: [],
+    };
+  }
+
+  const warnings: string[] = [];
+  const hitsByPackageKey = new Map<string, { dep: DependencyRecord; vulnIds: Set<string> }>();
+  const allVulnIds = new Set<string>();
+
+  let failedBatches = 0;
+  let totalBatches = 0;
+
+  for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    const slice = queryable.slice(i, i + OSV_BATCH_SIZE);
+    let pending: Array<{ dep: DependencyRecord; pageToken?: string }> = slice.map((dep) => ({
+      dep,
+    }));
+
+    let pageGuard = 0;
+    while (pending.length > 0 && pageGuard < 5) {
+      pageGuard++;
+      totalBatches++;
+      const queries: OsvBatchQuery[] = pending.map(({ dep, pageToken }) => {
+        const q: OsvBatchQuery = {
+          package: { name: dep.name, ecosystem: 'npm' },
+          version: dep.resolvedVersion,
+        };
+        if (pageToken) q.page_token = pageToken;
+        return q;
+      });
+
+      try {
+        const response = await fetchJsonWithRetry<OsvBatchResponse>(OSV_QUERYBATCH_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ queries }),
+          timeoutMs: 15_000,
+          retries: 2,
+          signal,
+          fetchImpl,
+          allowedOrigins: OSV_ALLOWED_ORIGINS,
+        });
+
+        const results = Array.isArray(response?.results) ? response.results : [];
+        const nextPending: Array<{ dep: DependencyRecord; pageToken?: string }> = [];
+
+        for (let idx = 0; idx < pending.length; idx++) {
+          const item = pending[idx];
+          const res = results[idx];
+          if (!item || !res) continue;
+
+          if (Array.isArray(res.vulns)) {
+            for (const v of res.vulns) {
+              if (v && typeof v.id === 'string' && isValidOsvId(v.id)) {
+                allVulnIds.add(v.id);
+                let bucket = hitsByPackageKey.get(item.dep.key);
+                if (!bucket) {
+                  bucket = { dep: item.dep, vulnIds: new Set() };
+                  hitsByPackageKey.set(item.dep.key, bucket);
+                }
+                bucket.vulnIds.add(v.id);
+              }
+            }
+          }
+
+          if (typeof res.next_page_token === 'string' && res.next_page_token.trim()) {
+            nextPending.push({ dep: item.dep, pageToken: res.next_page_token });
+          }
+        }
+
+        pending = nextPending;
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
+        failedBatches++;
+        warnings.push(
+          `OSV vulnerability batch query failed (${err instanceof Error ? err.message : 'network error'}).`,
+        );
+        break;
+      }
+    }
+  }
+
+  if (failedBatches > 0 && failedBatches === totalBatches) {
+    return {
+      findings: [],
+      status: 'unavailable',
+      withdrawnFiltered: 0,
+      warnings,
+    };
+  }
+
+  const detailById = new Map<string, RawOsvVulnerability>();
+  let failedDetailCount = 0;
+
+  await runWithConcurrency(
+    Array.from(allVulnIds),
+    OSV_DETAIL_CONCURRENCY,
+    async (vulnId) => {
+      try {
+        const detail = await cache.getOrFetch<RawOsvVulnerability>(
+          `osv:vuln:${vulnId}`,
+          OSV_VULN_CACHE_TTL_MS,
+          () =>
+            fetchJsonWithRetry<RawOsvVulnerability>(
+              `${OSV_VULN_URL_PREFIX}${encodeURIComponent(vulnId)}`,
+              {
+                method: 'GET',
+                timeoutMs: 12_000,
+                retries: 2,
+                signal,
+                fetchImpl,
+                allowedOrigins: OSV_ALLOWED_ORIGINS,
+              },
+            ),
+          (val) => Boolean(val && typeof val.id === 'string'),
+        );
+        detailById.set(vulnId, detail);
+      } catch (err) {
+        if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          throw err;
+        }
+        failedDetailCount++;
+      }
+    },
+    signal,
+  );
+
+  if (failedDetailCount > 0) {
+    warnings.push(
+      `Could not fetch full details for ${failedDetailCount} OSV ${failedDetailCount === 1 ? 'advisory' : 'advisories'}.`,
+    );
+  }
+
+  const observedAt = now();
+  const findings: VulnerabilityFinding[] = [];
+  const withdrawnSeen = new Set<string>();
+
+  for (const { dep, vulnIds } of hitsByPackageKey.values()) {
+    for (const id of vulnIds) {
+      const raw = detailById.get(id);
+      if (raw && typeof raw.withdrawn === 'string' && raw.withdrawn.trim().length > 0) {
+        withdrawnSeen.add(id);
+        continue;
+      }
+
+      if (!raw) {
+        findings.push({
+          id,
+          aliases: [],
+          packageKey: dep.key,
+          packageName: dep.name,
+          packageVersion: dep.resolvedVersion,
+          summary: `Advisory ${id} matched ${dep.name}@${dep.resolvedVersion} (details unavailable)`,
+          details: 'OSV matched this package version, but full advisory details could not be retrieved.',
+          severity: 'unknown',
+          fixedVersions: [],
+          references: [
+            { type: 'ADVISORY', url: `https://osv.dev/vulnerability/${encodeURIComponent(id)}` },
+          ],
+          observedAt,
+          source: 'OSV',
+          evidence: `OSV querybatch matched npm package ${dep.name} at resolved version ${dep.resolvedVersion}.`,
+        });
+        continue;
+      }
+
+      const { severity, cvssScore, cvssVector } = extractSeverity(raw);
+      const aliases = Array.isArray(raw.aliases)
+        ? raw.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+        : [];
+      const fixedVersions = extractFixedVersions(raw, dep.name);
+      const references = extractReferences(raw);
+      if (!references.some((r) => r.url.includes('osv.dev'))) {
+        references.unshift({
+          type: 'ADVISORY',
+          url: `https://osv.dev/vulnerability/${encodeURIComponent(id)}`,
+        });
+      }
+
+      const summary =
+        typeof raw.summary === 'string' && raw.summary.trim()
+          ? raw.summary.trim()
+          : `Security advisory ${id}`;
+      const details =
+        typeof raw.details === 'string' && raw.details.trim()
+          ? raw.details.trim().slice(0, 4000)
+          : summary;
+
+      const evidenceParts = [
+        `Matched exact resolved version ${dep.name}@${dep.resolvedVersion} in OSV (${id}${aliases.length ? `, ${aliases.join(', ')}` : ''}).`,
+      ];
+      if (fixedVersions.length > 0) {
+        evidenceParts.push(`Fixed in: ${fixedVersions.join(', ')}.`);
+      }
+
+      findings.push({
+        id,
+        aliases,
+        packageKey: dep.key,
+        packageName: dep.name,
+        packageVersion: dep.resolvedVersion,
+        summary,
+        details,
+        severity,
+        cvssScore,
+        cvssVector,
+        fixedVersions,
+        references,
+        published: typeof raw.published === 'string' ? raw.published : undefined,
+        modified: typeof raw.modified === 'string' ? raw.modified : undefined,
+        observedAt,
+        source: 'OSV',
+        evidence: evidenceParts.join(' '),
+      });
+    }
+  }
+
+  findings.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const pkgCmp = a.packageName.localeCompare(b.packageName);
+    if (pkgCmp !== 0) return pkgCmp;
+    return a.id.localeCompare(b.id);
+  });
+
+  const status = failedBatches > 0 || failedDetailCount > 0 ? 'partial' : 'ok';
+
+  return {
+    findings,
+    status,
+    withdrawnFiltered: withdrawnSeen.size,
+    warnings,
+  };
+}

@@ -1,0 +1,201 @@
+export type DependencySourceType =
+  | 'registry'
+  | 'private-registry'
+  | 'local'
+  | 'git'
+  | 'file'
+  | 'unknown';
+
+export type SeverityLevel = 'critical' | 'high' | 'medium' | 'low' | 'unknown';
+
+export const INSTALL_LIFECYCLE_SCRIPTS = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'prepare',
+  'preuninstall',
+  'uninstall',
+  'postuninstall',
+] as const;
+
+export type LifecycleScriptKey = (typeof INSTALL_LIFECYCLE_SCRIPTS)[number];
+
+export interface DependencyEdge {
+  from: string;
+  to: string;
+}
+
+export interface DependencyRecord {
+  /** Deterministic key: `${name}@${resolvedVersion}` (or path-scoped for unversioned local deps) */
+  key: string;
+  /** Actual npm package name (resolves npm aliases) */
+  name: string;
+  /** Exact resolved version from lockfile */
+  resolvedVersion: string;
+  /** Direct specifier from root package if direct */
+  specifier?: string;
+  direct: boolean;
+  dev: boolean;
+  optional: boolean;
+  peer: boolean;
+  bundled: boolean;
+  extraneous: boolean;
+  /** Alias names if imported under an alias (e.g., node_modules/my-alias -> actual pkg) */
+  aliasNames: string[];
+  sourceType: DependencySourceType;
+  /** Sanitized resolved URL (credentials/tokens stripped) */
+  resolvedUrl?: string;
+  integrity?: string;
+  /** All lockfile paths where this exact name@version appears */
+  paths: string[];
+  /** Shortest derived chains from direct dependencies to this dependency */
+  introducedBy: string[][];
+  /** Direct child dependency keys declared by this package in the lockfile */
+  dependsOnKeys: string[];
+  /** Number of distinct versions of this package name present in the same lockfile */
+  versionCountForPackage: number;
+  hasInstallScriptInLockfile?: boolean;
+  licenseFromLockfile?: string;
+}
+
+export interface PackageMetadata {
+  key: string;
+  name: string;
+  version: string;
+  status: 'ok' | 'unavailable' | 'skipped';
+  error?: string;
+  deprecated?: string;
+  /** Normalized sorted unique npm maintainer handles */
+  maintainers: string[];
+  publisher?: string;
+  /** Only installation lifecycle scripts declared by this exact resolved version */
+  installScripts: Partial<Record<LifecycleScriptKey, string>>;
+  license?: string;
+  description?: string;
+  homepage?: string;
+  repository?: string;
+  observedAt: string;
+  source: string;
+}
+
+export interface VulnerabilityReference {
+  type?: string;
+  url: string;
+}
+
+export interface VulnerabilityFinding {
+  id: string;
+  aliases: string[];
+  packageKey: string;
+  packageName: string;
+  packageVersion: string;
+  summary: string;
+  details: string;
+  severity: SeverityLevel;
+  cvssScore?: number;
+  cvssVector?: string;
+  fixedVersions: string[];
+  references: VulnerabilityReference[];
+  published?: string;
+  modified?: string;
+  observedAt: string;
+  source: 'OSV';
+  evidence: string;
+}
+
+export interface ScanStats {
+  totalDependencies: number;
+  directDependencies: number;
+  transitiveDependencies: number;
+  productionDependencies: number;
+  devDependencies: number;
+  registryDependencies: number;
+  privateRegistryDependencies: number;
+  nonRegistryDependencies: number;
+  duplicateVersionPackages: number;
+  totalVulnerabilities: number;
+  vulnerablePackages: number;
+  severityCounts: Record<SeverityLevel, number>;
+  deprecatedCount: number;
+  installScriptCount: number;
+  metadataChecked: number;
+  metadataUnavailable: number;
+  metadataSkipped: number;
+  withdrawnAdvisoriesFiltered: number;
+}
+
+export type ScanStatus = 'scanning' | 'complete' | 'partial' | 'cancelled' | 'error';
+
+export type VulnerabilityQueryStatus = 'pending' | 'ok' | 'partial' | 'unavailable' | 'skipped';
+
+export interface ScanSnapshot {
+  id: string;
+  projectName: string;
+  projectVersion?: string;
+  lockfileVersion: 2 | 3;
+  fileName: string;
+  /** Optional origin label such as "Example project" or "GitHub: owner/repo" */
+  sourceLabel?: string;
+  localOnly?: boolean;
+  excludedNamespaces?: string[];
+  createdAt: string;
+  completedAt?: string;
+  status: ScanStatus;
+  dependencies: DependencyRecord[];
+  dependencyEdges: DependencyEdge[];
+  metadataByKey: Record<string, PackageMetadata>;
+  vulnerabilities: VulnerabilityFinding[];
+  vulnerabilityQueryStatus: VulnerabilityQueryStatus;
+  withdrawnAdvisoriesFiltered: number;
+  warnings: string[];
+  stats: ScanStats;
+}
+
+export interface ScanProgress {
+  phase: 'parsing' | 'scanning' | 'complete' | 'cancelled';
+  osvDone: boolean;
+  metadataCompleted: number;
+  metadataTotal: number;
+}
+
+export type DiffChangeKind =
+  | 'advisory_added'
+  | 'advisory_resolved'
+  | 'dependency_added'
+  | 'dependency_removed'
+  | 'version_changed'
+  | 'deprecated_changed'
+  | 'maintainers_changed'
+  | 'install_script_changed';
+
+export interface DiffChange {
+  id: string;
+  kind: DiffChangeKind;
+  classification: 'advisory' | 'informational';
+  packageName: string;
+  relevantVersion: string;
+  previousValue: string;
+  currentValue: string;
+  observedAt: string;
+  source: string;
+  explanation: string;
+}
+
+export interface SnapshotDiff {
+  previousScanId: string;
+  previousScanCreatedAt: string;
+  currentScanId: string;
+  currentScanCreatedAt: string;
+  advisoryChanges: DiffChange[];
+  dependencyChanges: DiffChange[];
+  metadataChanges: DiffChange[];
+  unavailableMetadataComparisons: number;
+  summary: {
+    addedDependencies: number;
+    removedDependencies: number;
+    versionChanges: number;
+    newAdvisories: number;
+    resolvedAdvisories: number;
+    metadataChanges: number;
+  };
+}

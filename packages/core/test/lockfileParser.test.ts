@@ -1,0 +1,302 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  LockfileParseError,
+  MAX_LOCKFILE_BYTES,
+  parsePackageLock,
+} from '../src/lockfileParser';
+import {
+  extractInstallScripts,
+  isPublicNpmRegistryUrl,
+  isValidNpmPackageName,
+  isValidPackageVersion,
+  matchesExcludedNamespace,
+  parseGitHubRepoInput,
+  sanitizeExternalUrl,
+  stripUrlCredentials,
+} from '../src/security';
+import { fetchPublicGitHubLockfile } from '../src/githubImport';
+
+const SAMPLE_V3_LOCKFILE = JSON.stringify({
+  name: 'demo-service',
+  version: '1.2.0',
+  lockfileVersion: 3,
+  packages: {
+    '': {
+      name: 'demo-service',
+      version: '1.2.0',
+      dependencies: {
+        lodash: '^4.17.20',
+        '@babel/core': '^7.24.0',
+        'lodash-alias': 'npm:lodash@4.17.21',
+        'local-utils': 'file:packages/local-utils',
+        'git-lib': 'git+https://github.com/example/git-lib.git',
+        '@corp/private-sdk': '^1.0.0',
+      },
+      devDependencies: {
+        vitest: '^5.0.0',
+      },
+    },
+    'node_modules/lodash': {
+      version: '4.17.20',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+      integrity: 'sha512-demo1',
+      license: 'MIT',
+    },
+    'node_modules/@babel/core': {
+      version: '7.24.0',
+      resolved: 'https://registry.npmjs.org/@babel/core/-/core-7.24.0.tgz',
+      license: 'MIT',
+      dependencies: {
+        semver: '^6.3.1',
+      },
+    },
+    'node_modules/@babel/core/node_modules/semver': {
+      version: '6.3.1',
+      resolved: 'https://registry.npmjs.org/semver/-/semver-6.3.1.tgz',
+    },
+    'node_modules/semver': {
+      version: '7.6.0',
+      resolved: 'https://registry.npmjs.org/semver/-/semver-7.6.0.tgz',
+    },
+    'node_modules/lodash-alias': {
+      name: 'lodash',
+      version: '4.17.21',
+      resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+    },
+    'node_modules/local-utils': {
+      resolved: 'packages/local-utils',
+      link: true,
+    },
+    'packages/local-utils': {
+      version: '0.1.0',
+    },
+    'node_modules/git-lib': {
+      version: '1.0.0',
+      resolved: 'git+https://github.com/example/git-lib.git#abcdef',
+    },
+    'node_modules/@corp/private-sdk': {
+      version: '1.0.0',
+      resolved: 'https://user:secret@npm.corp.internal/@corp/private-sdk/-/private-sdk-1.0.0.tgz?token=abc',
+    },
+    'node_modules/vitest': {
+      version: '5.1.2',
+      dev: true,
+      hasInstallScript: true,
+      resolved: 'https://registry.npmjs.org/vitest/-/vitest-5.1.2.tgz',
+      dependencies: {
+        semver: '^7.6.0',
+      },
+    },
+  },
+});
+
+describe('lockfileParser', () => {
+  it('parses lockfileVersion 3 with paths, scoped, aliased, duplicate, local, git and private-registry deps', () => {
+    const parsed = parsePackageLock(SAMPLE_V3_LOCKFILE, 'package-lock.json');
+
+    expect(parsed.projectName).toBe('demo-service');
+    expect(parsed.projectVersion).toBe('1.2.0');
+    expect(parsed.lockfileVersion).toBe(3);
+
+    const lodash20 = parsed.dependencies.find(
+      (d) => d.name === 'lodash' && d.resolvedVersion === '4.17.20',
+    );
+    expect(lodash20?.direct).toBe(true);
+    expect(lodash20?.dev).toBe(false);
+    expect(lodash20?.specifier).toBe('^4.17.20');
+    expect(lodash20?.versionCountForPackage).toBe(2);
+
+    const lodashAlias = parsed.dependencies.find(
+      (d) => d.name === 'lodash' && d.resolvedVersion === '4.17.21',
+    );
+    expect(lodashAlias?.direct).toBe(true);
+    expect(lodashAlias?.aliasNames).toEqual(['lodash-alias']);
+    expect(lodashAlias?.sourceType).toBe('registry');
+
+    const semver6 = parsed.dependencies.find(
+      (d) => d.name === 'semver' && d.resolvedVersion === '6.3.1',
+    );
+    expect(semver6?.direct).toBe(false);
+    expect(semver6?.introducedBy).toEqual([['@babel/core@7.24.0', 'semver@6.3.1']]);
+
+    const semver7 = parsed.dependencies.find(
+      (d) => d.name === 'semver' && d.resolvedVersion === '7.6.0',
+    );
+    expect(semver7?.introducedBy).toEqual([['vitest@5.1.2', 'semver@7.6.0']]);
+
+    const privateSdk = parsed.dependencies.find((d) => d.name === '@corp/private-sdk');
+    expect(privateSdk?.sourceType).toBe('private-registry');
+    // Credentials and query tokens must be stripped
+    expect(privateSdk?.resolvedUrl).toBe(
+      'https://npm.corp.internal/@corp/private-sdk/-/private-sdk-1.0.0.tgz',
+    );
+
+    const localUtils = parsed.dependencies.find((d) => d.name === 'local-utils');
+    expect(localUtils?.sourceType).toBe('local');
+
+    const gitLib = parsed.dependencies.find((d) => d.name === 'git-lib');
+    expect(gitLib?.sourceType).toBe('git');
+
+    const vitest = parsed.dependencies.find((d) => d.name === 'vitest');
+    expect(vitest?.dev).toBe(true);
+    expect(vitest?.hasInstallScriptInLockfile).toBe(true);
+
+    expect(parsed.dependencyEdges).toContainEqual({
+      from: '@babel/core@7.24.0',
+      to: 'semver@6.3.1',
+    });
+  });
+
+  it('parses lockfileVersion 2 and deduplicates identical name@version across paths', () => {
+    const v2 = JSON.stringify({
+      name: 'v2-app',
+      lockfileVersion: 2,
+      packages: {
+        '': { name: 'v2-app', dependencies: { ms: '^2.1.3' } },
+        'node_modules/ms': { version: '2.1.3' },
+        'node_modules/debug/node_modules/ms': { version: '2.1.3' },
+      },
+    });
+
+    const parsed = parsePackageLock(v2);
+    expect(parsed.lockfileVersion).toBe(2);
+    expect(parsed.dependencies).toHaveLength(1);
+    expect(parsed.dependencies[0]?.paths).toEqual([
+      'node_modules/debug/node_modules/ms',
+      'node_modules/ms',
+    ]);
+    expect(parsed.dependencies[0]?.direct).toBe(true);
+  });
+
+  it('rejects unsupported lockfileVersion 1 with Orvian error text', () => {
+    const v1 = JSON.stringify({ name: 'old', lockfileVersion: 1, dependencies: {} });
+    expect(() => parsePackageLock(v1)).toThrow(LockfileParseError);
+    try {
+      parsePackageLock(v1);
+    } catch (e) {
+      expect((e as LockfileParseError).code).toBe('UNSUPPORTED_VERSION');
+      expect((e as LockfileParseError).message).toContain('Orvian');
+    }
+  });
+
+  it('rejects invalid JSON', () => {
+    expect(() => parsePackageLock('{ broken json')).toThrow(LockfileParseError);
+    try {
+      parsePackageLock('{ broken json');
+    } catch (e) {
+      expect((e as LockfileParseError).code).toBe('INVALID_JSON');
+    }
+  });
+
+  it('rejects files exceeding size limit', () => {
+    const oversized = 'a'.repeat(MAX_LOCKFILE_BYTES + 10);
+    expect(() => parsePackageLock(oversized)).toThrow(LockfileParseError);
+    try {
+      parsePackageLock(oversized);
+    } catch (e) {
+      expect((e as LockfileParseError).code).toBe('FILE_TOO_LARGE');
+    }
+  });
+
+  it('warns on malformed package entries without crashing', () => {
+    const raw = JSON.stringify({
+      name: 'partial-bad',
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'partial-bad' },
+        'node_modules/bad': null,
+        'node_modules/good': { version: '1.0.0' },
+      },
+    });
+    const parsed = parsePackageLock(raw);
+    expect(parsed.dependencies).toHaveLength(1);
+    expect(parsed.warnings).toHaveLength(1);
+  });
+});
+
+describe('security and GitHub import helpers', () => {
+  it('validates npm package names and blocks traversal or URL injection', () => {
+    expect(isValidNpmPackageName('lodash')).toBe(true);
+    expect(isValidNpmPackageName('@types/node')).toBe(true);
+    expect(isValidNpmPackageName('../evil')).toBe(false);
+    expect(isValidNpmPackageName('https://evil.com/pkg')).toBe(false);
+    expect(isValidNpmPackageName('pkg?foo=bar')).toBe(false);
+    expect(isValidPackageVersion('1.2.3-beta.1')).toBe(true);
+    expect(isValidPackageVersion('1.0.0/../../etc')).toBe(false);
+  });
+
+  it('distinguishes public vs private registry URLs and strips credentials', () => {
+    expect(isPublicNpmRegistryUrl('https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz')).toBe(true);
+    expect(isPublicNpmRegistryUrl('https://npm.internal.company.com/pkg/-/pkg-1.0.0.tgz')).toBe(false);
+    expect(stripUrlCredentials('https://alice:tok@npm.corp/a?auth=1#frag')).toBe(
+      'https://npm.corp/a',
+    );
+  });
+
+  it('matches excluded namespaces accurately', () => {
+    expect(matchesExcludedNamespace('@internal/auth', ['@internal'])).toBe(true);
+    expect(matchesExcludedNamespace('@internal-other/auth', ['@internal'])).toBe(false);
+    expect(matchesExcludedNamespace('company-sdk', ['company'])).toBe(true);
+    expect(matchesExcludedNamespace('lodash', ['@internal'])).toBe(false);
+  });
+
+  it('validates GitHub owner/repo inputs and blocks arbitrary URLs', () => {
+    expect(parseGitHubRepoInput('expressjs/express')).toEqual({
+      owner: 'expressjs',
+      repo: 'express',
+      ref: undefined,
+      lockfilePath: 'package-lock.json',
+    });
+    expect(parseGitHubRepoInput('https://github.com/expressjs/express/tree/4.x')).toEqual({
+      owner: 'expressjs',
+      repo: 'express',
+      ref: '4.x',
+      lockfilePath: 'package-lock.json',
+    });
+    expect(() => parseGitHubRepoInput('https://evil.example.com/owner/repo')).toThrow();
+    expect(() => parseGitHubRepoInput('owner/repo', '../../etc/passwd')).toThrow();
+  });
+
+  it('fetches public GitHub lockfile from fixed GitHub endpoints only', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url === 'https://api.github.com/repos/example/app') {
+        return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      }
+      if (url === 'https://raw.githubusercontent.com/example/app/main/package-lock.json') {
+        return new Response(JSON.stringify({ name: 'app', lockfileVersion: 3, packages: { '': {} } }), {
+          status: 200,
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const imported = await fetchPublicGitHubLockfile('example/app', 'package-lock.json', {
+      fetchImpl: fetchMock,
+    });
+    expect(imported.ref).toBe('main');
+    expect(imported.sourceLabel).toBe('GitHub: example/app@main');
+    expect(imported.rawText).toContain('"lockfileVersion":3');
+  });
+
+  it('sanitizes external URLs against javascript: and data: XSS schemes', () => {
+    expect(sanitizeExternalUrl('https://github.com/example/repo')).toBe(
+      'https://github.com/example/repo',
+    );
+    expect(sanitizeExternalUrl('javascript:alert(1)')).toBeUndefined();
+    expect(sanitizeExternalUrl('data:text/html,<script>alert(1)</script>')).toBeUndefined();
+  });
+
+  it('extracts only installation lifecycle scripts', () => {
+    const scripts = extractInstallScripts({
+      test: 'vitest',
+      build: 'vite build',
+      postinstall: 'node install.js',
+      preinstall: 'echo checking',
+    });
+    expect(scripts).toEqual({
+      preinstall: 'echo checking',
+      postinstall: 'node install.js',
+    });
+  });
+});

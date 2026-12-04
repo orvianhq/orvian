@@ -1,0 +1,11 @@
+node_modules/
+# Only the root build directory is ignored; action/dist is committed on purpose.
+/dist/
+packages/cli/dist/
+packages/cli/*.tgz
+packages/cli/LICENSE
+coverage/
+.DS_Store
+*.log
+.env
+.env.*

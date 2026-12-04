@@ -1,0 +1,328 @@
+import {
+  INSTALL_LIFECYCLE_SCRIPTS,
+  type DependencyRecord,
+  type DiffChange,
+  type PackageMetadata,
+  type ScanSnapshot,
+  type SnapshotDiff,
+} from './types';
+
+function groupByPackageName(deps: readonly DependencyRecord[]): Map<string, DependencyRecord[]> {
+  const map = new Map<string, DependencyRecord[]>();
+  for (const dep of deps) {
+    let list = map.get(dep.name);
+    if (!list) {
+      list = [];
+      map.set(dep.name, list);
+    }
+    list.push(dep);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => a.resolvedVersion.localeCompare(b.resolvedVersion));
+  }
+  return map;
+}
+
+function formatVersions(deps: readonly DependencyRecord[]): string {
+  const unique = Array.from(new Set(deps.map((d) => d.resolvedVersion))).sort();
+  return unique.join(', ');
+}
+
+function selectRepresentativeMetadata(
+  deps: readonly DependencyRecord[],
+  metadataByKey: Readonly<Record<string, PackageMetadata>>,
+): { dep: DependencyRecord; meta: PackageMetadata | undefined } | undefined {
+  if (deps.length === 0) return undefined;
+  const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1]!;
+  return { dep: preferred, meta: metadataByKey[preferred.key] };
+}
+
+function formatScripts(scripts: PackageMetadata['installScripts']): string {
+  const entries = INSTALL_LIFECYCLE_SCRIPTS.filter((k) => Boolean(scripts[k])).map(
+    (k) => `${k}: ${scripts[k]}`,
+  );
+  return entries.length > 0 ? entries.join('; ') : 'None';
+}
+
+function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot): SnapshotDiff {
+  const advisoryChanges: DiffChange[] = [];
+  const dependencyChanges: DiffChange[] = [];
+  const metadataChanges: DiffChange[] = [];
+
+  const prevByName = groupByPackageName(previous.dependencies);
+  const currByName = groupByPackageName(current.dependencies);
+  const allNames = Array.from(new Set([...prevByName.keys(), ...currByName.keys()])).sort((a, b) =>
+    a.localeCompare(b),
+  );
+
+  let addedDependencies = 0;
+  let removedDependencies = 0;
+  let versionChanges = 0;
+  let unavailableMetadataComparisons = 0;
+
+  const observedAt = current.completedAt ?? current.createdAt;
+
+  // 1. Dependency tree & metadata changes
+  for (const name of allNames) {
+    const prevDeps = prevByName.get(name);
+    const currDeps = currByName.get(name);
+
+    if (!prevDeps && currDeps) {
+      addedDependencies++;
+      const versions = formatVersions(currDeps);
+      const isDirect = currDeps.some((d) => d.direct);
+      dependencyChanges.push({
+        id: `dep-add:${name}:${versions}`,
+        kind: 'dependency_added',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion: versions,
+        previousValue: 'Not present',
+        currentValue: versions,
+        observedAt,
+        source: 'lockfile',
+        explanation: `Added ${isDirect ? 'direct' : 'transitive'} dependency ${name}@${versions}.`,
+      });
+      continue;
+    }
+
+    if (prevDeps && !currDeps) {
+      removedDependencies++;
+      const versions = formatVersions(prevDeps);
+      const isDirect = prevDeps.some((d) => d.direct);
+      dependencyChanges.push({
+        id: `dep-rem:${name}:${versions}`,
+        kind: 'dependency_removed',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion: versions,
+        previousValue: versions,
+        currentValue: 'Removed',
+        observedAt,
+        source: 'lockfile',
+        explanation: `Removed ${isDirect ? 'direct' : 'transitive'} dependency ${name}@${versions}.`,
+      });
+      continue;
+    }
+
+    if (!prevDeps || !currDeps) continue;
+
+    const prevVersions = formatVersions(prevDeps);
+    const currVersions = formatVersions(currDeps);
+    if (prevVersions !== currVersions) {
+      versionChanges++;
+      dependencyChanges.push({
+        id: `dep-ver:${name}:${prevVersions}->${currVersions}`,
+        kind: 'version_changed',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion: currVersions,
+        previousValue: prevVersions,
+        currentValue: currVersions,
+        observedAt,
+        source: 'lockfile',
+        explanation: `Resolved version changed from ${prevVersions} to ${currVersions}.`,
+      });
+    }
+
+    // Metadata comparison for registry packages present in both scans
+    const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
+    const currRep = selectRepresentativeMetadata(currDeps, current.metadataByKey);
+    if (!prevRep || !currRep) continue;
+
+    const prevIsRegistry = prevRep.dep.sourceType === 'registry';
+    const currIsRegistry = currRep.dep.sourceType === 'registry';
+    if (!prevIsRegistry || !currIsRegistry) continue;
+
+    const prevMeta = prevRep.meta;
+    const currMeta = currRep.meta;
+
+    if (!prevMeta || !currMeta || prevMeta.status !== 'ok' || currMeta.status !== 'ok') {
+      unavailableMetadataComparisons++;
+      continue;
+    }
+
+    const relevantVersion = currRep.dep.resolvedVersion;
+    const metaObservedAt = currMeta.observedAt;
+
+    // Deprecation change
+    const prevDeprecated = prevMeta.deprecated ?? '';
+    const currDeprecated = currMeta.deprecated ?? '';
+    if (prevDeprecated !== currDeprecated) {
+      const explanation =
+        !prevDeprecated && currDeprecated
+          ? `Package version ${relevantVersion} is marked deprecated in the npm registry.`
+          : prevDeprecated && !currDeprecated
+            ? `Resolved version ${relevantVersion} is no longer marked deprecated.`
+            : `Deprecation notice changed on version ${relevantVersion}.`;
+
+      metadataChanges.push({
+        id: `meta-dep:${name}:${relevantVersion}`,
+        kind: 'deprecated_changed',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion,
+        previousValue: prevDeprecated || 'Not deprecated',
+        currentValue: currDeprecated || 'Not deprecated',
+        observedAt: metaObservedAt,
+        source: 'npm registry',
+        explanation,
+      });
+    }
+
+    // Maintainer-list change (only when both scans actually reported maintainer lists)
+    if (
+      (prevMeta.maintainers.length > 0 || currMeta.maintainers.length > 0) &&
+      !arraysEqual(prevMeta.maintainers, currMeta.maintainers)
+    ) {
+      const added = currMeta.maintainers.filter((m) => !prevMeta.maintainers.includes(m));
+      const removed = prevMeta.maintainers.filter((m) => !currMeta.maintainers.includes(m));
+      const parts: string[] = [];
+      if (added.length > 0) parts.push(`added: ${added.join(', ')}`);
+      if (removed.length > 0) parts.push(`removed: ${removed.join(', ')}`);
+
+      metadataChanges.push({
+        id: `meta-maint:${name}:${relevantVersion}`,
+        kind: 'maintainers_changed',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion,
+        previousValue: prevMeta.maintainers.length ? prevMeta.maintainers.join(', ') : 'None listed',
+        currentValue: currMeta.maintainers.length ? currMeta.maintainers.join(', ') : 'None listed',
+        observedAt: metaObservedAt,
+        source: 'npm registry',
+        explanation: `Maintainer list changed (${parts.join('; ')}). Maintainer changes are informational and are not proof of compromise.`,
+      });
+    }
+
+    // Installation lifecycle script changes
+    const prevScriptsStr = formatScripts(prevMeta.installScripts);
+    const currScriptsStr = formatScripts(currMeta.installScripts);
+    if (prevScriptsStr !== currScriptsStr) {
+      const addedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) => !prevMeta.installScripts[k] && Boolean(currMeta.installScripts[k]),
+      );
+      const removedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) => Boolean(prevMeta.installScripts[k]) && !currMeta.installScripts[k],
+      );
+      const modifiedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) =>
+          Boolean(prevMeta.installScripts[k]) &&
+          Boolean(currMeta.installScripts[k]) &&
+          prevMeta.installScripts[k] !== currMeta.installScripts[k],
+      );
+
+      const parts: string[] = [];
+      if (addedKeys.length > 0) parts.push(`added ${addedKeys.join(', ')}`);
+      if (removedKeys.length > 0) parts.push(`removed ${removedKeys.join(', ')}`);
+      if (modifiedKeys.length > 0) parts.push(`modified ${modifiedKeys.join(', ')}`);
+
+      metadataChanges.push({
+        id: `meta-scripts:${name}:${relevantVersion}`,
+        kind: 'install_script_changed',
+        classification: 'informational',
+        packageName: name,
+        relevantVersion,
+        previousValue: prevScriptsStr,
+        currentValue: currScriptsStr,
+        observedAt: metaObservedAt,
+        source: 'npm registry',
+        explanation: `Declared install lifecycle scripts changed (${parts.join('; ')}). A new or modified install script is informational and is not proof of malicious behavior.`,
+      });
+    }
+  }
+
+  // 2. Security advisory changes (only compare when OSV query succeeded or partially succeeded in both)
+  const prevOsvUsable =
+    previous.vulnerabilityQueryStatus === 'ok' || previous.vulnerabilityQueryStatus === 'partial';
+  const currOsvUsable =
+    current.vulnerabilityQueryStatus === 'ok' || current.vulnerabilityQueryStatus === 'partial';
+
+  if (prevOsvUsable && currOsvUsable) {
+    const prevVulns = new Map<string, (typeof previous.vulnerabilities)[number]>();
+    for (const v of previous.vulnerabilities) {
+      prevVulns.set(`${v.packageName}::${v.id}`, v);
+    }
+
+    const currVulns = new Map<string, (typeof current.vulnerabilities)[number]>();
+    for (const v of current.vulnerabilities) {
+      currVulns.set(`${v.packageName}::${v.id}`, v);
+    }
+
+    for (const [key, vuln] of currVulns) {
+      if (!prevVulns.has(key)) {
+        const hadSameVersion =
+          prevByName.get(vuln.packageName)?.some((d) => d.resolvedVersion === vuln.packageVersion) ??
+          false;
+        advisoryChanges.push({
+          id: `adv-add:${key}:${vuln.packageVersion}`,
+          kind: 'advisory_added',
+          classification: 'advisory',
+          packageName: vuln.packageName,
+          relevantVersion: vuln.packageVersion,
+          previousValue: 'Not present in previous scan',
+          currentValue: `${vuln.id} (${vuln.severity.toUpperCase()})`,
+          observedAt: vuln.observedAt,
+          source: vuln.source,
+          explanation: hadSameVersion
+            ? `Newly discovered advisory ${vuln.id} affecting existing version ${vuln.packageVersion}: ${vuln.summary}`
+            : `Advisory ${vuln.id} affects ${vuln.packageName}@${vuln.packageVersion}: ${vuln.summary}`,
+        });
+      }
+    }
+
+    for (const [key, vuln] of prevVulns) {
+      if (!currVulns.has(key)) {
+        const currStillHasPackage = currByName.get(vuln.packageName);
+        const currVersions = currStillHasPackage ? formatVersions(currStillHasPackage) : 'Removed';
+        advisoryChanges.push({
+          id: `adv-rem:${key}:${vuln.packageVersion}`,
+          kind: 'advisory_resolved',
+          classification: 'advisory',
+          packageName: vuln.packageName,
+          relevantVersion: currVersions,
+          previousValue: `${vuln.id} on ${vuln.packageVersion}`,
+          currentValue: currStillHasPackage
+            ? `Not matched on ${currVersions}`
+            : 'Package removed',
+          observedAt,
+          source: 'OSV',
+          explanation: currStillHasPackage
+            ? `Advisory ${vuln.id} is no longer matched against ${vuln.packageName} (${currVersions}).`
+            : `Advisory ${vuln.id} no longer applies because ${vuln.packageName} was removed.`,
+        });
+      }
+    }
+  }
+
+  advisoryChanges.sort((a, b) => a.id.localeCompare(b.id));
+  dependencyChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
+  metadataChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
+
+  return {
+    previousScanId: previous.id,
+    previousScanCreatedAt: previous.createdAt,
+    currentScanId: current.id,
+    currentScanCreatedAt: current.createdAt,
+    advisoryChanges,
+    dependencyChanges,
+    metadataChanges,
+    unavailableMetadataComparisons,
+    summary: {
+      addedDependencies,
+      removedDependencies,
+      versionChanges,
+      newAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_added').length,
+      resolvedAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_resolved').length,
+      metadataChanges: metadataChanges.length,
+    },
+  };
+}

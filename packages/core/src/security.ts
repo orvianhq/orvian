@@ -1,0 +1,246 @@
+import { INSTALL_LIFECYCLE_SCRIPTS, type LifecycleScriptKey } from './types';
+
+// Strict npm package name validation (unscoped and @scope/name).
+// Disallows path traversal, whitespace, query/fragment characters, and control characters.
+const NPM_PACKAGE_NAME_RE =
+  /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i;
+
+const FORBIDDEN_SEGMENT_CHARS_RE = /[\s/\\?#%<>'"`\x00-\x1f\x7f]/;
+
+const PUBLIC_NPM_HOSTS = new Set([
+  'registry.npmjs.org',
+  'registry.yarnpkg.com',
+]);
+
+const GITHUB_OWNER_REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,100}$/;
+const GITHUB_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+const LOCKFILE_PATH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+
+export function isValidNpmPackageName(name: string): boolean {
+  if (!name || name.length > 214) return false;
+  if (name.includes('..') || name.startsWith('.') || name.startsWith('_')) return false;
+  return NPM_PACKAGE_NAME_RE.test(name);
+}
+
+export function isValidPackageVersion(version: string): boolean {
+  if (!version || version.length > 128) return false;
+  if (version.includes('..')) return false;
+  if (FORBIDDEN_SEGMENT_CHARS_RE.test(version)) return false;
+  return true;
+}
+
+export function encodeNpmPackageForRegistry(name: string): string {
+  if (!isValidNpmPackageName(name)) {
+    throw new Error(`Invalid npm package name: ${name}`);
+  }
+  return encodeURIComponent(name);
+}
+
+export function isPublicNpmRegistryUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strips username, password, query strings and fragments from a resolved URL
+ * so private registry tokens or credentials are never stored or displayed.
+ */
+export function stripUrlCredentials(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    // Non-URL resolved values like relative workspace paths
+    return trimmed.slice(0, 300);
+  }
+}
+
+export function normalizeExcludedNamespaces(raw: readonly string[] | string | undefined): string[] {
+  if (!raw) return [];
+  const items = typeof raw === 'string' ? raw.split(/[\s,]+/) : raw;
+  const result = new Set<string>();
+  for (const item of items) {
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned) {
+      result.add(cleaned);
+    }
+  }
+  return Array.from(result).sort();
+}
+
+export function matchesExcludedNamespace(
+  pkgName: string,
+  excludedNamespaces: readonly string[] | undefined,
+): boolean {
+  if (!excludedNamespaces || excludedNamespaces.length === 0) return false;
+  const lower = pkgName.toLowerCase();
+  for (const ns of excludedNamespaces) {
+    if (!ns) continue;
+    if (ns.startsWith('@')) {
+      const prefix = ns.endsWith('/') ? ns : `${ns}/`;
+      if (lower.startsWith(prefix) || lower === ns) return true;
+    } else if (lower === ns || lower.startsWith(`${ns}/`) || lower.startsWith(`${ns}-`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface ParsedGitHubTarget {
+  owner: string;
+  repo: string;
+  ref?: string;
+  lockfilePath: string;
+}
+
+/**
+ * Parses and strictly validates a public GitHub repository specifier such as:
+ * - "owner/repo"
+ * - "owner/repo@main"
+ * - "https://github.com/owner/repo"
+ * Rejects arbitrary URLs, traversal segments and invalid characters.
+ */
+export function parseGitHubRepoInput(
+  rawInput: string,
+  rawLockfilePath = 'package-lock.json',
+): ParsedGitHubTarget {
+  let trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new Error('Enter a public GitHub repository in owner/repo format.');
+  }
+
+  let ref: string | undefined;
+
+  if (trimmed.startsWith('https://github.com/') || trimmed.startsWith('http://github.com/')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error('Invalid GitHub repository URL.');
+    }
+    if (parsed.hostname.toLowerCase() !== 'github.com') {
+      throw new Error('Only public github.com repositories are supported.');
+    }
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length < 2) {
+      throw new Error('GitHub URL must include owner and repository name.');
+    }
+    const owner = segments[0]!;
+    const repo = segments[1]!.replace(/\.git$/i, '');
+    if (segments[2] === 'tree' && segments[3]) {
+      ref = segments.slice(3).join('/');
+    }
+    trimmed = `${owner}/${repo}`;
+  } else if (trimmed.includes('://')) {
+    throw new Error('Arbitrary URLs are not supported. Use owner/repo or a github.com URL.');
+  } else {
+    const atIdx = trimmed.indexOf('@');
+    if (atIdx > 0) {
+      ref = trimmed.slice(atIdx + 1).trim();
+      trimmed = trimmed.slice(0, atIdx).trim();
+    }
+  }
+
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length !== 2) {
+    throw new Error('Repository must be in owner/repo format (for example: expressjs/express).');
+  }
+
+  const owner = parts[0]!;
+  const repo = parts[1]!.replace(/\.git$/i, '');
+
+  if (
+    !GITHUB_OWNER_REPO_SEGMENT_RE.test(owner) ||
+    !GITHUB_OWNER_REPO_SEGMENT_RE.test(repo) ||
+    owner.includes('..') ||
+    repo.includes('..')
+  ) {
+    throw new Error('Invalid GitHub owner or repository name.');
+  }
+
+  if (ref !== undefined && (!GITHUB_REF_RE.test(ref) || ref.includes('..'))) {
+    throw new Error('Invalid Git branch, tag or commit reference.');
+  }
+
+  const cleanedPath = rawLockfilePath.trim().replace(/^\/+/, '') || 'package-lock.json';
+  if (!LOCKFILE_PATH_RE.test(cleanedPath) || cleanedPath.includes('..')) {
+    throw new Error('Invalid lockfile path. Use a relative path such as package-lock.json.');
+  }
+
+  return {
+    owner,
+    repo,
+    ref,
+    lockfilePath: cleanedPath,
+  };
+}
+
+export function sanitizeExternalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  let candidate = raw.trim();
+  if (!candidate) return undefined;
+
+  if (candidate.startsWith('git+https://')) {
+    candidate = candidate.slice(4);
+  } else if (candidate.startsWith('git://github.com/')) {
+    candidate = 'https://github.com/' + candidate.slice('git://github.com/'.length);
+  }
+
+  if (candidate.endsWith('.git')) {
+    candidate = candidate.slice(0, -4);
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractInstallScripts(
+  rawScripts: unknown,
+): Partial<Record<LifecycleScriptKey, string>> {
+  const result: Partial<Record<LifecycleScriptKey, string>> = {};
+  if (!rawScripts || typeof rawScripts !== 'object' || Array.isArray(rawScripts)) {
+    return result;
+  }
+
+  const record = rawScripts as Record<string, unknown>;
+  for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      result[key] = val.trim().slice(0, 1000);
+    }
+  }
+  return result;
+}
+
+export function extractLicenseString(rawLicense: unknown): string | undefined {
+  if (typeof rawLicense === 'string') {
+    const trimmed = rawLicense.trim();
+    return trimmed ? trimmed.slice(0, 120) : undefined;
+  }
+  if (rawLicense && typeof rawLicense === 'object' && !Array.isArray(rawLicense)) {
+    const type = (rawLicense as Record<string, unknown>).type;
+    if (typeof type === 'string' && type.trim()) {
+      return type.trim().slice(0, 120);
+    }
+  }
+  return undefined;
+}

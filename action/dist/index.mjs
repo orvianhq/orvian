@@ -1,0 +1,2445 @@
+// action/src/index.ts
+import { execFileSync } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+// packages/core/src/brand.ts
+var BRAND = {
+  name: "Orvian",
+  wordmark: "orvian",
+  version: "0.2.0",
+  storageDbName: "orvian-local-db",
+  legacyStorageDbName: "axiom-local-db"
+};
+
+// packages/core/src/cvss.ts
+var AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+var AC = { L: 0.77, H: 0.44 };
+var PR_UNCHANGED = { N: 0.85, L: 0.62, H: 0.27 };
+var PR_CHANGED = { N: 0.85, L: 0.68, H: 0.5 };
+var UI = { N: 0.85, R: 0.62 };
+var CIA = { N: 0, L: 0.22, H: 0.56 };
+function roundUp1Decimal(value) {
+  const intInput = Math.round(value * 1e5);
+  if (intInput % 1e4 === 0) {
+    return intInput / 1e5;
+  }
+  return (Math.floor(intInput / 1e4) + 1) / 10;
+}
+function computeCvssV3BaseScore(vector) {
+  if (!vector || !vector.startsWith("CVSS:3.1/") && !vector.startsWith("CVSS:3.0/")) {
+    return void 0;
+  }
+  const metrics = {};
+  for (const part of vector.split("/").slice(1)) {
+    const [k, v] = part.split(":");
+    if (k && v) {
+      metrics[k] = v;
+    }
+  }
+  const av = AV[metrics.AV ?? ""];
+  const ac = AC[metrics.AC ?? ""];
+  const scope = metrics.S;
+  const prMap = scope === "C" ? PR_CHANGED : scope === "U" ? PR_UNCHANGED : void 0;
+  const pr = prMap?.[metrics.PR ?? ""];
+  const ui = UI[metrics.UI ?? ""];
+  const c = CIA[metrics.C ?? ""];
+  const i = CIA[metrics.I ?? ""];
+  const a = CIA[metrics.A ?? ""];
+  if (av === void 0 || ac === void 0 || pr === void 0 || ui === void 0 || c === void 0 || i === void 0 || a === void 0 || scope !== "U" && scope !== "C") {
+    return void 0;
+  }
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  const impact = scope === "U" ? 6.42 * iss : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
+  if (impact <= 0) {
+    return 0;
+  }
+  const exploitability = 8.22 * av * ac * pr * ui;
+  const rawScore = scope === "U" ? Math.min(impact + exploitability, 10) : Math.min(1.08 * (impact + exploitability), 10);
+  return roundUp1Decimal(rawScore);
+}
+function severityFromCvssScore(score) {
+  if (score >= 9) return "critical";
+  if (score >= 7) return "high";
+  if (score >= 4) return "medium";
+  if (score > 0) return "low";
+  return "unknown";
+}
+function normalizeSeverityLabel(raw) {
+  if (typeof raw !== "string") return void 0;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "critical") return "critical";
+  if (lower === "high") return "high";
+  if (lower === "moderate" || lower === "medium") return "medium";
+  if (lower === "low") return "low";
+  return void 0;
+}
+var SEVERITY_RANK = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  unknown: 0
+};
+
+// packages/core/src/formatters.ts
+function isValidFailThreshold(val) {
+  return val === "critical" || val === "high" || val === "medium" || val === "low" || val === "none";
+}
+function severityMeetsThreshold(severity, threshold) {
+  if (threshold === "none") return false;
+  return SEVERITY_RANK[severity] >= SEVERITY_RANK[threshold];
+}
+function countThresholdBreaches(snapshot, threshold, prodOnly) {
+  if (threshold === "none") return 0;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  let count = 0;
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
+}
+function countNewAdvisoryThresholdBreaches(diff, current, threshold, prodOnly) {
+  if (threshold === "none") return 0;
+  const depByKey = new Map(current.dependencies.map((d) => [d.key, d]));
+  const newIds = new Set(
+    diff.advisoryChanges.filter((c) => c.kind === "advisory_added").map((c) => `${c.packageName}::${c.currentValue.split(" ")[0]}`)
+  );
+  let count = 0;
+  for (const vuln of current.vulnerabilities) {
+    if (!newIds.has(`${vuln.packageName}::${vuln.id}`)) continue;
+    if (!severityMeetsThreshold(vuln.severity, threshold)) continue;
+    if (prodOnly) {
+      const dep = depByKey.get(vuln.packageKey);
+      if (dep?.dev) continue;
+    }
+    count++;
+  }
+  return count;
+}
+
+// packages/core/src/stats.ts
+function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdrawnAdvisoriesFiltered) {
+  let directDependencies = 0;
+  let transitiveDependencies = 0;
+  let productionDependencies = 0;
+  let devDependencies = 0;
+  let registryDependencies = 0;
+  let privateRegistryDependencies = 0;
+  let nonRegistryDependencies = 0;
+  const duplicateNames = /* @__PURE__ */ new Set();
+  let deprecatedCount = 0;
+  let installScriptCount = 0;
+  let metadataChecked = 0;
+  let metadataUnavailable = 0;
+  let metadataSkipped = 0;
+  for (const dep of dependencies) {
+    if (dep.direct) directDependencies++;
+    else transitiveDependencies++;
+    if (dep.dev) devDependencies++;
+    else productionDependencies++;
+    if (dep.sourceType === "registry") registryDependencies++;
+    else if (dep.sourceType === "private-registry") {
+      privateRegistryDependencies++;
+      nonRegistryDependencies++;
+    } else {
+      nonRegistryDependencies++;
+    }
+    if (dep.versionCountForPackage > 1) {
+      duplicateNames.add(dep.name);
+    }
+    const meta = metadataByKey[dep.key];
+    if (meta) {
+      if (meta.status === "ok") {
+        metadataChecked++;
+        if (meta.deprecated) deprecatedCount++;
+        if (Object.keys(meta.installScripts).length > 0) {
+          installScriptCount++;
+        }
+      } else if (meta.status === "unavailable") {
+        metadataUnavailable++;
+        if (dep.hasInstallScriptInLockfile) {
+          installScriptCount++;
+        }
+      } else if (meta.status === "skipped") {
+        metadataSkipped++;
+        if (dep.hasInstallScriptInLockfile) {
+          installScriptCount++;
+        }
+      }
+    } else if (dep.hasInstallScriptInLockfile) {
+      installScriptCount++;
+    }
+  }
+  const severityCounts = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    unknown: 0
+  };
+  const vulnerableKeys = /* @__PURE__ */ new Set();
+  for (const vuln of vulnerabilities) {
+    severityCounts[vuln.severity]++;
+    vulnerableKeys.add(vuln.packageKey);
+  }
+  return {
+    totalDependencies: dependencies.length,
+    directDependencies,
+    transitiveDependencies,
+    productionDependencies,
+    devDependencies,
+    registryDependencies,
+    privateRegistryDependencies,
+    nonRegistryDependencies,
+    duplicateVersionPackages: duplicateNames.size,
+    totalVulnerabilities: vulnerabilities.length,
+    vulnerablePackages: vulnerableKeys.size,
+    severityCounts,
+    deprecatedCount,
+    installScriptCount,
+    metadataChecked,
+    metadataUnavailable,
+    metadataSkipped,
+    withdrawnAdvisoriesFiltered
+  };
+}
+
+// packages/core/src/storage.ts
+var DB_VERSION = 1;
+var SCANS_STORE = "scans";
+var CACHE_STORE = "cache";
+var MIGRATION_FLAG_KEY = "orvian-migrated-from-axiom";
+var MemoryFallbackStore = class {
+  scans = /* @__PURE__ */ new Map();
+  cache = /* @__PURE__ */ new Map();
+};
+var memoryFallback = new MemoryFallbackStore();
+function hasIndexedDb() {
+  return typeof indexedDB !== "undefined";
+}
+function openDatabase(dbName) {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(dbName, DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(SCANS_STORE)) {
+        const scansStore = db.createObjectStore(SCANS_STORE, { keyPath: "id" });
+        scansStore.createIndex("createdAt", "createdAt", { unique: false });
+        scansStore.createIndex("projectName", "projectName", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(CACHE_STORE)) {
+        const cacheStore = db.createObjectStore(CACHE_STORE, { keyPath: "key" });
+        cacheStore.createIndex("expiresAt", "expiresAt", { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error("Failed to open IndexedDB"));
+  });
+}
+function runTx(db, storeName, mode, action) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    const store = tx.objectStore(storeName);
+    const req = action(store);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("IndexedDB transaction failed"));
+  });
+}
+function normalizeStoredSnapshot(raw) {
+  const deps = (raw.dependencies ?? []).map((d) => ({
+    ...d,
+    introducedBy: Array.isArray(d.introducedBy) ? d.introducedBy : [],
+    dependsOnKeys: Array.isArray(d.dependsOnKeys) ? d.dependsOnKeys : []
+  }));
+  return {
+    ...raw,
+    dependencies: deps,
+    dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
+    stats: computeScanStats(
+      deps,
+      raw.metadataByKey ?? {},
+      raw.vulnerabilities ?? [],
+      raw.withdrawnAdvisoriesFiltered ?? 0
+    )
+  };
+}
+async function migrateLegacyAxiomScans(targetDb) {
+  try {
+    if (typeof window !== "undefined" && window.localStorage?.getItem(MIGRATION_FLAG_KEY) === "1") {
+      return;
+    }
+    if (typeof indexedDB.databases === "function") {
+      const dbs = await indexedDB.databases();
+      const hasLegacy = dbs.some((d) => d.name === BRAND.legacyStorageDbName);
+      if (!hasLegacy) {
+        if (typeof window !== "undefined") {
+          window.localStorage?.setItem(MIGRATION_FLAG_KEY, "1");
+        }
+        return;
+      }
+    }
+    const legacyDb = await openDatabase(BRAND.legacyStorageDbName);
+    try {
+      if (legacyDb.objectStoreNames.contains(SCANS_STORE)) {
+        const legacyScans = await runTx(
+          legacyDb,
+          SCANS_STORE,
+          "readonly",
+          (store) => store.getAll()
+        );
+        for (const scan of legacyScans) {
+          const normalized = normalizeStoredSnapshot(scan);
+          await runTx(targetDb, SCANS_STORE, "readwrite", (store) => store.put(normalized));
+        }
+      }
+    } finally {
+      legacyDb.close();
+    }
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(MIGRATION_FLAG_KEY, "1");
+    }
+  } catch {
+  }
+}
+var dbPromise = null;
+async function getDb() {
+  if (!hasIndexedDb()) return null;
+  if (!dbPromise) {
+    dbPromise = openDatabase(BRAND.storageDbName).then(async (db) => {
+      await migrateLegacyAxiomScans(db);
+      return db;
+    }).catch(() => {
+      dbPromise = null;
+      return Promise.reject(new Error("IndexedDB unavailable"));
+    });
+  }
+  try {
+    return await dbPromise;
+  } catch {
+    return null;
+  }
+}
+async function readPersistentCache(key) {
+  const db = await getDb();
+  if (!db) {
+    return memoryFallback.cache.get(key);
+  }
+  try {
+    return await runTx(db, CACHE_STORE, "readonly", (store) => store.get(key));
+  } catch {
+    return void 0;
+  }
+}
+async function writePersistentCache(entry) {
+  const db = await getDb();
+  if (!db) {
+    memoryFallback.cache.set(entry.key, entry);
+    return;
+  }
+  try {
+    await runTx(db, CACHE_STORE, "readwrite", (store) => store.put(entry));
+  } catch {
+  }
+}
+
+// packages/core/src/cache.ts
+var defaultPersistence = {
+  read: readPersistentCache,
+  write: writePersistentCache
+};
+var RequestCache = class {
+  memory = /* @__PURE__ */ new Map();
+  inflight = /* @__PURE__ */ new Map();
+  persistence;
+  maxMemoryEntries;
+  constructor(options) {
+    this.persistence = options?.persistence === void 0 ? defaultPersistence : options.persistence;
+    this.maxMemoryEntries = options?.maxMemoryEntries ?? 4e3;
+  }
+  async get(key) {
+    const now = Date.now();
+    const mem = this.memory.get(key);
+    if (mem) {
+      if (mem.expiresAt > now) {
+        return mem.value;
+      }
+      this.memory.delete(key);
+    }
+    if (this.persistence) {
+      const persisted = await this.persistence.read(key);
+      if (persisted && persisted.expiresAt > now) {
+        this.setMemory(key, persisted.value, persisted.expiresAt);
+        return persisted.value;
+      }
+    }
+    return void 0;
+  }
+  async set(key, value, ttlMs) {
+    const expiresAt = Date.now() + ttlMs;
+    this.setMemory(key, value, expiresAt);
+    if (this.persistence) {
+      await this.persistence.write({ key, value, expiresAt });
+    }
+  }
+  setMemory(key, value, expiresAt) {
+    if (this.memory.size >= this.maxMemoryEntries) {
+      const oldestKey = this.memory.keys().next().value;
+      if (oldestKey !== void 0) {
+        this.memory.delete(oldestKey);
+      }
+    }
+    this.memory.set(key, { value, expiresAt });
+  }
+  /**
+   * Deduplicates concurrent requests for the same cache key and caches successful results.
+   */
+  async getOrFetch(key, ttlMs, fetcher, shouldCache = () => true) {
+    const cached = await this.get(key);
+    if (cached !== void 0) {
+      return cached;
+    }
+    const existingPromise = this.inflight.get(key);
+    if (existingPromise) {
+      return await existingPromise;
+    }
+    const promise = (async () => {
+      try {
+        const result = await fetcher();
+        if (shouldCache(result)) {
+          await this.set(key, result, ttlMs);
+        }
+        return result;
+      } finally {
+        this.inflight.delete(key);
+      }
+    })();
+    this.inflight.set(key, promise);
+    return await promise;
+  }
+  clearMemory() {
+    this.memory.clear();
+  }
+};
+var sharedRequestCache = new RequestCache();
+
+// packages/core/src/types.ts
+var INSTALL_LIFECYCLE_SCRIPTS = [
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepare",
+  "preuninstall",
+  "uninstall",
+  "postuninstall"
+];
+
+// packages/core/src/diffEngine.ts
+function groupByPackageName(deps) {
+  const map = /* @__PURE__ */ new Map();
+  for (const dep of deps) {
+    let list = map.get(dep.name);
+    if (!list) {
+      list = [];
+      map.set(dep.name, list);
+    }
+    list.push(dep);
+  }
+  for (const list of map.values()) {
+    list.sort((a, b) => a.resolvedVersion.localeCompare(b.resolvedVersion));
+  }
+  return map;
+}
+function formatVersions(deps) {
+  const unique = Array.from(new Set(deps.map((d) => d.resolvedVersion))).sort();
+  return unique.join(", ");
+}
+function selectRepresentativeMetadata(deps, metadataByKey) {
+  if (deps.length === 0) return void 0;
+  const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1];
+  return { dep: preferred, meta: metadataByKey[preferred.key] };
+}
+function formatScripts(scripts) {
+  const entries = INSTALL_LIFECYCLE_SCRIPTS.filter((k) => Boolean(scripts[k])).map(
+    (k) => `${k}: ${scripts[k]}`
+  );
+  return entries.length > 0 ? entries.join("; ") : "None";
+}
+function arraysEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+function compareSnapshots(previous, current) {
+  const advisoryChanges = [];
+  const dependencyChanges = [];
+  const metadataChanges = [];
+  const prevByName = groupByPackageName(previous.dependencies);
+  const currByName = groupByPackageName(current.dependencies);
+  const allNames = Array.from(/* @__PURE__ */ new Set([...prevByName.keys(), ...currByName.keys()])).sort(
+    (a, b) => a.localeCompare(b)
+  );
+  let addedDependencies = 0;
+  let removedDependencies = 0;
+  let versionChanges = 0;
+  let unavailableMetadataComparisons = 0;
+  const observedAt = current.completedAt ?? current.createdAt;
+  for (const name of allNames) {
+    const prevDeps = prevByName.get(name);
+    const currDeps = currByName.get(name);
+    if (!prevDeps && currDeps) {
+      addedDependencies++;
+      const versions = formatVersions(currDeps);
+      const isDirect = currDeps.some((d) => d.direct);
+      dependencyChanges.push({
+        id: `dep-add:${name}:${versions}`,
+        kind: "dependency_added",
+        classification: "informational",
+        packageName: name,
+        relevantVersion: versions,
+        previousValue: "Not present",
+        currentValue: versions,
+        observedAt,
+        source: "lockfile",
+        explanation: `Added ${isDirect ? "direct" : "transitive"} dependency ${name}@${versions}.`
+      });
+      continue;
+    }
+    if (prevDeps && !currDeps) {
+      removedDependencies++;
+      const versions = formatVersions(prevDeps);
+      const isDirect = prevDeps.some((d) => d.direct);
+      dependencyChanges.push({
+        id: `dep-rem:${name}:${versions}`,
+        kind: "dependency_removed",
+        classification: "informational",
+        packageName: name,
+        relevantVersion: versions,
+        previousValue: versions,
+        currentValue: "Removed",
+        observedAt,
+        source: "lockfile",
+        explanation: `Removed ${isDirect ? "direct" : "transitive"} dependency ${name}@${versions}.`
+      });
+      continue;
+    }
+    if (!prevDeps || !currDeps) continue;
+    const prevVersions = formatVersions(prevDeps);
+    const currVersions = formatVersions(currDeps);
+    if (prevVersions !== currVersions) {
+      versionChanges++;
+      dependencyChanges.push({
+        id: `dep-ver:${name}:${prevVersions}->${currVersions}`,
+        kind: "version_changed",
+        classification: "informational",
+        packageName: name,
+        relevantVersion: currVersions,
+        previousValue: prevVersions,
+        currentValue: currVersions,
+        observedAt,
+        source: "lockfile",
+        explanation: `Resolved version changed from ${prevVersions} to ${currVersions}.`
+      });
+    }
+    const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
+    const currRep = selectRepresentativeMetadata(currDeps, current.metadataByKey);
+    if (!prevRep || !currRep) continue;
+    const prevIsRegistry = prevRep.dep.sourceType === "registry";
+    const currIsRegistry = currRep.dep.sourceType === "registry";
+    if (!prevIsRegistry || !currIsRegistry) continue;
+    const prevMeta = prevRep.meta;
+    const currMeta = currRep.meta;
+    if (!prevMeta || !currMeta || prevMeta.status !== "ok" || currMeta.status !== "ok") {
+      unavailableMetadataComparisons++;
+      continue;
+    }
+    const relevantVersion = currRep.dep.resolvedVersion;
+    const metaObservedAt = currMeta.observedAt;
+    const prevDeprecated = prevMeta.deprecated ?? "";
+    const currDeprecated = currMeta.deprecated ?? "";
+    if (prevDeprecated !== currDeprecated) {
+      const explanation = !prevDeprecated && currDeprecated ? `Package version ${relevantVersion} is marked deprecated in the npm registry.` : prevDeprecated && !currDeprecated ? `Resolved version ${relevantVersion} is no longer marked deprecated.` : `Deprecation notice changed on version ${relevantVersion}.`;
+      metadataChanges.push({
+        id: `meta-dep:${name}:${relevantVersion}`,
+        kind: "deprecated_changed",
+        classification: "informational",
+        packageName: name,
+        relevantVersion,
+        previousValue: prevDeprecated || "Not deprecated",
+        currentValue: currDeprecated || "Not deprecated",
+        observedAt: metaObservedAt,
+        source: "npm registry",
+        explanation
+      });
+    }
+    if ((prevMeta.maintainers.length > 0 || currMeta.maintainers.length > 0) && !arraysEqual(prevMeta.maintainers, currMeta.maintainers)) {
+      const added = currMeta.maintainers.filter((m) => !prevMeta.maintainers.includes(m));
+      const removed = prevMeta.maintainers.filter((m) => !currMeta.maintainers.includes(m));
+      const parts = [];
+      if (added.length > 0) parts.push(`added: ${added.join(", ")}`);
+      if (removed.length > 0) parts.push(`removed: ${removed.join(", ")}`);
+      metadataChanges.push({
+        id: `meta-maint:${name}:${relevantVersion}`,
+        kind: "maintainers_changed",
+        classification: "informational",
+        packageName: name,
+        relevantVersion,
+        previousValue: prevMeta.maintainers.length ? prevMeta.maintainers.join(", ") : "None listed",
+        currentValue: currMeta.maintainers.length ? currMeta.maintainers.join(", ") : "None listed",
+        observedAt: metaObservedAt,
+        source: "npm registry",
+        explanation: `Maintainer list changed (${parts.join("; ")}). Maintainer changes are informational and are not proof of compromise.`
+      });
+    }
+    const prevScriptsStr = formatScripts(prevMeta.installScripts);
+    const currScriptsStr = formatScripts(currMeta.installScripts);
+    if (prevScriptsStr !== currScriptsStr) {
+      const addedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) => !prevMeta.installScripts[k] && Boolean(currMeta.installScripts[k])
+      );
+      const removedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) => Boolean(prevMeta.installScripts[k]) && !currMeta.installScripts[k]
+      );
+      const modifiedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
+        (k) => Boolean(prevMeta.installScripts[k]) && Boolean(currMeta.installScripts[k]) && prevMeta.installScripts[k] !== currMeta.installScripts[k]
+      );
+      const parts = [];
+      if (addedKeys.length > 0) parts.push(`added ${addedKeys.join(", ")}`);
+      if (removedKeys.length > 0) parts.push(`removed ${removedKeys.join(", ")}`);
+      if (modifiedKeys.length > 0) parts.push(`modified ${modifiedKeys.join(", ")}`);
+      metadataChanges.push({
+        id: `meta-scripts:${name}:${relevantVersion}`,
+        kind: "install_script_changed",
+        classification: "informational",
+        packageName: name,
+        relevantVersion,
+        previousValue: prevScriptsStr,
+        currentValue: currScriptsStr,
+        observedAt: metaObservedAt,
+        source: "npm registry",
+        explanation: `Declared install lifecycle scripts changed (${parts.join("; ")}). A new or modified install script is informational and is not proof of malicious behavior.`
+      });
+    }
+  }
+  const prevOsvUsable = previous.vulnerabilityQueryStatus === "ok" || previous.vulnerabilityQueryStatus === "partial";
+  const currOsvUsable = current.vulnerabilityQueryStatus === "ok" || current.vulnerabilityQueryStatus === "partial";
+  if (prevOsvUsable && currOsvUsable) {
+    const prevVulns = /* @__PURE__ */ new Map();
+    for (const v of previous.vulnerabilities) {
+      prevVulns.set(`${v.packageName}::${v.id}`, v);
+    }
+    const currVulns = /* @__PURE__ */ new Map();
+    for (const v of current.vulnerabilities) {
+      currVulns.set(`${v.packageName}::${v.id}`, v);
+    }
+    for (const [key, vuln] of currVulns) {
+      if (!prevVulns.has(key)) {
+        const hadSameVersion = prevByName.get(vuln.packageName)?.some((d) => d.resolvedVersion === vuln.packageVersion) ?? false;
+        advisoryChanges.push({
+          id: `adv-add:${key}:${vuln.packageVersion}`,
+          kind: "advisory_added",
+          classification: "advisory",
+          packageName: vuln.packageName,
+          relevantVersion: vuln.packageVersion,
+          previousValue: "Not present in previous scan",
+          currentValue: `${vuln.id} (${vuln.severity.toUpperCase()})`,
+          observedAt: vuln.observedAt,
+          source: vuln.source,
+          explanation: hadSameVersion ? `Newly discovered advisory ${vuln.id} affecting existing version ${vuln.packageVersion}: ${vuln.summary}` : `Advisory ${vuln.id} affects ${vuln.packageName}@${vuln.packageVersion}: ${vuln.summary}`
+        });
+      }
+    }
+    for (const [key, vuln] of prevVulns) {
+      if (!currVulns.has(key)) {
+        const currStillHasPackage = currByName.get(vuln.packageName);
+        const currVersions = currStillHasPackage ? formatVersions(currStillHasPackage) : "Removed";
+        advisoryChanges.push({
+          id: `adv-rem:${key}:${vuln.packageVersion}`,
+          kind: "advisory_resolved",
+          classification: "advisory",
+          packageName: vuln.packageName,
+          relevantVersion: currVersions,
+          previousValue: `${vuln.id} on ${vuln.packageVersion}`,
+          currentValue: currStillHasPackage ? `Not matched on ${currVersions}` : "Package removed",
+          observedAt,
+          source: "OSV",
+          explanation: currStillHasPackage ? `Advisory ${vuln.id} is no longer matched against ${vuln.packageName} (${currVersions}).` : `Advisory ${vuln.id} no longer applies because ${vuln.packageName} was removed.`
+        });
+      }
+    }
+  }
+  advisoryChanges.sort((a, b) => a.id.localeCompare(b.id));
+  dependencyChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
+  metadataChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
+  return {
+    previousScanId: previous.id,
+    previousScanCreatedAt: previous.createdAt,
+    currentScanId: current.id,
+    currentScanCreatedAt: current.createdAt,
+    advisoryChanges,
+    dependencyChanges,
+    metadataChanges,
+    unavailableMetadataComparisons,
+    summary: {
+      addedDependencies,
+      removedDependencies,
+      versionChanges,
+      newAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_added").length,
+      resolvedAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_resolved").length,
+      metadataChanges: metadataChanges.length
+    }
+  };
+}
+
+// packages/core/src/exporter.ts
+var REPORT_DISCLAIMER = "Results reflect OSV advisories and npm registry metadata observed at scan time. Advisory severity reflects the published vulnerability record and does not confirm exploitability in your project. An absence of findings does not prove software is safe. Informational metadata changes are not proof of compromise or malicious behavior.";
+function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  const payload = {
+    tool: BRAND.name,
+    toolVersion: BRAND.version,
+    exportedAt,
+    disclaimer: REPORT_DISCLAIMER,
+    scan: {
+      id: snapshot.id,
+      projectName: snapshot.projectName,
+      projectVersion: snapshot.projectVersion,
+      fileName: snapshot.fileName,
+      sourceLabel: snapshot.sourceLabel,
+      localOnly: snapshot.localOnly,
+      excludedNamespaces: snapshot.excludedNamespaces,
+      lockfileVersion: snapshot.lockfileVersion,
+      createdAt: snapshot.createdAt,
+      completedAt: snapshot.completedAt,
+      status: snapshot.status,
+      vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
+      withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
+      warnings: snapshot.warnings,
+      stats: snapshot.stats
+    },
+    vulnerabilities: snapshot.vulnerabilities,
+    dependencies: snapshot.dependencies.map((dep) => ({
+      name: dep.name,
+      resolvedVersion: dep.resolvedVersion,
+      direct: dep.direct,
+      dev: dep.dev,
+      sourceType: dep.sourceType,
+      aliasNames: dep.aliasNames,
+      paths: dep.paths,
+      introducedBy: dep.introducedBy,
+      metadata: snapshot.metadataByKey[dep.key] ?? null
+    }))
+  };
+  if (diff) {
+    payload.comparison = diff;
+  }
+  return JSON.stringify(payload, null, 2);
+}
+function escapeMd(text) {
+  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+function formatIntroPath(dep) {
+  if (!dep) return "Unknown";
+  if (dep.direct) return "Direct";
+  const chain = dep.introducedBy?.[0];
+  if (!chain || chain.length === 0) return "Transitive";
+  return chain.join(" -> ");
+}
+function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  const lines = [];
+  const { stats } = snapshot;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  lines.push(`# ${BRAND.name} Dependency Report: ${snapshot.projectName}`);
+  lines.push("");
+  lines.push(`- File: \`${snapshot.fileName}\` (lockfileVersion ${snapshot.lockfileVersion})`);
+  if (snapshot.sourceLabel) {
+    lines.push(`- Origin: ${snapshot.sourceLabel}`);
+  }
+  if (snapshot.localOnly) {
+    lines.push("- Mode: Local-only inventory (no external API queries performed)");
+  }
+  lines.push(`- Scanned: ${snapshot.createdAt}`);
+  lines.push(`- Exported: ${exportedAt}`);
+  lines.push(`- Status: ${snapshot.status}`);
+  lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
+  lines.push("");
+  lines.push(`> ${REPORT_DISCLAIMER}`);
+  lines.push("");
+  lines.push("## Summary");
+  lines.push("");
+  lines.push(
+    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.devDependencies} development)`
+  );
+  lines.push(
+    `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`
+  );
+  lines.push(`- Deprecated packages: ${stats.deprecatedCount}`);
+  lines.push(`- Packages with install scripts: ${stats.installScriptCount}`);
+  lines.push(
+    `- Registry metadata checked: ${stats.metadataChecked} (Unavailable: ${stats.metadataUnavailable}, Skipped: ${stats.metadataSkipped})`
+  );
+  lines.push("");
+  if (snapshot.warnings.length > 0) {
+    lines.push("## Warnings");
+    lines.push("");
+    for (const w of snapshot.warnings) {
+      lines.push(`- ${w}`);
+    }
+    lines.push("");
+  }
+  lines.push("## Known Vulnerabilities");
+  lines.push("");
+  if (snapshot.vulnerabilityQueryStatus === "skipped") {
+    lines.push("Vulnerability queries were skipped (local-only inventory mode).");
+  } else if (snapshot.vulnerabilityQueryStatus === "unavailable") {
+    lines.push("Vulnerability data was unavailable due to an upstream OSV API failure.");
+  } else if (snapshot.vulnerabilities.length === 0) {
+    lines.push("No known vulnerabilities found for checked public registry packages.");
+  } else {
+    lines.push(
+      "| Severity | Scope | Advisory | Package | Version | Path | Fixed In | Summary |"
+    );
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const v of snapshot.vulnerabilities) {
+      const dep = depByKey.get(v.packageKey);
+      const scope = dep?.dev ? "Dev" : "Prod";
+      const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(", ") : "None listed";
+      lines.push(
+        `| ${v.severity.toUpperCase()} | ${scope} | ${escapeMd(v.id)} | \`${escapeMd(v.packageName)}\` | \`${escapeMd(v.packageVersion)}\` | \`${escapeMd(formatIntroPath(dep))}\` | ${escapeMd(fixed)} | ${escapeMd(v.summary)} |`
+      );
+    }
+  }
+  lines.push("");
+  const deprecatedDeps = snapshot.dependencies.filter(
+    (d) => snapshot.metadataByKey[d.key]?.deprecated
+  );
+  if (deprecatedDeps.length > 0) {
+    lines.push("## Deprecated Packages");
+    lines.push("");
+    for (const d of deprecatedDeps) {
+      const msg = snapshot.metadataByKey[d.key]?.deprecated ?? "";
+      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? "dev" : "prod"}): ${msg}`);
+    }
+    lines.push("");
+  }
+  const scriptDeps = snapshot.dependencies.filter((d) => {
+    const meta = snapshot.metadataByKey[d.key];
+    return meta && Object.keys(meta.installScripts).length > 0;
+  });
+  if (scriptDeps.length > 0) {
+    lines.push("## Declared Installation Lifecycle Scripts");
+    lines.push("");
+    lines.push("Declared install scripts are informational and are not proof of malicious behavior.");
+    lines.push("");
+    for (const d of scriptDeps) {
+      const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
+      const entries = Object.entries(scripts).map(([k, val]) => `${k}=\`${val}\``).join(", ");
+      lines.push(`- \`${d.name}@${d.resolvedVersion}\` (${d.dev ? "dev" : "prod"}): ${entries}`);
+    }
+    lines.push("");
+  }
+  if (diff) {
+    lines.push("## Comparison Against Previous Scan");
+    lines.push("");
+    lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
+    lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
+    lines.push(
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}`
+    );
+    lines.push("");
+    const allChanges = [
+      ...diff.advisoryChanges,
+      ...diff.dependencyChanges,
+      ...diff.metadataChanges
+    ];
+    if (allChanges.length === 0) {
+      lines.push("No differences detected between the two scans.");
+    } else {
+      lines.push("| Type | Package | Version | Previous | Current | Source | Explanation |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+      for (const c of allChanges) {
+        lines.push(
+          `| ${c.kind} | \`${escapeMd(c.packageName)}\` | \`${escapeMd(c.relevantVersion)}\` | ${escapeMd(c.previousValue)} | ${escapeMd(c.currentValue)} | ${escapeMd(c.source)} | ${escapeMd(c.explanation)} |`
+        );
+      }
+    }
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+function sarifLevel(severity) {
+  if (severity === "critical" || severity === "high") return "error";
+  if (severity === "medium") return "warning";
+  return "note";
+}
+function exportSnapshotToSarif(snapshot) {
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  const rulesById = /* @__PURE__ */ new Map();
+  const results = [];
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!rulesById.has(vuln.id)) {
+      rulesById.set(vuln.id, {
+        id: vuln.id,
+        name: vuln.id,
+        shortDescription: { text: vuln.summary },
+        fullDescription: { text: vuln.details },
+        helpUri: vuln.references[0]?.url ?? `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`,
+        properties: {
+          tags: ["security", "dependency", "osv"],
+          "security-severity": vuln.cvssScore !== void 0 ? vuln.cvssScore.toFixed(1) : void 0
+        }
+      });
+    }
+    const dep = depByKey.get(vuln.packageKey);
+    const pathNote = formatIntroPath(dep);
+    const scopeNote = dep?.dev ? "development" : "production";
+    const fixedNote = vuln.fixedVersions.length > 0 ? ` Fixed in: ${vuln.fixedVersions.join(", ")}.` : " No fixed version listed in OSV.";
+    results.push({
+      ruleId: vuln.id,
+      level: sarifLevel(vuln.severity),
+      message: {
+        text: `${vuln.packageName}@${vuln.packageVersion} (${scopeNote}, path: ${pathNote}): ${vuln.summary}.${fixedNote} Advisory severity (${vuln.severity.toUpperCase()}) does not confirm exploitability in this project.`
+      },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: {
+              uri: snapshot.fileName
+            }
+          }
+        }
+      ],
+      properties: {
+        packageName: vuln.packageName,
+        packageVersion: vuln.packageVersion,
+        dependencyScope: scopeNote,
+        dependencyPath: pathNote,
+        aliases: vuln.aliases,
+        observedAt: vuln.observedAt
+      }
+    });
+  }
+  const sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: BRAND.name,
+            version: BRAND.version,
+            rules: Array.from(rulesById.values())
+          }
+        },
+        results
+      }
+    ]
+  };
+  return JSON.stringify(sarif, null, 2);
+}
+
+// packages/core/src/security.ts
+var NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i;
+var FORBIDDEN_SEGMENT_CHARS_RE = /[\s/\\?#%<>'"`\x00-\x1f\x7f]/;
+var PUBLIC_NPM_HOSTS = /* @__PURE__ */ new Set([
+  "registry.npmjs.org",
+  "registry.yarnpkg.com"
+]);
+function isValidNpmPackageName(name) {
+  if (!name || name.length > 214) return false;
+  if (name.includes("..") || name.startsWith(".") || name.startsWith("_")) return false;
+  return NPM_PACKAGE_NAME_RE.test(name);
+}
+function isValidPackageVersion(version) {
+  if (!version || version.length > 128) return false;
+  if (version.includes("..")) return false;
+  if (FORBIDDEN_SEGMENT_CHARS_RE.test(version)) return false;
+  return true;
+}
+function encodeNpmPackageForRegistry(name) {
+  if (!isValidNpmPackageName(name)) {
+    throw new Error(`Invalid npm package name: ${name}`);
+  }
+  return encodeURIComponent(name);
+}
+function isPublicNpmRegistryUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+function stripUrlCredentials(rawUrl) {
+  if (typeof rawUrl !== "string") return void 0;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return void 0;
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return trimmed.slice(0, 300);
+  }
+}
+function normalizeExcludedNamespaces(raw) {
+  if (!raw) return [];
+  const items = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
+  const result = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    const cleaned = item.trim().toLowerCase();
+    if (cleaned) {
+      result.add(cleaned);
+    }
+  }
+  return Array.from(result).sort();
+}
+function matchesExcludedNamespace(pkgName, excludedNamespaces) {
+  if (!excludedNamespaces || excludedNamespaces.length === 0) return false;
+  const lower = pkgName.toLowerCase();
+  for (const ns of excludedNamespaces) {
+    if (!ns) continue;
+    if (ns.startsWith("@")) {
+      const prefix = ns.endsWith("/") ? ns : `${ns}/`;
+      if (lower.startsWith(prefix) || lower === ns) return true;
+    } else if (lower === ns || lower.startsWith(`${ns}/`) || lower.startsWith(`${ns}-`)) {
+      return true;
+    }
+  }
+  return false;
+}
+function sanitizeExternalUrl(raw) {
+  if (typeof raw !== "string") return void 0;
+  let candidate = raw.trim();
+  if (!candidate) return void 0;
+  if (candidate.startsWith("git+https://")) {
+    candidate = candidate.slice(4);
+  } else if (candidate.startsWith("git://github.com/")) {
+    candidate = "https://github.com/" + candidate.slice("git://github.com/".length);
+  }
+  if (candidate.endsWith(".git")) {
+    candidate = candidate.slice(0, -4);
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return void 0;
+    }
+    return parsed.toString();
+  } catch {
+    return void 0;
+  }
+}
+function extractInstallScripts(rawScripts) {
+  const result = {};
+  if (!rawScripts || typeof rawScripts !== "object" || Array.isArray(rawScripts)) {
+    return result;
+  }
+  const record = rawScripts;
+  for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      result[key] = val.trim().slice(0, 1e3);
+    }
+  }
+  return result;
+}
+function extractLicenseString(rawLicense) {
+  if (typeof rawLicense === "string") {
+    const trimmed = rawLicense.trim();
+    return trimmed ? trimmed.slice(0, 120) : void 0;
+  }
+  if (rawLicense && typeof rawLicense === "object" && !Array.isArray(rawLicense)) {
+    const type = rawLicense.type;
+    if (typeof type === "string" && type.trim()) {
+      return type.trim().slice(0, 120);
+    }
+  }
+  return void 0;
+}
+
+// packages/core/src/lockfileParser.ts
+var MAX_LOCKFILE_BYTES = 15 * 1024 * 1024;
+var MAX_PACKAGE_ENTRIES = 15e3;
+var LockfileParseError = class extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.name = "LockfileParseError";
+    this.code = code;
+  }
+};
+function extractNameFromPath(pkgPath) {
+  const marker = "node_modules/";
+  const idx = pkgPath.lastIndexOf(marker);
+  if (idx === -1) return void 0;
+  const tail = pkgPath.slice(idx + marker.length);
+  if (!tail) return void 0;
+  return tail;
+}
+function isDirectPath(pkgPath) {
+  if (!pkgPath.startsWith("node_modules/")) return false;
+  const rest = pkgPath.slice("node_modules/".length);
+  if (rest.startsWith("@")) {
+    const parts = rest.split("/");
+    return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+  }
+  return !rest.includes("/");
+}
+function classifySourceType(pkgPath, entry, name, version) {
+  if (entry.link === true) return "local";
+  if (!pkgPath.includes("node_modules/")) return "local";
+  const resolved = typeof entry.resolved === "string" ? entry.resolved.trim() : "";
+  if (resolved) {
+    if (resolved.startsWith("file:")) return "file";
+    if (resolved.startsWith("git+") || resolved.startsWith("git://") || resolved.startsWith("github:") || resolved.startsWith("ssh://") || resolved.endsWith(".git")) {
+      return "git";
+    }
+    if (resolved.startsWith("https://") || resolved.startsWith("http://")) {
+      return isPublicNpmRegistryUrl(resolved) ? "registry" : "private-registry";
+    }
+  }
+  if (isValidNpmPackageName(name) && isValidPackageVersion(version)) {
+    return "registry";
+  }
+  return "unknown";
+}
+function collectDirectSpecifiers(rootEntry) {
+  const map = /* @__PURE__ */ new Map();
+  if (!rootEntry) return map;
+  const sections = [
+    rootEntry.dependencies,
+    rootEntry.devDependencies,
+    rootEntry.optionalDependencies,
+    rootEntry.peerDependencies
+  ];
+  for (const section of sections) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    for (const [depName, spec] of Object.entries(section)) {
+      if (typeof spec === "string" && !map.has(depName)) {
+        map.set(depName, spec);
+      }
+    }
+  }
+  return map;
+}
+function collectDeclaredChildNames(entry) {
+  const names = /* @__PURE__ */ new Set();
+  const sections = [entry.dependencies, entry.optionalDependencies, entry.peerDependencies];
+  for (const section of sections) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    for (const key of Object.keys(section)) {
+      if (key) names.add(key);
+    }
+  }
+  return Array.from(names);
+}
+function resolveChildPath(parentPath, childName, pathToKey) {
+  let cursor = parentPath;
+  while (true) {
+    const candidate = cursor ? `${cursor}/node_modules/${childName}` : `node_modules/${childName}`;
+    const resolvedKey = pathToKey.get(candidate);
+    if (resolvedKey) return resolvedKey;
+    if (!cursor) return void 0;
+    const idx = cursor.lastIndexOf("/node_modules/");
+    if (idx === -1) {
+      cursor = "";
+    } else {
+      cursor = cursor.slice(0, idx);
+    }
+  }
+}
+function computeDependencyPaths(dependencies, adjacency) {
+  const maxDepth = 10;
+  const maxPathsPerNode = 3;
+  const pathsByKey = /* @__PURE__ */ new Map();
+  const queue = [];
+  for (const dep of dependencies) {
+    if (dep.direct) {
+      pathsByKey.set(dep.key, [[dep.key]]);
+      queue.push({ key: dep.key, chain: [dep.key] });
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++];
+    if (current.chain.length >= maxDepth) continue;
+    const children = adjacency.get(current.key);
+    if (!children) continue;
+    for (const childKey of children) {
+      if (current.chain.includes(childKey)) continue;
+      const nextChain = [...current.chain, childKey];
+      const existing = pathsByKey.get(childKey);
+      if (!existing) {
+        pathsByKey.set(childKey, [nextChain]);
+        queue.push({ key: childKey, chain: nextChain });
+      } else {
+        const minLen = existing[0].length;
+        if (existing.length < maxPathsPerNode && nextChain.length <= minLen + 1) {
+          const serialized = nextChain.join(">");
+          if (!existing.some((c) => c.join(">") === serialized)) {
+            existing.push(nextChain);
+          }
+        }
+      }
+    }
+  }
+  for (const dep of dependencies) {
+    const chains = pathsByKey.get(dep.key);
+    if (chains && !dep.direct) {
+      dep.introducedBy = chains;
+    } else if (dep.direct) {
+      dep.introducedBy = [[dep.key]];
+    }
+  }
+}
+function parsePackageLock(rawText, fileName = "package-lock.json") {
+  const byteSize = new TextEncoder().encode(rawText).byteLength;
+  if (byteSize > MAX_LOCKFILE_BYTES) {
+    throw new LockfileParseError(
+      "FILE_TOO_LARGE",
+      `File exceeds the 15 MB size limit (${(byteSize / (1024 * 1024)).toFixed(1)} MB).`
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new LockfileParseError(
+      "INVALID_JSON",
+      "Could not parse file as valid JSON. Upload an unmodified package-lock.json file."
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new LockfileParseError("INVALID_STRUCTURE", "Lockfile root must be a JSON object.");
+  }
+  const root = parsed;
+  const lockfileVersion = root.lockfileVersion;
+  if (lockfileVersion !== 2 && lockfileVersion !== 3) {
+    const found = typeof lockfileVersion === "number" || typeof lockfileVersion === "string" ? `version ${String(lockfileVersion)}` : "an unrecognized format";
+    throw new LockfileParseError(
+      "UNSUPPORTED_VERSION",
+      `Unsupported lockfile format (${found}). ${BRAND.name} supports npm package-lock.json versions 2 and 3.`
+    );
+  }
+  const rawPackages = root.packages;
+  if (!rawPackages || typeof rawPackages !== "object" || Array.isArray(rawPackages)) {
+    throw new LockfileParseError(
+      "INVALID_STRUCTURE",
+      'Lockfile is missing the "packages" object required by lockfileVersion 2 and 3.'
+    );
+  }
+  const packageEntries = Object.entries(rawPackages);
+  if (packageEntries.length > MAX_PACKAGE_ENTRIES) {
+    throw new LockfileParseError(
+      "TOO_MANY_DEPENDENCIES",
+      `Lockfile contains ${packageEntries.length.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`
+    );
+  }
+  const rootPkg = rawPackages[""];
+  const projectName = typeof root.name === "string" && root.name.trim() || typeof rootPkg?.name === "string" && rootPkg.name.trim() || fileName.replace(/\.json$/i, "") || "unnamed-project";
+  const projectVersion = typeof root.version === "string" && root.version.trim() || typeof rootPkg?.version === "string" && rootPkg.version.trim() || void 0;
+  const directSpecifiers = collectDirectSpecifiers(rootPkg);
+  const warnings = [];
+  const byKey = /* @__PURE__ */ new Map();
+  const pathToKey = /* @__PURE__ */ new Map();
+  const rawEntryByPath = /* @__PURE__ */ new Map();
+  let skippedInvalidEntries = 0;
+  for (const [pkgPath, rawEntry] of packageEntries) {
+    if (pkgPath === "") continue;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      skippedInvalidEntries++;
+      continue;
+    }
+    const entry = rawEntry;
+    const pathName = extractNameFromPath(pkgPath);
+    const explicitName = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : void 0;
+    if (!pathName && !explicitName && entry.link !== true) {
+      continue;
+    }
+    const actualName = explicitName ?? pathName ?? pkgPath;
+    const version = typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : entry.link === true ? "local" : "";
+    if (!actualName) {
+      skippedInvalidEntries++;
+      continue;
+    }
+    const sourceType = classifySourceType(pkgPath, entry, actualName, version);
+    const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
+    const aliasName = isAlias ? pathName : void 0;
+    const directKey = aliasName ?? actualName;
+    const direct = isDirectPath(pkgPath) && (directSpecifiers.has(directKey) || directSpecifiers.has(actualName));
+    const specifier = direct ? directSpecifiers.get(directKey) ?? directSpecifiers.get(actualName) : void 0;
+    const resolvedVersion = version || "unknown";
+    const key = sourceType === "local" || sourceType === "file" || resolvedVersion === "unknown" ? `${actualName}@${resolvedVersion}#${pkgPath}` : `${actualName}@${resolvedVersion}`;
+    pathToKey.set(pkgPath, key);
+    rawEntryByPath.set(pkgPath, entry);
+    const sanitizedResolved = stripUrlCredentials(entry.resolved);
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.paths.includes(pkgPath)) {
+        existing.paths.push(pkgPath);
+      }
+      if (aliasName && !existing.aliasNames.includes(aliasName)) {
+        existing.aliasNames.push(aliasName);
+      }
+      if (direct) {
+        existing.direct = true;
+        if (specifier && !existing.specifier) {
+          existing.specifier = specifier;
+        }
+      }
+      if (entry.dev !== true) existing.dev = false;
+      if (entry.optional !== true) existing.optional = false;
+      if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
+    } else {
+      byKey.set(key, {
+        key,
+        name: actualName,
+        resolvedVersion,
+        specifier,
+        direct,
+        dev: entry.dev === true,
+        optional: entry.optional === true,
+        peer: entry.peer === true,
+        bundled: entry.bundled === true || entry.inBundle === true,
+        extraneous: entry.extraneous === true,
+        aliasNames: aliasName ? [aliasName] : [],
+        sourceType,
+        resolvedUrl: sanitizedResolved,
+        integrity: typeof entry.integrity === "string" ? entry.integrity : void 0,
+        paths: [pkgPath],
+        introducedBy: [],
+        dependsOnKeys: [],
+        versionCountForPackage: 1,
+        hasInstallScriptInLockfile: entry.hasInstallScript === true,
+        licenseFromLockfile: extractLicenseString(entry.license)
+      });
+    }
+  }
+  if (skippedInvalidEntries > 0) {
+    warnings.push(
+      `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? "entry" : "entries"} in lockfile.`
+    );
+  }
+  const adjacency = /* @__PURE__ */ new Map();
+  const edgeSeen = /* @__PURE__ */ new Set();
+  const dependencyEdges = [];
+  for (const [pkgPath, entry] of rawEntryByPath) {
+    const parentKey = pathToKey.get(pkgPath);
+    if (!parentKey) continue;
+    const declaredChildren = collectDeclaredChildNames(entry);
+    for (const childName of declaredChildren) {
+      const childKey = resolveChildPath(pkgPath, childName, pathToKey);
+      if (!childKey || childKey === parentKey) continue;
+      let set = adjacency.get(parentKey);
+      if (!set) {
+        set = /* @__PURE__ */ new Set();
+        adjacency.set(parentKey, set);
+      }
+      set.add(childKey);
+      const edgeId = `${parentKey}=>${childKey}`;
+      if (!edgeSeen.has(edgeId)) {
+        edgeSeen.add(edgeId);
+        dependencyEdges.push({ from: parentKey, to: childKey });
+      }
+    }
+  }
+  const versionsByName = /* @__PURE__ */ new Map();
+  for (const dep of byKey.values()) {
+    let set = versionsByName.get(dep.name);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      versionsByName.set(dep.name, set);
+    }
+    set.add(dep.resolvedVersion);
+  }
+  const dependencies = Array.from(byKey.values()).map((dep) => ({
+    ...dep,
+    paths: dep.paths.sort(),
+    aliasNames: dep.aliasNames.sort(),
+    dependsOnKeys: Array.from(adjacency.get(dep.key) ?? []).sort(),
+    versionCountForPackage: versionsByName.get(dep.name)?.size ?? 1
+  }));
+  dependencies.sort((a, b) => {
+    if (a.direct !== b.direct) return a.direct ? -1 : 1;
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) return nameCmp;
+    return a.resolvedVersion.localeCompare(b.resolvedVersion);
+  });
+  computeDependencyPaths(dependencies, adjacency);
+  dependencyEdges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+  return {
+    projectName,
+    projectVersion,
+    lockfileVersion,
+    fileName,
+    dependencies,
+    dependencyEdges,
+    warnings
+  };
+}
+
+// packages/core/src/http.ts
+var GLOBAL_ALLOWED_ORIGINS = /* @__PURE__ */ new Set([
+  "https://api.osv.dev",
+  "https://registry.npmjs.org",
+  "https://api.github.com",
+  "https://raw.githubusercontent.com"
+]);
+var HttpError = class extends Error {
+  status;
+  retryAfterMs;
+  constructor(status, message, retryAfterMs) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+};
+function assertAllowedUpstreamUrl(rawUrl, allowedOrigins = GLOBAL_ALLOWED_ORIGINS) {
+  const url = new URL(rawUrl);
+  if (url.protocol !== "https:") {
+    throw new Error(`Blocked non-HTTPS upstream request: ${url.protocol}`);
+  }
+  if (!GLOBAL_ALLOWED_ORIGINS.has(url.origin) || !allowedOrigins.has(url.origin)) {
+    throw new Error(`Blocked request to disallowed origin: ${url.origin}`);
+  }
+  return url;
+}
+function parseRetryAfter(header) {
+  if (!header) return void 0;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(seconds * 1e3, 1e4);
+  }
+  const dateMs = Date.parse(header);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(delta, 1e4);
+  }
+  return void 0;
+}
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function isRetryableStatus(status) {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+async function fetchWithRetry(rawUrl, options = {}) {
+  const url = assertAllowedUpstreamUrl(rawUrl, options.allowedOrigins);
+  const {
+    method = "GET",
+    body,
+    headers,
+    timeoutMs = 12e3,
+    retries = 2,
+    signal,
+    fetchImpl = fetch
+  } = options;
+  let attempt = 0;
+  while (true) {
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchImpl(url.toString(), {
+        method,
+        body,
+        headers,
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      if (!response.ok) {
+        const retryAfterMs = parseRetryAfter(response.headers?.get?.("Retry-After") ?? null);
+        const err = new HttpError(
+          response.status,
+          `Upstream returned HTTP ${response.status}`,
+          retryAfterMs
+        );
+        if (attempt < retries && isRetryableStatus(response.status)) {
+          attempt++;
+          const backoff = retryAfterMs ?? Math.min(400 * Math.pow(2, attempt - 1), 3e3);
+          await sleep(backoff, signal);
+          continue;
+        }
+        throw err;
+      }
+      return response;
+    } catch (error) {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (error instanceof HttpError) {
+        throw error;
+      }
+      if (attempt < retries) {
+        attempt++;
+        const backoff = Math.min(400 * Math.pow(2, attempt - 1), 3e3);
+        await sleep(backoff, signal);
+        continue;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        throw new Error(`Request timed out after ${Math.round(timeoutMs / 1e3)}s`);
+      }
+      throw error;
+    }
+  }
+}
+async function fetchJsonWithRetry(rawUrl, options = {}) {
+  const response = await fetchWithRetry(rawUrl, options);
+  return await response.json();
+}
+async function runWithConcurrency(items, concurrency, worker, signal) {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let cursor = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    while (cursor < items.length) {
+      if (signal?.aborted) return;
+      const idx = cursor++;
+      const item = items[idx];
+      if (item === void 0) return;
+      await worker(item, idx);
+    }
+  });
+  await Promise.all(workers);
+}
+
+// packages/core/src/npmClient.ts
+var NPM_ALLOWED_ORIGINS = /* @__PURE__ */ new Set(["https://registry.npmjs.org"]);
+var NPM_REGISTRY_BASE = "https://registry.npmjs.org/";
+var NPM_CONCURRENCY = 8;
+var NPM_CACHE_TTL_MS = 6 * 60 * 60 * 1e3;
+function extractMaintainers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const names = /* @__PURE__ */ new Set();
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      names.add(item.trim());
+    } else if (item && typeof item === "object") {
+      const name = item.name;
+      if (typeof name === "string" && name.trim()) {
+        names.add(name.trim());
+      }
+    }
+  }
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+}
+function extractPublisher(raw) {
+  if (raw && typeof raw === "object") {
+    const name = raw.name;
+    if (typeof name === "string" && name.trim()) {
+      return name.trim();
+    }
+  }
+  return void 0;
+}
+function extractRepositoryUrl(raw) {
+  if (typeof raw === "string") {
+    return sanitizeExternalUrl(raw);
+  }
+  if (raw && typeof raw === "object") {
+    return sanitizeExternalUrl(raw.url);
+  }
+  return void 0;
+}
+function skipReasonFor(dep, excludedByNamespace) {
+  if (excludedByNamespace) {
+    return "Excluded by namespace privacy filter (not transmitted externally).";
+  }
+  if (dep.sourceType === "private-registry") {
+    return "Non-public registry package excluded from public npm queries by default.";
+  }
+  if (dep.sourceType === "local" || dep.sourceType === "file") {
+    return "Local or workspace package (not queried against public npm registry).";
+  }
+  if (dep.sourceType === "git") {
+    return "Git dependency (not queried against public npm registry).";
+  }
+  return "Package name or version is not a queryable public npm release.";
+}
+async function fetchNpmPackageMetadata(dependencies, options = {}) {
+  const {
+    signal,
+    cache = sharedRequestCache,
+    fetchImpl,
+    excludeNamespaces,
+    now = () => (/* @__PURE__ */ new Date()).toISOString(),
+    onProgress
+  } = options;
+  const results = {};
+  const toFetch = [];
+  const initialSkipped = [];
+  for (const dep of dependencies) {
+    const excludedByNamespace = matchesExcludedNamespace(dep.name, excludeNamespaces);
+    if (excludedByNamespace || dep.sourceType !== "registry" || !isValidNpmPackageName(dep.name) || !isValidPackageVersion(dep.resolvedVersion)) {
+      const meta = {
+        key: dep.key,
+        name: dep.name,
+        version: dep.resolvedVersion,
+        status: "skipped",
+        error: skipReasonFor(dep, excludedByNamespace),
+        maintainers: [],
+        installScripts: {},
+        license: dep.licenseFromLockfile,
+        observedAt: now(),
+        source: "lockfile"
+      };
+      results[dep.key] = meta;
+      initialSkipped.push(meta);
+    } else {
+      toFetch.push(dep);
+    }
+  }
+  toFetch.sort((a, b) => {
+    if (a.direct !== b.direct) return a.direct ? -1 : 1;
+    if (a.dev !== b.dev) return a.dev ? 1 : -1;
+    return a.name.localeCompare(b.name);
+  });
+  const total = toFetch.length;
+  let completed = 0;
+  let pendingBatch = [...initialSkipped];
+  let lastEmit = Date.now();
+  const flushProgress = (force = false) => {
+    if (!onProgress) return;
+    const elapsed = Date.now() - lastEmit;
+    if (force || pendingBatch.length >= 12 || elapsed >= 120) {
+      const toSend = pendingBatch;
+      pendingBatch = [];
+      lastEmit = Date.now();
+      onProgress(completed, total, toSend);
+    }
+  };
+  if (initialSkipped.length > 0) {
+    flushProgress(true);
+  }
+  await runWithConcurrency(
+    toFetch,
+    NPM_CONCURRENCY,
+    async (dep) => {
+      const encodedName = encodeNpmPackageForRegistry(dep.name);
+      const encodedVersion = encodeURIComponent(dep.resolvedVersion);
+      const url = `${NPM_REGISTRY_BASE}${encodedName}/${encodedVersion}`;
+      const cacheKey = `npm:meta:${dep.name}@${dep.resolvedVersion}`;
+      let meta;
+      try {
+        const fetched = await cache.getOrFetch(
+          cacheKey,
+          NPM_CACHE_TTL_MS,
+          async () => {
+            const raw = await fetchJsonWithRetry(url, {
+              method: "GET",
+              timeoutMs: 1e4,
+              retries: 2,
+              signal,
+              fetchImpl,
+              allowedOrigins: NPM_ALLOWED_ORIGINS
+            });
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              throw new Error("Malformed npm registry response");
+            }
+            const deprecated = typeof raw.deprecated === "string" && raw.deprecated.trim() ? raw.deprecated.trim().slice(0, 1e3) : void 0;
+            return {
+              key: dep.key,
+              name: dep.name,
+              version: dep.resolvedVersion,
+              status: "ok",
+              deprecated,
+              maintainers: extractMaintainers(raw.maintainers),
+              publisher: extractPublisher(raw._npmUser),
+              installScripts: extractInstallScripts(raw.scripts),
+              license: extractLicenseString(raw.license) ?? dep.licenseFromLockfile,
+              description: typeof raw.description === "string" ? raw.description.trim().slice(0, 500) : void 0,
+              homepage: sanitizeExternalUrl(raw.homepage),
+              repository: extractRepositoryUrl(raw.repository),
+              observedAt: now(),
+              source: "npm registry"
+            };
+          },
+          (val) => val.status === "ok"
+        );
+        meta = { ...fetched, key: dep.key };
+      } catch (err) {
+        if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+          throw err;
+        }
+        let errorMessage = "Metadata request failed.";
+        if (err instanceof HttpError) {
+          if (err.status === 404) {
+            errorMessage = "Package version not found in public npm registry (may be private or unpublished).";
+          } else if (err.status === 429) {
+            errorMessage = "npm registry rate limit reached.";
+          } else {
+            errorMessage = `npm registry returned HTTP ${err.status}.`;
+          }
+        } else if (err instanceof Error) {
+          errorMessage = err.message;
+        }
+        meta = {
+          key: dep.key,
+          name: dep.name,
+          version: dep.resolvedVersion,
+          status: "unavailable",
+          error: errorMessage,
+          maintainers: [],
+          installScripts: {},
+          license: dep.licenseFromLockfile,
+          observedAt: now(),
+          source: "npm registry"
+        };
+      }
+      results[dep.key] = meta;
+      completed++;
+      pendingBatch.push(meta);
+      flushProgress(false);
+    },
+    signal
+  );
+  flushProgress(true);
+  return results;
+}
+
+// packages/core/src/osvClient.ts
+var OSV_ALLOWED_ORIGINS = /* @__PURE__ */ new Set(["https://api.osv.dev"]);
+var OSV_QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch";
+var OSV_VULN_URL_PREFIX = "https://api.osv.dev/v1/vulns/";
+var OSV_BATCH_SIZE = 500;
+var OSV_DETAIL_CONCURRENCY = 6;
+var OSV_VULN_CACHE_TTL_MS = 60 * 60 * 1e3;
+function isValidOsvId(id) {
+  return /^[A-Za-z0-9._-]{3,128}$/.test(id);
+}
+function extractSeverity(raw) {
+  let cvssScore;
+  let cvssVector;
+  if (Array.isArray(raw.severity)) {
+    for (const item of raw.severity) {
+      if (item && typeof item.score === "string") {
+        const computed = computeCvssV3BaseScore(item.score);
+        if (computed !== void 0 && (cvssScore === void 0 || computed > cvssScore)) {
+          cvssScore = computed;
+          cvssVector = item.score;
+        }
+      }
+    }
+  }
+  const dbSeverity = normalizeSeverityLabel(raw.database_specific?.severity);
+  if (cvssScore !== void 0) {
+    return {
+      severity: severityFromCvssScore(cvssScore),
+      cvssScore,
+      cvssVector
+    };
+  }
+  if (dbSeverity) {
+    return { severity: dbSeverity, cvssScore, cvssVector };
+  }
+  return { severity: "unknown", cvssScore, cvssVector };
+}
+function extractFixedVersions(raw, packageName) {
+  const fixed = /* @__PURE__ */ new Set();
+  if (!Array.isArray(raw.affected)) return [];
+  for (const aff of raw.affected) {
+    if (!aff || typeof aff !== "object") continue;
+    const pkg = aff.package;
+    if (pkg && typeof pkg.name === "string" && pkg.name !== packageName) continue;
+    if (pkg && typeof pkg.ecosystem === "string" && pkg.ecosystem.toLowerCase() !== "npm") continue;
+    if (!Array.isArray(aff.ranges)) continue;
+    for (const range of aff.ranges) {
+      if (!range || !Array.isArray(range.events)) continue;
+      for (const evt of range.events) {
+        if (evt && typeof evt.fixed === "string" && evt.fixed.trim()) {
+          fixed.add(evt.fixed.trim());
+        }
+      }
+    }
+  }
+  return Array.from(fixed).sort();
+}
+function extractReferences(raw) {
+  if (!Array.isArray(raw.references)) return [];
+  const refs = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const ref of raw.references) {
+    if (!ref || typeof ref !== "object") continue;
+    const url = sanitizeExternalUrl(ref.url);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    refs.push({
+      type: typeof ref.type === "string" ? ref.type : void 0,
+      url
+    });
+    if (refs.length >= 8) break;
+  }
+  return refs;
+}
+async function queryOsvVulnerabilities(dependencies, options = {}) {
+  const {
+    signal,
+    cache = sharedRequestCache,
+    fetchImpl,
+    excludeNamespaces,
+    now = () => (/* @__PURE__ */ new Date()).toISOString()
+  } = options;
+  const queryable = dependencies.filter(
+    (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludeNamespaces) && isValidNpmPackageName(d.name) && isValidPackageVersion(d.resolvedVersion)
+  );
+  if (queryable.length === 0) {
+    return {
+      findings: [],
+      status: "ok",
+      withdrawnFiltered: 0,
+      warnings: []
+    };
+  }
+  const warnings = [];
+  const hitsByPackageKey = /* @__PURE__ */ new Map();
+  const allVulnIds = /* @__PURE__ */ new Set();
+  let failedBatches = 0;
+  let totalBatches = 0;
+  for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const slice = queryable.slice(i, i + OSV_BATCH_SIZE);
+    let pending = slice.map((dep) => ({
+      dep
+    }));
+    let pageGuard = 0;
+    while (pending.length > 0 && pageGuard < 5) {
+      pageGuard++;
+      totalBatches++;
+      const queries = pending.map(({ dep, pageToken }) => {
+        const q = {
+          package: { name: dep.name, ecosystem: "npm" },
+          version: dep.resolvedVersion
+        };
+        if (pageToken) q.page_token = pageToken;
+        return q;
+      });
+      try {
+        const response = await fetchJsonWithRetry(OSV_QUERYBATCH_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ queries }),
+          timeoutMs: 15e3,
+          retries: 2,
+          signal,
+          fetchImpl,
+          allowedOrigins: OSV_ALLOWED_ORIGINS
+        });
+        const results = Array.isArray(response?.results) ? response.results : [];
+        const nextPending = [];
+        for (let idx = 0; idx < pending.length; idx++) {
+          const item = pending[idx];
+          const res = results[idx];
+          if (!item || !res) continue;
+          if (Array.isArray(res.vulns)) {
+            for (const v of res.vulns) {
+              if (v && typeof v.id === "string" && isValidOsvId(v.id)) {
+                allVulnIds.add(v.id);
+                let bucket = hitsByPackageKey.get(item.dep.key);
+                if (!bucket) {
+                  bucket = { dep: item.dep, vulnIds: /* @__PURE__ */ new Set() };
+                  hitsByPackageKey.set(item.dep.key, bucket);
+                }
+                bucket.vulnIds.add(v.id);
+              }
+            }
+          }
+          if (typeof res.next_page_token === "string" && res.next_page_token.trim()) {
+            nextPending.push({ dep: item.dep, pageToken: res.next_page_token });
+          }
+        }
+        pending = nextPending;
+      } catch (err) {
+        if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+          throw err;
+        }
+        failedBatches++;
+        warnings.push(
+          `OSV vulnerability batch query failed (${err instanceof Error ? err.message : "network error"}).`
+        );
+        break;
+      }
+    }
+  }
+  if (failedBatches > 0 && failedBatches === totalBatches) {
+    return {
+      findings: [],
+      status: "unavailable",
+      withdrawnFiltered: 0,
+      warnings
+    };
+  }
+  const detailById = /* @__PURE__ */ new Map();
+  let failedDetailCount = 0;
+  await runWithConcurrency(
+    Array.from(allVulnIds),
+    OSV_DETAIL_CONCURRENCY,
+    async (vulnId) => {
+      try {
+        const detail = await cache.getOrFetch(
+          `osv:vuln:${vulnId}`,
+          OSV_VULN_CACHE_TTL_MS,
+          () => fetchJsonWithRetry(
+            `${OSV_VULN_URL_PREFIX}${encodeURIComponent(vulnId)}`,
+            {
+              method: "GET",
+              timeoutMs: 12e3,
+              retries: 2,
+              signal,
+              fetchImpl,
+              allowedOrigins: OSV_ALLOWED_ORIGINS
+            }
+          ),
+          (val) => Boolean(val && typeof val.id === "string")
+        );
+        detailById.set(vulnId, detail);
+      } catch (err) {
+        if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+          throw err;
+        }
+        failedDetailCount++;
+      }
+    },
+    signal
+  );
+  if (failedDetailCount > 0) {
+    warnings.push(
+      `Could not fetch full details for ${failedDetailCount} OSV ${failedDetailCount === 1 ? "advisory" : "advisories"}.`
+    );
+  }
+  const observedAt = now();
+  const findings = [];
+  const withdrawnSeen = /* @__PURE__ */ new Set();
+  for (const { dep, vulnIds } of hitsByPackageKey.values()) {
+    for (const id of vulnIds) {
+      const raw = detailById.get(id);
+      if (raw && typeof raw.withdrawn === "string" && raw.withdrawn.trim().length > 0) {
+        withdrawnSeen.add(id);
+        continue;
+      }
+      if (!raw) {
+        findings.push({
+          id,
+          aliases: [],
+          packageKey: dep.key,
+          packageName: dep.name,
+          packageVersion: dep.resolvedVersion,
+          summary: `Advisory ${id} matched ${dep.name}@${dep.resolvedVersion} (details unavailable)`,
+          details: "OSV matched this package version, but full advisory details could not be retrieved.",
+          severity: "unknown",
+          fixedVersions: [],
+          references: [
+            { type: "ADVISORY", url: `https://osv.dev/vulnerability/${encodeURIComponent(id)}` }
+          ],
+          observedAt,
+          source: "OSV",
+          evidence: `OSV querybatch matched npm package ${dep.name} at resolved version ${dep.resolvedVersion}.`
+        });
+        continue;
+      }
+      const { severity, cvssScore, cvssVector } = extractSeverity(raw);
+      const aliases = Array.isArray(raw.aliases) ? raw.aliases.filter((a) => typeof a === "string" && a.trim().length > 0) : [];
+      const fixedVersions = extractFixedVersions(raw, dep.name);
+      const references = extractReferences(raw);
+      if (!references.some((r) => r.url.includes("osv.dev"))) {
+        references.unshift({
+          type: "ADVISORY",
+          url: `https://osv.dev/vulnerability/${encodeURIComponent(id)}`
+        });
+      }
+      const summary = typeof raw.summary === "string" && raw.summary.trim() ? raw.summary.trim() : `Security advisory ${id}`;
+      const details = typeof raw.details === "string" && raw.details.trim() ? raw.details.trim().slice(0, 4e3) : summary;
+      const evidenceParts = [
+        `Matched exact resolved version ${dep.name}@${dep.resolvedVersion} in OSV (${id}${aliases.length ? `, ${aliases.join(", ")}` : ""}).`
+      ];
+      if (fixedVersions.length > 0) {
+        evidenceParts.push(`Fixed in: ${fixedVersions.join(", ")}.`);
+      }
+      findings.push({
+        id,
+        aliases,
+        packageKey: dep.key,
+        packageName: dep.name,
+        packageVersion: dep.resolvedVersion,
+        summary,
+        details,
+        severity,
+        cvssScore,
+        cvssVector,
+        fixedVersions,
+        references,
+        published: typeof raw.published === "string" ? raw.published : void 0,
+        modified: typeof raw.modified === "string" ? raw.modified : void 0,
+        observedAt,
+        source: "OSV",
+        evidence: evidenceParts.join(" ")
+      });
+    }
+  }
+  findings.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const pkgCmp = a.packageName.localeCompare(b.packageName);
+    if (pkgCmp !== 0) return pkgCmp;
+    return a.id.localeCompare(b.id);
+  });
+  const status = failedBatches > 0 || failedDetailCount > 0 ? "partial" : "ok";
+  return {
+    findings,
+    status,
+    withdrawnFiltered: withdrawnSeen.size,
+    warnings
+  };
+}
+
+// packages/core/src/scanner.ts
+function createScanId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `scan-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+async function parseLockfileOffThread(rawText, fileName) {
+  if (typeof Worker !== "undefined" && rawText.length > 131072) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const worker = new Worker(new URL("./lockfileWorker.ts", import.meta.url), {
+          type: "module"
+        });
+        worker.onmessage = (event) => {
+          worker.terminate();
+          const data = event.data;
+          if (data.ok) {
+            resolve(data.result);
+          } else if (data.code) {
+            reject(
+              new LockfileParseError(
+                data.code,
+                data.message
+              )
+            );
+          } else {
+            reject(new Error(data.message));
+          }
+        };
+        worker.onerror = () => {
+          worker.terminate();
+          try {
+            resolve(parsePackageLock(rawText, fileName));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        worker.postMessage({ rawText, fileName });
+      });
+    } catch (err) {
+      if (err instanceof LockfileParseError) throw err;
+    }
+  }
+  return parsePackageLock(rawText, fileName);
+}
+async function runLockfileScan(rawText, fileName, options = {}) {
+  const {
+    signal,
+    cache = sharedRequestCache,
+    fetchImpl,
+    localOnly = false,
+    sourceLabel,
+    onUpdate,
+    now = () => (/* @__PURE__ */ new Date()).toISOString()
+  } = options;
+  const excludedNamespaces = normalizeExcludedNamespaces(options.excludeNamespaces);
+  const parsed = await parseLockfileOffThread(rawText, fileName);
+  const createdAt = now();
+  const id = createScanId();
+  const state = {
+    metadataByKey: {},
+    vulnerabilities: [],
+    vulnerabilityQueryStatus: localOnly ? "skipped" : "pending",
+    withdrawnAdvisoriesFiltered: 0
+  };
+  const warnings = [...parsed.warnings];
+  const queryableCount = localOnly ? 0 : parsed.dependencies.filter(
+    (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludedNamespaces)
+  ).length;
+  let osvDone = localOnly;
+  let metadataCompleted = 0;
+  const buildSnapshot = (status, completedAt) => ({
+    id,
+    projectName: parsed.projectName,
+    projectVersion: parsed.projectVersion,
+    lockfileVersion: parsed.lockfileVersion,
+    fileName: parsed.fileName,
+    sourceLabel,
+    localOnly,
+    excludedNamespaces: excludedNamespaces.length > 0 ? excludedNamespaces : void 0,
+    createdAt,
+    completedAt,
+    status,
+    dependencies: parsed.dependencies,
+    dependencyEdges: parsed.dependencyEdges,
+    metadataByKey: state.metadataByKey,
+    vulnerabilities: state.vulnerabilities,
+    vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
+    withdrawnAdvisoriesFiltered: state.withdrawnAdvisoriesFiltered,
+    warnings: Array.from(new Set(warnings)),
+    stats: computeScanStats(
+      parsed.dependencies,
+      state.metadataByKey,
+      state.vulnerabilities,
+      state.withdrawnAdvisoriesFiltered
+    )
+  });
+  if (localOnly) {
+    const observedAt = now();
+    for (const dep of parsed.dependencies) {
+      state.metadataByKey[dep.key] = {
+        key: dep.key,
+        name: dep.name,
+        version: dep.resolvedVersion,
+        status: "skipped",
+        error: "Local-only inventory mode enabled. No external requests were made.",
+        maintainers: [],
+        installScripts: {},
+        license: dep.licenseFromLockfile,
+        observedAt,
+        source: "lockfile"
+      };
+    }
+    const localSnapshot = buildSnapshot("complete", observedAt);
+    onUpdate?.(localSnapshot, {
+      phase: "complete",
+      osvDone: true,
+      metadataCompleted: 0,
+      metadataTotal: 0
+    });
+    return localSnapshot;
+  }
+  onUpdate?.(buildSnapshot("scanning"), {
+    phase: "scanning",
+    osvDone: false,
+    metadataCompleted: 0,
+    metadataTotal: queryableCount
+  });
+  if (signal?.aborted) {
+    const cancelled = buildSnapshot("cancelled", now());
+    onUpdate?.(cancelled, {
+      phase: "cancelled",
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount
+    });
+    return cancelled;
+  }
+  const osvPromise = queryOsvVulnerabilities(parsed.dependencies, {
+    signal,
+    cache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now
+  }).then((res) => {
+    state.vulnerabilities = res.findings;
+    state.vulnerabilityQueryStatus = res.status;
+    state.withdrawnAdvisoriesFiltered = res.withdrawnFiltered;
+    warnings.push(...res.warnings);
+    osvDone = true;
+    onUpdate?.(buildSnapshot("scanning"), {
+      phase: "scanning",
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount
+    });
+  }).catch((err) => {
+    if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+      return;
+    }
+    state.vulnerabilityQueryStatus = "unavailable";
+    warnings.push(
+      `OSV vulnerability lookup failed (${err instanceof Error ? err.message : "network error"}).`
+    );
+    osvDone = true;
+    onUpdate?.(buildSnapshot("scanning"), {
+      phase: "scanning",
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount
+    });
+  });
+  const npmPromise = fetchNpmPackageMetadata(parsed.dependencies, {
+    signal,
+    cache,
+    fetchImpl,
+    excludeNamespaces: excludedNamespaces,
+    now,
+    onProgress: (completed, total, batch) => {
+      if (batch.length > 0) {
+        const next = { ...state.metadataByKey };
+        for (const item of batch) {
+          next[item.key] = item;
+        }
+        state.metadataByKey = next;
+      }
+      metadataCompleted = completed;
+      onUpdate?.(buildSnapshot("scanning"), {
+        phase: "scanning",
+        osvDone,
+        metadataCompleted,
+        metadataTotal: total
+      });
+    }
+  }).catch((err) => {
+    if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
+      return;
+    }
+    warnings.push(
+      `npm registry metadata lookup interrupted (${err instanceof Error ? err.message : "network error"}).`
+    );
+  });
+  await Promise.all([osvPromise, npmPromise]);
+  if (signal?.aborted) {
+    const cancelledSnapshot = buildSnapshot("cancelled", now());
+    onUpdate?.(cancelledSnapshot, {
+      phase: "cancelled",
+      osvDone,
+      metadataCompleted,
+      metadataTotal: queryableCount
+    });
+    return cancelledSnapshot;
+  }
+  const finalStats = computeScanStats(
+    parsed.dependencies,
+    state.metadataByKey,
+    state.vulnerabilities,
+    state.withdrawnAdvisoriesFiltered
+  );
+  if (finalStats.metadataUnavailable > 0) {
+    warnings.push(
+      `Metadata unavailable for ${finalStats.metadataUnavailable} registry ${finalStats.metadataUnavailable === 1 ? "package" : "packages"}.`
+    );
+  }
+  const isPartial = state.vulnerabilityQueryStatus !== "ok" || finalStats.metadataUnavailable > 0;
+  const finalStatus = isPartial ? "partial" : "complete";
+  const finalSnapshot = buildSnapshot(finalStatus, now());
+  onUpdate?.(finalSnapshot, {
+    phase: "complete",
+    osvDone: true,
+    metadataCompleted: queryableCount,
+    metadataTotal: queryableCount
+  });
+  return finalSnapshot;
+}
+
+// action/src/index.ts
+var SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]{1,220}$/;
+var SAFE_GIT_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+function getInput(env, name, fallback = "") {
+  const key = `INPUT_${name.toUpperCase()}`;
+  const underscoreKey = `INPUT_${name.replace(/-/g, "_").toUpperCase()}`;
+  const raw = env[key] ?? env[underscoreKey];
+  return raw !== void 0 ? raw.trim() : fallback;
+}
+function getBoolInput(env, name, fallback = false) {
+  const val = getInput(env, name, fallback ? "true" : "false").toLowerCase();
+  return val === "true" || val === "1" || val === "yes";
+}
+function validateSafeRelativePath(relPath) {
+  const cleaned = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!cleaned || cleaned.startsWith("-") || cleaned.includes("..") || !SAFE_REL_PATH_RE.test(cleaned)) {
+    throw new Error(`Unsafe or invalid lockfile path: "${relPath}"`);
+  }
+  return cleaned;
+}
+function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
+  if (!SAFE_GIT_REF_RE.test(baseRef) || baseRef.startsWith("-") || baseRef.includes("..")) {
+    return null;
+  }
+  const candidates = [`origin/${baseRef}:${lockfileRelPath}`, `${baseRef}:${lockfileRelPath}`];
+  for (const spec of candidates) {
+    try {
+      return execFileSync("git", ["show", spec], {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: 20 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+    } catch {
+    }
+  }
+  return null;
+}
+async function appendOutput(filePath, key, value) {
+  if (!filePath) return;
+  await fs.appendFile(filePath, `${key}=${value}
+`, "utf8");
+}
+async function runGitHubAction(options) {
+  const env = options?.env ?? process.env;
+  const cwd = options?.cwd ?? process.cwd();
+  const log = options?.log ?? ((m) => process.stdout.write(`${m}
+`));
+  const lockfileInput = getInput(env, "lockfile", "package-lock.json");
+  const failOnRaw = getInput(env, "fail-on", "none").toLowerCase();
+  const failOnNewRaw = getInput(env, "fail-on-new", "none").toLowerCase();
+  const prodOnly = getBoolInput(env, "prod-only", false);
+  const localOnly = getBoolInput(env, "local-only", false);
+  const allowPartial = getBoolInput(env, "allow-partial", false);
+  const compareBase = getBoolInput(env, "compare-base", true);
+  const writeSummary = getBoolInput(env, "write-summary", true);
+  const generateSarif = getBoolInput(env, "generate-sarif", false);
+  const excludeScopes = normalizeExcludedNamespaces(getInput(env, "exclude-scopes", ""));
+  if (!isValidFailThreshold(failOnRaw)) {
+    log(`::error::Invalid fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.`);
+    return 2;
+  }
+  if (!isValidFailThreshold(failOnNewRaw)) {
+    log(`::error::Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
+    return 2;
+  }
+  let relLockfile;
+  try {
+    relLockfile = validateSafeRelativePath(lockfileInput);
+  } catch (err) {
+    log(`::error::${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
+  const resolvedLockfile = path.resolve(cwd, relLockfile);
+  const workspaceRoot = path.resolve(cwd);
+  if (!resolvedLockfile.startsWith(workspaceRoot + path.sep) && resolvedLockfile !== workspaceRoot) {
+    log("::error::Lockfile path escapes repository workspace.");
+    return 2;
+  }
+  let rawLockfile;
+  try {
+    rawLockfile = await fs.readFile(resolvedLockfile, "utf8");
+  } catch {
+    log(`::error::Could not read lockfile at "${relLockfile}".`);
+    return 2;
+  }
+  const outDir = path.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
+  await fs.mkdir(outDir, { recursive: true });
+  const jsonPath = getInput(env, "json-output", path.join(outDir, "orvian-report.json"));
+  const mdPath = getInput(env, "markdown-output", path.join(outDir, "orvian-summary.md"));
+  const sarifPath = getInput(env, "sarif-output", path.join(outDir, "orvian-report.sarif.json"));
+  const cache = new RequestCache({ persistence: null });
+  const current = await runLockfileScan(rawLockfile, path.basename(relLockfile), {
+    cache,
+    fetchImpl: options?.fetchImpl,
+    localOnly,
+    excludeNamespaces: excludeScopes
+  });
+  let diff = null;
+  const baseRef = env.GITHUB_BASE_REF?.trim();
+  const eventName = env.GITHUB_EVENT_NAME?.trim();
+  if (compareBase && eventName === "pull_request" && baseRef) {
+    const baseRaw = readGitBaseLockfile(baseRef, relLockfile, cwd);
+    if (baseRaw) {
+      const baseline = await runLockfileScan(baseRaw, path.basename(relLockfile), {
+        cache,
+        fetchImpl: options?.fetchImpl,
+        localOnly,
+        excludeNamespaces: excludeScopes
+      });
+      diff = compareSnapshots(baseline, current);
+    } else {
+      log(
+        `::notice::Base lockfile "${relLockfile}" could not be read from "${baseRef}". Running standalone scan (ensure actions/checkout uses fetch-depth: 0 for PR diffs).`
+      );
+    }
+  }
+  const jsonContent = exportSnapshotToJson(current, diff);
+  const mdContent = exportSnapshotToMarkdown(current, diff);
+  await fs.mkdir(path.dirname(path.resolve(cwd, jsonPath)), { recursive: true });
+  await fs.mkdir(path.dirname(path.resolve(cwd, mdPath)), { recursive: true });
+  await fs.writeFile(path.resolve(cwd, jsonPath), jsonContent, "utf8");
+  await fs.writeFile(path.resolve(cwd, mdPath), mdContent, "utf8");
+  let writtenSarif = "";
+  if (generateSarif) {
+    const sarifContent = exportSnapshotToSarif(current);
+    const resolvedSarif = path.resolve(cwd, sarifPath);
+    await fs.mkdir(path.dirname(resolvedSarif), { recursive: true });
+    await fs.writeFile(resolvedSarif, sarifContent, "utf8");
+    writtenSarif = resolvedSarif;
+  }
+  if (writeSummary && env.GITHUB_STEP_SUMMARY) {
+    await fs.appendFile(env.GITHUB_STEP_SUMMARY, `${mdContent}
+`, "utf8");
+  }
+  const ghOutput = env.GITHUB_OUTPUT;
+  await appendOutput(ghOutput, "json-report", path.resolve(cwd, jsonPath));
+  await appendOutput(ghOutput, "markdown-report", path.resolve(cwd, mdPath));
+  await appendOutput(ghOutput, "sarif-report", writtenSarif);
+  await appendOutput(ghOutput, "vulnerability-count", String(current.stats.totalVulnerabilities));
+  await appendOutput(ghOutput, "new-advisory-count", String(diff?.summary.newAdvisories ?? 0));
+  await appendOutput(ghOutput, "scan-status", current.status);
+  log(
+    `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
+  );
+  if (current.status === "partial" && !allowPartial) {
+    log(
+      "::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
+    );
+    return 2;
+  }
+  const totalBreaches = countThresholdBreaches(current, failOnRaw, prodOnly);
+  if (totalBreaches > 0) {
+    log(
+      `::error::Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`
+    );
+    return 1;
+  }
+  if (diff) {
+    const newBreaches = countNewAdvisoryThresholdBreaches(diff, current, failOnNewRaw, prodOnly);
+    if (newBreaches > 0) {
+      log(
+        `::error::Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`
+      );
+      return 1;
+    }
+  }
+  return 0;
+}
+var isMain = typeof process !== "undefined" && process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isMain) {
+  runGitHubAction().then((code) => {
+    process.exitCode = code;
+  });
+}
+export {
+  runGitHubAction
+};

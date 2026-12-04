@@ -1,0 +1,472 @@
+import { BRAND } from './brand';
+import {
+  extractLicenseString,
+  isPublicNpmRegistryUrl,
+  isValidNpmPackageName,
+  isValidPackageVersion,
+  stripUrlCredentials,
+} from './security';
+import type { DependencyEdge, DependencyRecord, DependencySourceType } from './types';
+
+export const MAX_LOCKFILE_BYTES = 15 * 1024 * 1024; // 15 MB
+export const MAX_PACKAGE_ENTRIES = 15_000;
+
+export type LockfileErrorCode =
+  | 'FILE_TOO_LARGE'
+  | 'INVALID_JSON'
+  | 'UNSUPPORTED_VERSION'
+  | 'INVALID_STRUCTURE'
+  | 'TOO_MANY_DEPENDENCIES';
+
+export class LockfileParseError extends Error {
+  readonly code: LockfileErrorCode;
+
+  constructor(code: LockfileErrorCode, message: string) {
+    super(message);
+    this.name = 'LockfileParseError';
+    this.code = code;
+  }
+}
+
+export interface ParsedLockfile {
+  projectName: string;
+  projectVersion?: string;
+  lockfileVersion: 2 | 3;
+  fileName: string;
+  dependencies: DependencyRecord[];
+  dependencyEdges: DependencyEdge[];
+  warnings: string[];
+}
+
+interface RawLockfilePackage {
+  name?: unknown;
+  version?: unknown;
+  resolved?: unknown;
+  integrity?: unknown;
+  dev?: unknown;
+  optional?: unknown;
+  peer?: unknown;
+  bundled?: unknown;
+  inBundle?: unknown;
+  extraneous?: unknown;
+  link?: unknown;
+  hasInstallScript?: unknown;
+  license?: unknown;
+  dependencies?: unknown;
+  devDependencies?: unknown;
+  optionalDependencies?: unknown;
+  peerDependencies?: unknown;
+}
+
+function extractNameFromPath(pkgPath: string): string | undefined {
+  const marker = 'node_modules/';
+  const idx = pkgPath.lastIndexOf(marker);
+  if (idx === -1) return undefined;
+  const tail = pkgPath.slice(idx + marker.length);
+  if (!tail) return undefined;
+  return tail;
+}
+
+function isDirectPath(pkgPath: string): boolean {
+  if (!pkgPath.startsWith('node_modules/')) return false;
+  const rest = pkgPath.slice('node_modules/'.length);
+  if (rest.startsWith('@')) {
+    const parts = rest.split('/');
+    return parts.length === 2 && Boolean(parts[0]) && Boolean(parts[1]);
+  }
+  return !rest.includes('/');
+}
+
+function classifySourceType(
+  pkgPath: string,
+  entry: RawLockfilePackage,
+  name: string,
+  version: string,
+): DependencySourceType {
+  if (entry.link === true) return 'local';
+  if (!pkgPath.includes('node_modules/')) return 'local';
+
+  const resolved = typeof entry.resolved === 'string' ? entry.resolved.trim() : '';
+  if (resolved) {
+    if (resolved.startsWith('file:')) return 'file';
+    if (
+      resolved.startsWith('git+') ||
+      resolved.startsWith('git://') ||
+      resolved.startsWith('github:') ||
+      resolved.startsWith('ssh://') ||
+      resolved.endsWith('.git')
+    ) {
+      return 'git';
+    }
+    if (resolved.startsWith('https://') || resolved.startsWith('http://')) {
+      return isPublicNpmRegistryUrl(resolved) ? 'registry' : 'private-registry';
+    }
+  }
+
+  if (isValidNpmPackageName(name) && isValidPackageVersion(version)) {
+    return 'registry';
+  }
+  return 'unknown';
+}
+
+function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!rootEntry) return map;
+
+  const sections = [
+    rootEntry.dependencies,
+    rootEntry.devDependencies,
+    rootEntry.optionalDependencies,
+    rootEntry.peerDependencies,
+  ];
+
+  for (const section of sections) {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+    for (const [depName, spec] of Object.entries(section as Record<string, unknown>)) {
+      if (typeof spec === 'string' && !map.has(depName)) {
+        map.set(depName, spec);
+      }
+    }
+  }
+  return map;
+}
+
+function collectDeclaredChildNames(entry: RawLockfilePackage): string[] {
+  const names = new Set<string>();
+  const sections = [entry.dependencies, entry.optionalDependencies, entry.peerDependencies];
+  for (const section of sections) {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+    for (const key of Object.keys(section as Record<string, unknown>)) {
+      if (key) names.add(key);
+    }
+  }
+  return Array.from(names);
+}
+
+/**
+ * Resolves a child package name from an ancestor lockfile path using npm's node_modules
+ * upward resolution rules (nested node_modules first, walking up to top-level node_modules).
+ */
+function resolveChildPath(
+  parentPath: string,
+  childName: string,
+  pathToKey: ReadonlyMap<string, string>,
+): string | undefined {
+  let cursor = parentPath;
+  while (true) {
+    const candidate = cursor ? `${cursor}/node_modules/${childName}` : `node_modules/${childName}`;
+    const resolvedKey = pathToKey.get(candidate);
+    if (resolvedKey) return resolvedKey;
+
+    if (!cursor) return undefined;
+    const idx = cursor.lastIndexOf('/node_modules/');
+    if (idx === -1) {
+      cursor = '';
+    } else {
+      cursor = cursor.slice(0, idx);
+    }
+  }
+}
+
+/**
+ * Computes shortest deterministic dependency chains from direct dependencies to each
+ * transitive dependency using breadth-first traversal.
+ */
+function computeDependencyPaths(
+  dependencies: DependencyRecord[],
+  adjacency: ReadonlyMap<string, Set<string>>,
+): void {
+  const maxDepth = 10;
+  const maxPathsPerNode = 3;
+
+  const pathsByKey = new Map<string, string[][]>();
+  const queue: Array<{ key: string; chain: string[] }> = [];
+
+  for (const dep of dependencies) {
+    if (dep.direct) {
+      pathsByKey.set(dep.key, [[dep.key]]);
+      queue.push({ key: dep.key, chain: [dep.key] });
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++]!;
+    if (current.chain.length >= maxDepth) continue;
+
+    const children = adjacency.get(current.key);
+    if (!children) continue;
+
+    for (const childKey of children) {
+      if (current.chain.includes(childKey)) continue; // Avoid cycles
+      const nextChain = [...current.chain, childKey];
+      const existing = pathsByKey.get(childKey);
+
+      if (!existing) {
+        pathsByKey.set(childKey, [nextChain]);
+        queue.push({ key: childKey, chain: nextChain });
+      } else {
+        const minLen = existing[0]!.length;
+        if (existing.length < maxPathsPerNode && nextChain.length <= minLen + 1) {
+          const serialized = nextChain.join('>');
+          if (!existing.some((c) => c.join('>') === serialized)) {
+            existing.push(nextChain);
+          }
+        }
+      }
+    }
+  }
+
+  for (const dep of dependencies) {
+    const chains = pathsByKey.get(dep.key);
+    if (chains && !dep.direct) {
+      dep.introducedBy = chains;
+    } else if (dep.direct) {
+      dep.introducedBy = [[dep.key]];
+    }
+  }
+}
+
+export function parsePackageLock(rawText: string, fileName = 'package-lock.json'): ParsedLockfile {
+  const byteSize = new TextEncoder().encode(rawText).byteLength;
+  if (byteSize > MAX_LOCKFILE_BYTES) {
+    throw new LockfileParseError(
+      'FILE_TOO_LARGE',
+      `File exceeds the 15 MB size limit (${(byteSize / (1024 * 1024)).toFixed(1)} MB).`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new LockfileParseError(
+      'INVALID_JSON',
+      'Could not parse file as valid JSON. Upload an unmodified package-lock.json file.',
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new LockfileParseError('INVALID_STRUCTURE', 'Lockfile root must be a JSON object.');
+  }
+
+  const root = parsed as Record<string, unknown>;
+  const lockfileVersion = root.lockfileVersion;
+
+  if (lockfileVersion !== 2 && lockfileVersion !== 3) {
+    const found =
+      typeof lockfileVersion === 'number' || typeof lockfileVersion === 'string'
+        ? `version ${String(lockfileVersion)}`
+        : 'an unrecognized format';
+    throw new LockfileParseError(
+      'UNSUPPORTED_VERSION',
+      `Unsupported lockfile format (${found}). ${BRAND.name} supports npm package-lock.json versions 2 and 3.`,
+    );
+  }
+
+  const rawPackages = root.packages;
+  if (!rawPackages || typeof rawPackages !== 'object' || Array.isArray(rawPackages)) {
+    throw new LockfileParseError(
+      'INVALID_STRUCTURE',
+      'Lockfile is missing the "packages" object required by lockfileVersion 2 and 3.',
+    );
+  }
+
+  const packageEntries = Object.entries(rawPackages as Record<string, unknown>);
+  if (packageEntries.length > MAX_PACKAGE_ENTRIES) {
+    throw new LockfileParseError(
+      'TOO_MANY_DEPENDENCIES',
+      `Lockfile contains ${packageEntries.length.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`,
+    );
+  }
+
+  const rootPkg = (rawPackages as Record<string, unknown>)[''] as RawLockfilePackage | undefined;
+  const projectName =
+    (typeof root.name === 'string' && root.name.trim()) ||
+    (typeof rootPkg?.name === 'string' && rootPkg.name.trim()) ||
+    fileName.replace(/\.json$/i, '') ||
+    'unnamed-project';
+  const projectVersion =
+    (typeof root.version === 'string' && root.version.trim()) ||
+    (typeof rootPkg?.version === 'string' && rootPkg.version.trim()) ||
+    undefined;
+
+  const directSpecifiers = collectDirectSpecifiers(rootPkg);
+  const warnings: string[] = [];
+
+  const byKey = new Map<string, DependencyRecord>();
+  const pathToKey = new Map<string, string>();
+  const rawEntryByPath = new Map<string, RawLockfilePackage>();
+  let skippedInvalidEntries = 0;
+
+  for (const [pkgPath, rawEntry] of packageEntries) {
+    if (pkgPath === '') continue;
+
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      skippedInvalidEntries++;
+      continue;
+    }
+
+    const entry = rawEntry as RawLockfilePackage;
+    const pathName = extractNameFromPath(pkgPath);
+    const explicitName =
+      typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+
+    if (!pathName && !explicitName && entry.link !== true) {
+      continue;
+    }
+
+    const actualName = explicitName ?? pathName ?? pkgPath;
+    const version =
+      typeof entry.version === 'string' && entry.version.trim()
+        ? entry.version.trim()
+        : entry.link === true
+          ? 'local'
+          : '';
+
+    if (!actualName) {
+      skippedInvalidEntries++;
+      continue;
+    }
+
+    const sourceType = classifySourceType(pkgPath, entry, actualName, version);
+    const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
+    const aliasName = isAlias ? pathName : undefined;
+
+    const directKey = aliasName ?? actualName;
+    const direct =
+      isDirectPath(pkgPath) &&
+      (directSpecifiers.has(directKey) || directSpecifiers.has(actualName));
+    const specifier = direct
+      ? (directSpecifiers.get(directKey) ?? directSpecifiers.get(actualName))
+      : undefined;
+
+    const resolvedVersion = version || 'unknown';
+    const key =
+      sourceType === 'local' || sourceType === 'file' || resolvedVersion === 'unknown'
+        ? `${actualName}@${resolvedVersion}#${pkgPath}`
+        : `${actualName}@${resolvedVersion}`;
+
+    pathToKey.set(pkgPath, key);
+    rawEntryByPath.set(pkgPath, entry);
+
+    const sanitizedResolved = stripUrlCredentials(entry.resolved);
+
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.paths.includes(pkgPath)) {
+        existing.paths.push(pkgPath);
+      }
+      if (aliasName && !existing.aliasNames.includes(aliasName)) {
+        existing.aliasNames.push(aliasName);
+      }
+      if (direct) {
+        existing.direct = true;
+        if (specifier && !existing.specifier) {
+          existing.specifier = specifier;
+        }
+      }
+      if (entry.dev !== true) existing.dev = false;
+      if (entry.optional !== true) existing.optional = false;
+      if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
+    } else {
+      byKey.set(key, {
+        key,
+        name: actualName,
+        resolvedVersion,
+        specifier,
+        direct,
+        dev: entry.dev === true,
+        optional: entry.optional === true,
+        peer: entry.peer === true,
+        bundled: entry.bundled === true || entry.inBundle === true,
+        extraneous: entry.extraneous === true,
+        aliasNames: aliasName ? [aliasName] : [],
+        sourceType,
+        resolvedUrl: sanitizedResolved,
+        integrity: typeof entry.integrity === 'string' ? entry.integrity : undefined,
+        paths: [pkgPath],
+        introducedBy: [],
+        dependsOnKeys: [],
+        versionCountForPackage: 1,
+        hasInstallScriptInLockfile: entry.hasInstallScript === true,
+        licenseFromLockfile: extractLicenseString(entry.license),
+      });
+    }
+  }
+
+  if (skippedInvalidEntries > 0) {
+    warnings.push(
+      `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? 'entry' : 'entries'} in lockfile.`,
+    );
+  }
+
+  // Derive directed dependency edges from each package's declared dependencies
+  const adjacency = new Map<string, Set<string>>();
+  const edgeSeen = new Set<string>();
+  const dependencyEdges: DependencyEdge[] = [];
+
+  for (const [pkgPath, entry] of rawEntryByPath) {
+    const parentKey = pathToKey.get(pkgPath);
+    if (!parentKey) continue;
+
+    const declaredChildren = collectDeclaredChildNames(entry);
+    for (const childName of declaredChildren) {
+      const childKey = resolveChildPath(pkgPath, childName, pathToKey);
+      if (!childKey || childKey === parentKey) continue;
+
+      let set = adjacency.get(parentKey);
+      if (!set) {
+        set = new Set();
+        adjacency.set(parentKey, set);
+      }
+      set.add(childKey);
+
+      const edgeId = `${parentKey}=>${childKey}`;
+      if (!edgeSeen.has(edgeId)) {
+        edgeSeen.add(edgeId);
+        dependencyEdges.push({ from: parentKey, to: childKey });
+      }
+    }
+  }
+
+  // Compute duplicate version counts per package name
+  const versionsByName = new Map<string, Set<string>>();
+  for (const dep of byKey.values()) {
+    let set = versionsByName.get(dep.name);
+    if (!set) {
+      set = new Set();
+      versionsByName.set(dep.name, set);
+    }
+    set.add(dep.resolvedVersion);
+  }
+
+  const dependencies = Array.from(byKey.values()).map((dep) => ({
+    ...dep,
+    paths: dep.paths.sort(),
+    aliasNames: dep.aliasNames.sort(),
+    dependsOnKeys: Array.from(adjacency.get(dep.key) ?? []).sort(),
+    versionCountForPackage: versionsByName.get(dep.name)?.size ?? 1,
+  }));
+
+  dependencies.sort((a, b) => {
+    if (a.direct !== b.direct) return a.direct ? -1 : 1;
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) return nameCmp;
+    return a.resolvedVersion.localeCompare(b.resolvedVersion);
+  });
+
+  computeDependencyPaths(dependencies, adjacency);
+
+  dependencyEdges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+
+  return {
+    projectName,
+    projectVersion,
+    lockfileVersion,
+    fileName,
+    dependencies,
+    dependencyEdges,
+    warnings,
+  };
+}
