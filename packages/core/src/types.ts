@@ -148,6 +148,28 @@ export interface ScanStats {
   withdrawnAdvisoriesFiltered: number;
 }
 
+export type UncheckedReason =
+  | 'private-registry'
+  | 'git'
+  | 'file'
+  | 'no-resolved-url'
+  | 'unrecognized-source';
+
+export interface CoverageSummary {
+  /** Public registry packages sent to OSV and npm */
+  checked: number;
+  /** Third-party packages that could not be checked (coverage gap) */
+  notChecked: number;
+  notCheckedByReason: Partial<Record<UncheckedReason, number>>;
+  /** Excluded by an explicit scope filter (user choice, not a gap) */
+  excludedByScope: number;
+  /** Local folders and workspace links (project code, not a gap) */
+  local: number;
+}
+
+/** Why a scan is partial: upstream lookups failed, or some packages could not be checked */
+export type IncompleteReason = 'upstream' | 'unchecked-sources';
+
 export type ScanStatus = 'scanning' | 'complete' | 'partial' | 'cancelled' | 'error';
 
 export type VulnerabilityQueryStatus = 'pending' | 'ok' | 'partial' | 'unavailable' | 'skipped';
@@ -173,6 +195,12 @@ export interface ScanSnapshot {
   withdrawnAdvisoriesFiltered: number;
   /** Entries whose version, name or integrity disagree with the resolved tarball */
   lockfileIssues?: LockfileIssue[];
+  /** Which packages were checked, excluded or could not be checked (absent in local-only mode) */
+  coverage?: CoverageSummary;
+  /** Set when status is partial */
+  incompleteReasons?: IncompleteReason[];
+  /** The user accepted unchecked sources (--allow-unchecked-sources) */
+  allowUncheckedSources?: boolean;
   warnings: string[];
   stats: ScanStats;
 }

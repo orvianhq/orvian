@@ -1,4 +1,5 @@
 import { BRAND } from './brand';
+import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
 
 export interface ExportedJsonReport {
@@ -21,6 +22,9 @@ export interface ExportedJsonReport {
     vulnerabilityQueryStatus: ScanSnapshot['vulnerabilityQueryStatus'];
     withdrawnAdvisoriesFiltered: number;
     lockfileIssues: NonNullable<ScanSnapshot['lockfileIssues']>;
+    coverage?: ScanSnapshot['coverage'];
+    incompleteReasons?: ScanSnapshot['incompleteReasons'];
+    allowUncheckedSources?: boolean;
     warnings: string[];
     stats: ScanSnapshot['stats'];
   };
@@ -67,6 +71,9 @@ export function exportSnapshotToJson(
       vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
       withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
       lockfileIssues: snapshot.lockfileIssues ?? [],
+      coverage: snapshot.coverage,
+      incompleteReasons: snapshot.incompleteReasons,
+      allowUncheckedSources: snapshot.allowUncheckedSources,
       warnings: snapshot.warnings,
       stats: snapshot.stats,
     },
@@ -123,7 +130,11 @@ export function exportSnapshotToMarkdown(
   }
   lines.push(`- Scanned: ${snapshot.createdAt}`);
   lines.push(`- Exported: ${exportedAt}`);
-  lines.push(`- Status: ${snapshot.status}`);
+  lines.push(
+    `- Status: ${snapshot.status}${snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(', ')})` : ''}`,
+  );
+  const notChecked = notCheckedLine(snapshot);
+  if (notChecked) lines.push(`- ${notChecked}`);
   lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
   lines.push('');
   lines.push(`> ${REPORT_DISCLAIMER}`);
@@ -162,10 +173,11 @@ export function exportSnapshotToMarkdown(
   );
   lines.push('');
 
-  if (snapshot.warnings.length > 0) {
+  const mdWarnings = snapshot.warnings.filter((w) => !w.startsWith(NOT_CHECKED_PREFIX));
+  if (mdWarnings.length > 0) {
     lines.push('## Warnings');
     lines.push('');
-    for (const w of snapshot.warnings) {
+    for (const w of mdWarnings) {
       lines.push(`- ${w}`);
     }
     lines.push('');

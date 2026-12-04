@@ -15,6 +15,7 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvian/core/exporter';
+import { describeNotChecked } from '@orvian/core/coverage';
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces } from '@orvian/core/security';
 import type { SnapshotDiff } from '@orvian/core/types';
@@ -129,6 +130,7 @@ export async function runGitHubAction(options?: {
   const prodOnly = getBoolInput(env, 'prod-only', false);
   const localOnly = getBoolInput(env, 'local-only', false);
   const allowPartial = getBoolInput(env, 'allow-partial', false);
+  const allowUncheckedSources = getBoolInput(env, 'allow-unchecked-sources', false);
   const compareBase = getBoolInput(env, 'compare-base', true);
   const writeSummary = getBoolInput(env, 'write-summary', true);
   const generateSarif = getBoolInput(env, 'generate-sarif', false);
@@ -179,6 +181,7 @@ export async function runGitHubAction(options?: {
     fetchImpl: options?.fetchImpl,
     localOnly,
     excludeNamespaces: excludeScopes,
+    allowUncheckedSources,
   });
 
   let diff: SnapshotDiff | null = null;
@@ -204,6 +207,7 @@ export async function runGitHubAction(options?: {
           fetchImpl: options?.fetchImpl,
           localOnly,
           excludeNamespaces: excludeScopes,
+          allowUncheckedSources,
         },
       );
       diff = compareSnapshots(baseline, current);
@@ -258,7 +262,14 @@ export async function runGitHubAction(options?: {
     return 2;
   }
 
-  if (current.status === 'partial' && !allowPartial) {
+  const reasons = current.incompleteReasons ?? (current.status === 'partial' ? ['upstream'] : []);
+  if (reasons.includes('unchecked-sources') && current.coverage) {
+    log(
+      `::error::Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`,
+    );
+    return 2;
+  }
+  if (reasons.includes('upstream') && !allowPartial) {
     log(
       '::error::Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans.',
     );

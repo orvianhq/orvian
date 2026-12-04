@@ -99,6 +99,12 @@ npm run build        # packages/cli/dist and action/dist
 
 If you change anything under `packages/core/src` or `action/src`, run `npm run build:action` and commit the updated `action/dist/index.mjs`. CI fails if the committed bundle does not match the source.
 
+## Coverage: packages that are not checked
+
+Only packages resolved from the public npm registry are checked against OSV and npm. Packages from registry mirrors or private registries (Artifactory, Nexus, Verdaccio, GitHub Packages), git, local tarballs, or entries with no `resolved` URL are **not checked**: their names are never sent, so their advisories are unknown.
+
+Every report lists them as `Not checked`, by reason. If any exist, the scan status is `partial` and the CLI and Action exit `2`. To accept this explicitly, pass `--allow-unchecked-sources` (Action input `allow-unchecked-sources: true`); the packages are still listed as not checked. `--allow-partial` only covers upstream API failures. Packages excluded with `--exclude-scope` are an explicit choice and do not count as a gap.
+
 ## Lockfile source checks
 
 npm installs the tarball named by an entry's `resolved` URL (verified against `integrity`), not the `version` field. For packages on the public registry, Orvian checks that the tarball path matches the entry's name and version and, when registry metadata is fetched, that the lockfile `integrity` matches the registry's published `dist.integrity`. Disagreements are reported as lockfile source findings, the package is reported under the identity of the tarball, and the CLI and Action exit `1`.
