@@ -45,13 +45,17 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
   return entries.length > 0 ? entries.join('; ') : 'None';
 }
 
-/** Where a dependency is fetched from: URL host, or a short label for non-URL sources. */
+/**
+ * Where a dependency is fetched from: the host for https, "http://host" for plain http (so a
+ * move to insecure transport is a source change), or a short label for non-URL sources.
+ */
 export function dependencySource(dep: DependencyRecord): string {
   if (dep.sourceType === 'local') return 'local';
   if (!dep.resolvedUrl) return 'no resolved URL';
   try {
     const url = new URL(dep.resolvedUrl);
-    if (url.protocol === 'https:' || url.protocol === 'http:') return url.host;
+    if (url.protocol === 'https:') return url.host;
+    if (url.protocol === 'http:') return `http://${url.host}`;
     return url.host ? `${url.protocol}//${url.host}` : url.protocol;
   } catch {
     return dep.resolvedUrl.slice(0, 80);
@@ -167,7 +171,12 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         currentValue: currSources,
         observedAt,
         source: 'lockfile',
-        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}. Check that the new source is expected.`,
+        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${
+          currDeps.some((d) => dependencySource(d).startsWith('http://')) &&
+          !prevDeps.some((d) => dependencySource(d).startsWith('http://'))
+            ? ' The new source uses plain http, an insecure transport.'
+            : ''
+        } Check that the new source is expected.`,
       });
     } else {
       // Same version and source but integrity changed, was removed or was weakened.
