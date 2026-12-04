@@ -32,7 +32,7 @@ By default the CLI and Action send package names and versions to:
 
 - `--local-only` (CLI) / `local-only: 'true'` (Action) performs no network requests.
 - `--exclude-scope @internal,@company` keeps matching package names out of external lookups.
-- Packages resolved from non-public registries are excluded from external lookups automatically, and credentials in URLs are stripped from output.
+- Packages resolved from non-public registries, and packages with no `resolved` URL in the lockfile (for example with npm's `omit-lockfile-registry-resolved`), are never sent to external services. They are reported as not checked. Credentials in URLs are stripped from output.
 
 ## CLI
 

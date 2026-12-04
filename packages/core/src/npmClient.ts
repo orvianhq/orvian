@@ -14,6 +14,9 @@ import type { DependencyRecord, PackageMetadata } from './types';
 const NPM_ALLOWED_ORIGINS = new Set(['https://registry.npmjs.org']);
 const NPM_REGISTRY_BASE = 'https://registry.npmjs.org/';
 const NPM_CONCURRENCY = 8;
+
+export const NO_RESOLVED_URL_REASON =
+  'No resolved URL in the lockfile, so the source registry cannot be verified. Not sent to OSV or npm (not checked).';
 const NPM_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 interface RawNpmVersionManifest {
@@ -86,6 +89,9 @@ function skipReasonFor(dep: DependencyRecord, excludedByNamespace: boolean): str
   }
   if (dep.sourceType === 'git') {
     return 'Git dependency (not queried against public npm registry).';
+  }
+  if (dep.sourceType === 'unknown' && !dep.resolvedUrl) {
+    return NO_RESOLVED_URL_REASON;
   }
   return 'Package name or version is not a queryable public npm release.';
 }

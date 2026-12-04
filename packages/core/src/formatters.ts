@@ -100,6 +100,14 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   lines.push(
     `Advisories:   ${stats.totalVulnerabilities} total (critical: ${stats.severityCounts.critical}, high: ${stats.severityCounts.high}, medium: ${stats.severityCounts.medium}, low: ${stats.severityCounts.low})`,
   );
+  const noResolved = snapshot.dependencies.filter(
+    (d) => d.sourceType === 'unknown' && !d.resolvedUrl,
+  ).length;
+  if (noResolved > 0 && !snapshot.localOnly) {
+    lines.push(
+      `Not checked:  ${noResolved} ${noResolved === 1 ? 'package has' : 'packages have'} no resolved URL in the lockfile (source cannot be verified; not sent to OSV or npm)`,
+    );
+  }
   lines.push(
     `Metadata:     ${stats.deprecatedCount} deprecated, ${stats.installScriptCount} install scripts (checked: ${stats.metadataChecked}, unavailable: ${stats.metadataUnavailable}, skipped: ${stats.metadataSkipped})`,
   );
