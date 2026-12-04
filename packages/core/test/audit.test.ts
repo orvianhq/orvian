@@ -680,3 +680,31 @@ describe('audit #17: snapshot validator does not let input reach object prototyp
     expect(Object.getPrototypeOf(snap.metadataByKey)).toBeNull();
   });
 });
+
+describe('audit #18: maintainer changes are described as publish-time maintainers', () => {
+  it('names both versions and says it is not current ownership', async () => {
+    const scanWith = (version: string, maintainers: string[]) => {
+      const fetchImpl = vi.fn<typeof fetch>(async (input) =>
+        String(input).includes('querybatch')
+          ? jsonResponse({ results: [{}] })
+          : jsonResponse({ name: 'pkg', version, maintainers: maintainers.map((name) => ({ name })) }),
+      );
+      return runLockfileScan(
+        lockfile({
+          '': { dependencies: { pkg: '*' } },
+          'node_modules/pkg': { version, resolved: `https://registry.npmjs.org/pkg/-/pkg-${version}.tgz` },
+        }),
+        'package-lock.json',
+        { fetchImpl, cache: new RequestCache({ persistence: null }) },
+      );
+    };
+    const diff = compareSnapshots(await scanWith('1.0.0', ['alice']), await scanWith('1.1.0', ['alice', 'bob']));
+    const change = diff.metadataChanges.find((c) => c.kind === 'maintainers_changed');
+    expect(change?.explanation).toMatch(/published/i);
+    expect(change?.explanation).toContain('pkg@1.0.0');
+    expect(change?.explanation).toContain('pkg@1.1.0');
+    expect(change?.explanation).toMatch(/not who maintains the package today/i);
+    expect(change?.explanation).toContain('not proof of compromise');
+    expect(change?.explanation).not.toMatch(/^Maintainer list changed/);
+  });
+});
