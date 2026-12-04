@@ -1724,6 +1724,11 @@ var HttpError = class extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 };
+var MAX_REDIRECTS = 3;
+var REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
+function inBrowser() {
+  return typeof document !== "undefined";
+}
 var DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 var UpstreamPolicyError = class extends Error {
   constructor(message) {
@@ -1833,6 +1838,10 @@ async function requestWithRetry(rawUrl, options, consume) {
     signal,
     fetchImpl = fetch
   } = options;
+  const sameOrigin = options.redirects === "same-origin";
+  const redirectMode = !sameOrigin ? "error" : inBrowser() ? "follow" : "manual";
+  let currentUrl = url;
+  let redirectCount = 0;
   let attempt = 0;
   while (true) {
     if (signal?.aborted) {
@@ -1843,19 +1852,39 @@ async function requestWithRetry(rawUrl, options, consume) {
     signal?.addEventListener("abort", onParentAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetchImpl(url.toString(), {
+      const response = await fetchImpl(currentUrl.toString(), {
         method,
         body,
         headers,
-        // Never follow redirects: the allowlist applies to every hop.
-        redirect: "error",
+        // By default never follow redirects: the allowlist applies to every hop.
+        redirect: redirectMode,
         signal: controller.signal
       });
       if (response.url) {
         const finalOrigin = new URL(response.url).origin;
+        if (sameOrigin && finalOrigin !== url.origin) {
+          throw new UpstreamPolicyError(`Blocked redirect to ${finalOrigin}`);
+        }
         if (!isAllowedOrigin(finalOrigin, options.allowedOrigins)) {
           throw new UpstreamPolicyError(`Blocked response from disallowed origin: ${finalOrigin}`);
         }
+      }
+      if (REDIRECT_STATUSES.has(response.status)) {
+        if (!sameOrigin || redirectMode !== "manual") {
+          throw new UpstreamPolicyError(`Blocked redirect (HTTP ${response.status})`);
+        }
+        const location = response.headers?.get?.("location");
+        const next = location ? new URL(location, currentUrl) : void 0;
+        if (!next || next.protocol !== "https:" || next.origin !== url.origin) {
+          throw new UpstreamPolicyError(`Blocked redirect to ${next ? next.origin : "an unknown location"}`);
+        }
+        if (++redirectCount > MAX_REDIRECTS) {
+          throw new UpstreamPolicyError("Too many redirects");
+        }
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onParentAbort);
+        currentUrl = next;
+        continue;
       }
       if (!response.ok) {
         const retryAfterMs = parseRetryAfter(response.headers?.get?.("Retry-After") ?? null);

@@ -38,7 +38,9 @@ export async function fetchPublicGitHubLockfile(
 
   let resolvedRef = target.ref;
 
-  if (!resolvedRef) {
+  // Ask the API for the canonical name (renamed repositories redirect to /repositories/<id>,
+  // which is followed only within https://api.github.com) and, if needed, the default branch.
+  {
     try {
       const apiUrl = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`;
       const repoInfo = await fetchJsonWithRetry<GitHubRepoInfo>(apiUrl, {
@@ -48,12 +50,20 @@ export async function fetchPublicGitHubLockfile(
         signal,
         fetchImpl,
         allowedOrigins: GITHUB_API_ORIGINS,
+        redirects: 'same-origin',
       });
 
-      if (typeof repoInfo?.default_branch === 'string' && repoInfo.default_branch.trim()) {
-        resolvedRef = repoInfo.default_branch.trim();
-      } else {
-        resolvedRef = 'main';
+      if (typeof repoInfo?.full_name === 'string') {
+        // Validated like user input before it is used in a URL.
+        const canonical = parseGitHubRepoInput(repoInfo.full_name, target.lockfilePath);
+        target.owner = canonical.owner;
+        target.repo = canonical.repo;
+      }
+      if (!resolvedRef) {
+        resolvedRef =
+          typeof repoInfo?.default_branch === 'string' && repoInfo.default_branch.trim()
+            ? repoInfo.default_branch.trim()
+            : 'main';
       }
     } catch (err) {
       if (err instanceof HttpError && err.status === 404) {
@@ -63,7 +73,7 @@ export async function fetchPublicGitHubLockfile(
       }
       if (err instanceof HttpError && err.status === 403) {
         // Unauthenticated GitHub API rate limit: try common default branch directly on raw.githubusercontent.com
-        resolvedRef = 'main';
+        resolvedRef ??= 'main';
       } else {
         throw err;
       }
