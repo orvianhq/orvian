@@ -39,6 +39,18 @@ inputs:
     description: 'Accept packages that cannot be checked against OSV/npm (registry mirrors, git, file, no resolved URL). They are still reported as not checked. Without this the action exits 2 when such packages exist.'
     required: false
     default: 'false'
+  fail-on-integrity-change:
+    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes compared with the base branch (a published npm version cannot change, so the lockfile points at different content). Set to false to only warn.'
+    required: false
+    default: 'true'
+  allowed-sources:
+    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list fails the action (exit 1). Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, local and missing resolved sources are never in this list.'
+    required: false
+    default: 'registry.npmjs.org'
+  fail-on-source-change:
+    description: 'Exit 1 when a pull request changes a resolved source to a host not in allowed-sources. Set to false to only warn.'
+    required: false
+    default: 'true'
   compare-base:
     description: 'Compare against the base branch lockfile on pull_request events via git show. Requires actions/checkout with fetch-depth: 0.'
     required: false
