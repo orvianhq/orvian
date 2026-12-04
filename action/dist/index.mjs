@@ -275,11 +275,21 @@ function describeNotChecked(coverage) {
   return `${coverage.notChecked} ${noun} (${parts.join(", ")})`;
 }
 var NOT_CHECKED_PREFIX = "Not checked:";
+var NOT_CHECKED_EXPLANATION = "Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities";
+var INCOMPLETE_REASON_LABELS = {
+  upstream: "some lookups failed",
+  "unchecked-sources": "some packages not checked"
+};
+function describeStatus(snapshot) {
+  const reasons = snapshot.incompleteReasons ?? [];
+  if (reasons.length === 0) return snapshot.status;
+  return `${snapshot.status} (${reasons.map((r) => INCOMPLETE_REASON_LABELS[r]).join("; ")})`;
+}
 function notCheckedLine(snapshot) {
   const coverage = snapshot.coverage;
   if (!coverage || coverage.notChecked === 0) return void 0;
-  const accepted = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : "; not sent to OSV or npm, so their advisories are unknown";
-  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${accepted}`;
+  const guidance = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.`;
+  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
 }
 
 // packages/core/src/cvss.ts
@@ -1094,7 +1104,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
   lines.push(`- Scanned: ${snapshot.createdAt}`);
   lines.push(`- Exported: ${exportedAt}`);
   lines.push(
-    `- Status: ${snapshot.status}${snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(", ")})` : ""}`
+    `- Status: ${describeStatus(snapshot)}`
   );
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) lines.push(`- ${notChecked}`);
@@ -2496,7 +2506,7 @@ function finalizeStatus(vulnerabilityQueryStatus, metadataUnavailable, coverage,
 function coverageWarning(coverage) {
   if (!coverage || coverage.notChecked === 0) return [];
   return [
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)} were not sent to OSV or npm, so their advisories are unknown.`
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.`
   ];
 }
 async function runLockfileScan(rawText, fileName, options = {}) {
@@ -2955,7 +2965,7 @@ async function runGitHubActionUnchecked(options, log) {
   if (reasons.includes("unchecked-sources") && current.coverage) {
     command(
       "error",
-      `Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`
+      `Not checked: ${describeNotChecked(current.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), set allow-unchecked-sources: true; the packages will still be listed as not checked.`
     );
     return 2;
   }

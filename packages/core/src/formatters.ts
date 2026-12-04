@@ -1,5 +1,5 @@
 import { BRAND } from './brand';
-import { NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
 import { SEVERITY_RANK } from './cvss';
 import { sanitizeText } from './security';
 import type {
@@ -87,8 +87,7 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
 
   lines.push(`${BRAND.name} Scan — ${snapshot.projectName}${snapshot.projectVersion ? `@${snapshot.projectVersion}` : ''}`);
-  const reasons = snapshot.incompleteReasons?.length ? ` (${snapshot.incompleteReasons.join(', ')})` : '';
-  lines.push(`File: ${snapshot.fileName} (lockfileVersion ${snapshot.lockfileVersion}) | Status: ${snapshot.status}${reasons}`);
+  lines.push(`File: ${snapshot.fileName} (lockfileVersion ${snapshot.lockfileVersion}) | Status: ${describeStatus(snapshot)}`);
   lines.push(`Scanned: ${snapshot.createdAt} | OSV: ${snapshot.vulnerabilityQueryStatus}`);
   if (snapshot.localOnly) {
     lines.push('Mode: local-only inventory (no external API queries performed)');

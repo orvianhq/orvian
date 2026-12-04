@@ -1,5 +1,11 @@
 import { matchesExcludedNamespace } from './security';
-import type { CoverageSummary, DependencyRecord, ScanSnapshot, UncheckedReason } from './types';
+import type {
+  CoverageSummary,
+  DependencyRecord,
+  IncompleteReason,
+  ScanSnapshot,
+  UncheckedReason,
+} from './types';
 
 export const UNCHECKED_REASON_LABELS: Record<UncheckedReason, string> = {
   'private-registry': 'private registry or mirror',
@@ -72,11 +78,28 @@ export function describeNotChecked(coverage: CoverageSummary): string {
 
 export const NOT_CHECKED_PREFIX = 'Not checked:';
 
+/** Plain-language reason, shared by every surface (CLI, Action, reports, web). */
+export const NOT_CHECKED_EXPLANATION =
+  'Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities';
+
+
+const INCOMPLETE_REASON_LABELS: Record<IncompleteReason, string> = {
+  upstream: 'some lookups failed',
+  'unchecked-sources': 'some packages not checked',
+};
+
+/** e.g. "partial (some packages not checked)" */
+export function describeStatus(snapshot: ScanSnapshot): string {
+  const reasons = snapshot.incompleteReasons ?? [];
+  if (reasons.length === 0) return snapshot.status;
+  return `${snapshot.status} (${reasons.map((r) => INCOMPLETE_REASON_LABELS[r]).join('; ')})`;
+}
+
 export function notCheckedLine(snapshot: ScanSnapshot): string | undefined {
   const coverage = snapshot.coverage;
   if (!coverage || coverage.notChecked === 0) return undefined;
-  const accepted = snapshot.allowUncheckedSources
+  const guidance = snapshot.allowUncheckedSources
     ? '; accepted with --allow-unchecked-sources'
-    : '; not sent to OSV or npm, so their advisories are unknown';
-  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${accepted}`;
+    : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.`;
+  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
 }

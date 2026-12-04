@@ -7,7 +7,12 @@ import {
   matchesExcludedNamespace,
   normalizeExcludedNamespaces,
 } from './security';
-import { computeCoverage, describeNotChecked, NOT_CHECKED_PREFIX } from './coverage';
+import {
+  computeCoverage,
+  describeNotChecked,
+  NOT_CHECKED_EXPLANATION,
+  NOT_CHECKED_PREFIX,
+} from './coverage';
 import { computeScanStats } from './stats';
 import type {
   CoverageSummary,
@@ -133,7 +138,7 @@ function finalizeStatus(
 function coverageWarning(coverage: CoverageSummary | undefined): string[] {
   if (!coverage || coverage.notChecked === 0) return [];
   return [
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)} were not sent to OSV or npm, so their advisories are unknown.`,
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.`,
   ];
 }
 

@@ -15,7 +15,7 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvian/core/exporter';
-import { describeNotChecked } from '@orvian/core/coverage';
+import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/coverage';
 import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
@@ -335,7 +335,7 @@ async function runGitHubActionUnchecked(
   const reasons = current.incompleteReasons ?? (current.status === 'partial' ? ['upstream'] : []);
   if (reasons.includes('unchecked-sources') && current.coverage) {
     command(
-      'error', `Not checked: ${describeNotChecked(current.coverage)}. These packages were not sent to OSV or npm, so their advisories are unknown. Set allow-unchecked-sources: true to accept this, or exclude-scopes for packages that must never be sent.`,
+      'error', `Not checked: ${describeNotChecked(current.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), set allow-unchecked-sources: true; the packages will still be listed as not checked.`,
     );
     return 2;
   }
