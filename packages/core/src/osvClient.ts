@@ -6,6 +6,7 @@ import {
   severityFromCvssScore,
 } from './cvss';
 import { fetchJsonWithRetry, runWithConcurrency } from './http';
+import { compareSemver, parseSemver, type ParsedSemver } from './semver';
 import {
   isValidNpmPackageName,
   isValidPackageVersion,
@@ -110,28 +111,66 @@ function extractSeverity(raw: RawOsvVulnerability): {
   return { severity: 'unknown', cvssScore, cvssVector };
 }
 
-function extractFixedVersions(raw: RawOsvVulnerability, packageName: string): string[] {
-  const fixed = new Set<string>();
-  if (!Array.isArray(raw.affected)) return [];
+type RangeEvent = { introduced?: unknown; fixed?: unknown; last_affected?: unknown; limit?: unknown };
+
+/**
+ * Returns the fixed version(s) of the affected interval(s) that contain the installed
+ * version, following OSV range semantics (introduced / fixed / last_affected events).
+ * Fixes for other release lines are not returned.
+ */
+function extractFixedVersions(
+  raw: RawOsvVulnerability,
+  packageName: string,
+  installedVersion: string,
+): string[] {
+  const installed = parseSemver(installedVersion);
+  if (!installed || !Array.isArray(raw.affected)) return [];
+  const fixes = new Map<string, ParsedSemver>();
 
   for (const aff of raw.affected) {
     if (!aff || typeof aff !== 'object') continue;
     const pkg = aff.package;
     if (pkg && typeof pkg.name === 'string' && pkg.name !== packageName) continue;
     if (pkg && typeof pkg.ecosystem === 'string' && pkg.ecosystem.toLowerCase() !== 'npm') continue;
-
     if (!Array.isArray(aff.ranges)) continue;
-    for (const range of aff.ranges) {
+
+    for (const range of aff.ranges as Array<{ type?: unknown; events?: unknown }>) {
       if (!range || !Array.isArray(range.events)) continue;
-      for (const evt of range.events) {
-        if (evt && typeof evt.fixed === 'string' && evt.fixed.trim()) {
-          fixed.add(evt.fixed.trim());
+      if (typeof range.type === 'string' && range.type.toUpperCase() === 'GIT') continue;
+
+      const events: Array<{ kind: 'introduced' | 'fixed' | 'last_affected'; raw: string; v: ParsedSemver }> = [];
+      for (const evt of range.events as RangeEvent[]) {
+        if (!evt || typeof evt !== 'object') continue;
+        for (const kind of ['introduced', 'fixed', 'last_affected'] as const) {
+          const value = evt[kind];
+          if (typeof value !== 'string') continue;
+          const v = parseSemver(value);
+          if (v) events.push({ kind, raw: value.trim(), v });
         }
+      }
+      events.sort((a, b) => compareSemver(a.v, b.v));
+
+      let open: ParsedSemver | undefined;
+      for (const evt of events) {
+        if (evt.kind === 'introduced') {
+          open ??= evt.v;
+          continue;
+        }
+        if (!open) continue;
+        const inside =
+          compareSemver(installed, open) >= 0 &&
+          (evt.kind === 'fixed'
+            ? compareSemver(installed, evt.v) < 0
+            : compareSemver(installed, evt.v) <= 0);
+        if (inside && evt.kind === 'fixed') fixes.set(evt.raw, evt.v);
+        open = undefined;
       }
     }
   }
 
-  return Array.from(fixed).sort();
+  return Array.from(fixes.entries())
+    .sort((a, b) => compareSemver(a[1], b[1]))
+    .map(([rawVersion]) => rawVersion);
 }
 
 function extractReferences(raw: RawOsvVulnerability): VulnerabilityReference[] {
@@ -379,7 +418,7 @@ export async function queryOsvVulnerabilities(
       const aliases = Array.isArray(raw.aliases)
         ? raw.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
         : [];
-      const fixedVersions = extractFixedVersions(raw, dep.name);
+      const fixedVersions = extractFixedVersions(raw, dep.name, dep.resolvedVersion);
       const references = extractReferences(raw);
       if (!references.some((r) => r.url.includes('osv.dev'))) {
         references.unshift({

@@ -2120,6 +2120,47 @@ async function fetchNpmPackageMetadata(dependencies, options = {}) {
   return results;
 }
 
+// packages/core/src/semver.ts
+var SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+function parseSemver(version) {
+  const trimmed = version.trim();
+  if (trimmed === "0") return { major: 0, minor: 0, patch: 0, prerelease: [] };
+  const m = SEMVER_RE.exec(trimmed);
+  if (!m) return void 0;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split(".") : []
+  };
+}
+function compareIdentifiers(a, b) {
+  const aNum = /^\d+$/.test(a);
+  const bNum = /^\d+$/.test(b);
+  if (aNum && bNum) return Number(a) - Number(b);
+  if (aNum) return -1;
+  if (bNum) return 1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 || b.prerelease.length === 0) {
+    return b.prerelease.length - a.prerelease.length;
+  }
+  const len = Math.max(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const x = a.prerelease[i];
+    const y = b.prerelease[i];
+    if (x === void 0) return -1;
+    if (y === void 0) return 1;
+    const c = compareIdentifiers(x, y);
+    if (c !== 0) return c;
+  }
+  return 0;
+}
+
 // packages/core/src/osvClient.ts
 var OSV_ALLOWED_ORIGINS = /* @__PURE__ */ new Set(["https://api.osv.dev"]);
 var OSV_QUERYBATCH_URL = "https://api.osv.dev/v1/querybatch";
@@ -2157,9 +2198,10 @@ function extractSeverity(raw) {
   }
   return { severity: "unknown", cvssScore, cvssVector };
 }
-function extractFixedVersions(raw, packageName) {
-  const fixed = /* @__PURE__ */ new Set();
-  if (!Array.isArray(raw.affected)) return [];
+function extractFixedVersions(raw, packageName, installedVersion) {
+  const installed = parseSemver(installedVersion);
+  if (!installed || !Array.isArray(raw.affected)) return [];
+  const fixes = /* @__PURE__ */ new Map();
   for (const aff of raw.affected) {
     if (!aff || typeof aff !== "object") continue;
     const pkg = aff.package;
@@ -2168,14 +2210,32 @@ function extractFixedVersions(raw, packageName) {
     if (!Array.isArray(aff.ranges)) continue;
     for (const range of aff.ranges) {
       if (!range || !Array.isArray(range.events)) continue;
+      if (typeof range.type === "string" && range.type.toUpperCase() === "GIT") continue;
+      const events = [];
       for (const evt of range.events) {
-        if (evt && typeof evt.fixed === "string" && evt.fixed.trim()) {
-          fixed.add(evt.fixed.trim());
+        if (!evt || typeof evt !== "object") continue;
+        for (const kind of ["introduced", "fixed", "last_affected"]) {
+          const value = evt[kind];
+          if (typeof value !== "string") continue;
+          const v = parseSemver(value);
+          if (v) events.push({ kind, raw: value.trim(), v });
         }
+      }
+      events.sort((a, b) => compareSemver(a.v, b.v));
+      let open;
+      for (const evt of events) {
+        if (evt.kind === "introduced") {
+          open ??= evt.v;
+          continue;
+        }
+        if (!open) continue;
+        const inside = compareSemver(installed, open) >= 0 && (evt.kind === "fixed" ? compareSemver(installed, evt.v) < 0 : compareSemver(installed, evt.v) <= 0);
+        if (inside && evt.kind === "fixed") fixes.set(evt.raw, evt.v);
+        open = void 0;
       }
     }
   }
-  return Array.from(fixed).sort();
+  return Array.from(fixes.entries()).sort((a, b) => compareSemver(a[1], b[1])).map(([rawVersion]) => rawVersion);
 }
 function extractReferences(raw) {
   if (!Array.isArray(raw.references)) return [];
@@ -2379,7 +2439,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
       }
       const { severity, cvssScore, cvssVector } = extractSeverity(raw);
       const aliases = Array.isArray(raw.aliases) ? raw.aliases.filter((a) => typeof a === "string" && a.trim().length > 0) : [];
-      const fixedVersions = extractFixedVersions(raw, dep.name);
+      const fixedVersions = extractFixedVersions(raw, dep.name, dep.resolvedVersion);
       const references = extractReferences(raw);
       if (!references.some((r) => r.url.includes("osv.dev"))) {
         references.unshift({
