@@ -407,6 +407,12 @@ export async function runCli(
 
       await emitOutput(rendered, outputPath, cwd, io);
 
+      if (diff.summary.sourceChanges > 0) {
+        io.stderr(
+          `Note: ${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? '' : 's'}; review them in the comparison.\n`,
+        );
+      }
+
       if (reportLockfileIssues(current, io)) return 1;
 
       const compareIncomplete = incompleteMessage(current, allowPartial);

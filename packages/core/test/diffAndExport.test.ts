@@ -187,6 +187,7 @@ describe('diffEngine and exporter', () => {
       newAdvisories: 1,
       resolvedAdvisories: 1,
       metadataChanges: 3,
+      sourceChanges: 0,
     });
 
     const maintChange = diff.metadataChanges.find((c) => c.kind === 'maintainers_changed');

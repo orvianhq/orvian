@@ -223,12 +223,15 @@ export type DiffChangeKind =
   | 'version_changed'
   | 'deprecated_changed'
   | 'maintainers_changed'
-  | 'install_script_changed';
+  | 'install_script_changed'
+  | 'source_changed'
+  | 'integrity_changed';
 
 export interface DiffChange {
   id: string;
   kind: DiffChangeKind;
-  classification: 'advisory' | 'informational';
+  /** 'security': where the package comes from or its integrity changed */
+  classification: 'advisory' | 'informational' | 'security';
   packageName: string;
   relevantVersion: string;
   previousValue: string;
@@ -254,5 +257,7 @@ export interface SnapshotDiff {
     newAdvisories: number;
     resolvedAdvisories: number;
     metadataChanges: number;
+    /** Packages whose resolved source host or integrity changed */
+    sourceChanges: number;
   };
 }
