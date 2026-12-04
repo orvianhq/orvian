@@ -46,25 +46,42 @@ export function isPublicNpmRegistryUrl(rawUrl: string): boolean {
   }
 }
 
+// "scheme://": an absolute URL with an authority, which the URL parser handles.
+const URL_WITH_AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+// "//user:pass@" at the start of a protocol-relative value.
+const PROTOCOL_RELATIVE_USERINFO_RE = /^\/\/[^/?#]*@/;
+// "user:secret@" before the first slash (scp-like git remotes, bare host paths).
+// Requires a non-empty secret so values such as "npm:@scope/pkg" or "dir@1.0.0/x" are kept.
+const LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
+
 /**
- * Strips username, password, query strings and fragments from a resolved URL
+ * Strips username, password, query strings and fragments from a resolved value
  * so private registry tokens or credentials are never stored or displayed.
+ * Absolute URLs with an authority are parsed; everything else (relative paths,
+ * file:, github: and scp-like git values) is cleaned as text, keeping its form.
  */
 export function stripUrlCredentials(rawUrl: unknown): string | undefined {
   if (typeof rawUrl !== 'string') return undefined;
   const trimmed = rawUrl.trim();
   if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    parsed.username = '';
-    parsed.password = '';
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    // Non-URL resolved values like relative workspace paths
-    return trimmed.slice(0, 300);
+  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.username = '';
+      parsed.password = '';
+      parsed.search = '';
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      // Not parseable: clean it as text below.
+    }
   }
+  const withoutQuery = trimmed.split(/[?#]/, 1)[0]!;
+  const cleaned = withoutQuery
+    .replace(PROTOCOL_RELATIVE_USERINFO_RE, '//')
+    .replace(LEADING_USERINFO_RE, '')
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
+  return cleaned.slice(0, 300) || undefined;
 }
 
 /**
