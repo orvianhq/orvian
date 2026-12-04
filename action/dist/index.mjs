@@ -1098,7 +1098,7 @@ function isDirectPath(pkgPath) {
   }
   return !rest.includes("/");
 }
-function classifySourceType(pkgPath, entry, name, version) {
+function classifySourceType(pkgPath, entry) {
   if (entry.link === true) return "local";
   if (!pkgPath.includes("node_modules/")) return "local";
   const resolved = typeof entry.resolved === "string" ? entry.resolved.trim() : "";
@@ -1110,9 +1110,6 @@ function classifySourceType(pkgPath, entry, name, version) {
     if (resolved.startsWith("https://") || resolved.startsWith("http://")) {
       return isPublicNpmRegistryUrl(resolved) ? "registry" : "private-registry";
     }
-  }
-  if (isValidNpmPackageName(name) && isValidPackageVersion(version)) {
-    return "registry";
   }
   return "unknown";
 }
@@ -1275,7 +1272,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       skippedInvalidEntries++;
       continue;
     }
-    const sourceType = classifySourceType(pkgPath, entry, actualName, version);
+    const sourceType = classifySourceType(pkgPath, entry);
     const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
     const aliasName = isAlias ? pathName : void 0;
     const directKey = aliasName ?? actualName;
@@ -1542,6 +1539,7 @@ async function runWithConcurrency(items, concurrency, worker, signal) {
 var NPM_ALLOWED_ORIGINS = /* @__PURE__ */ new Set(["https://registry.npmjs.org"]);
 var NPM_REGISTRY_BASE = "https://registry.npmjs.org/";
 var NPM_CONCURRENCY = 8;
+var NO_RESOLVED_URL_REASON = "No resolved URL in the lockfile, so the source registry cannot be verified. Not sent to OSV or npm (not checked).";
 var NPM_CACHE_TTL_MS = 6 * 60 * 60 * 1e3;
 function extractMaintainers(raw) {
   if (!Array.isArray(raw)) return [];
@@ -1588,6 +1586,9 @@ function skipReasonFor(dep, excludedByNamespace) {
   }
   if (dep.sourceType === "git") {
     return "Git dependency (not queried against public npm registry).";
+  }
+  if (dep.sourceType === "unknown" && !dep.resolvedUrl) {
+    return NO_RESOLVED_URL_REASON;
   }
   return "Package name or version is not a queryable public npm release.";
 }

@@ -2,8 +2,6 @@ import { BRAND } from './brand';
 import {
   extractLicenseString,
   isPublicNpmRegistryUrl,
-  isValidNpmPackageName,
-  isValidPackageVersion,
   stripUrlCredentials,
 } from './security';
 import type { DependencyEdge, DependencyRecord, DependencySourceType } from './types';
@@ -77,12 +75,7 @@ function isDirectPath(pkgPath: string): boolean {
   return !rest.includes('/');
 }
 
-function classifySourceType(
-  pkgPath: string,
-  entry: RawLockfilePackage,
-  name: string,
-  version: string,
-): DependencySourceType {
+function classifySourceType(pkgPath: string, entry: RawLockfilePackage): DependencySourceType {
   if (entry.link === true) return 'local';
   if (!pkgPath.includes('node_modules/')) return 'local';
 
@@ -103,9 +96,8 @@ function classifySourceType(
     }
   }
 
-  if (isValidNpmPackageName(name) && isValidPackageVersion(version)) {
-    return 'registry';
-  }
+  // No resolved URL (for example npm's omit-lockfile-registry-resolved option): the source
+  // registry cannot be verified, so the package may be private. Never treat it as public.
   return 'unknown';
 }
 
@@ -329,7 +321,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
       continue;
     }
 
-    const sourceType = classifySourceType(pkgPath, entry, actualName, version);
+    const sourceType = classifySourceType(pkgPath, entry);
     const isAlias = Boolean(pathName && explicitName && explicitName !== pathName);
     const aliasName = isAlias ? pathName : undefined;
 

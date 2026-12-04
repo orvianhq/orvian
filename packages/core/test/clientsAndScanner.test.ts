@@ -244,7 +244,10 @@ describe('npm metadata, caching, local-only mode, partial failures and cancellat
       lockfileVersion: 3,
       packages: {
         '': { name: 'cancel-test', dependencies: { lodash: '4.17.20' } },
-        'node_modules/lodash': { version: '4.17.20' },
+        'node_modules/lodash': {
+          version: '4.17.20',
+          resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz',
+        },
       },
     });
 
@@ -274,8 +277,14 @@ describe('npm metadata, caching, local-only mode, partial failures and cancellat
       lockfileVersion: 3,
       packages: {
         '': { name: 'partial-test', dependencies: { okpkg: '1.0.0', failpkg: '1.0.0' } },
-        'node_modules/okpkg': { version: '1.0.0' },
-        'node_modules/failpkg': { version: '1.0.0' },
+        'node_modules/okpkg': {
+          version: '1.0.0',
+          resolved: 'https://registry.npmjs.org/okpkg/-/okpkg-1.0.0.tgz',
+        },
+        'node_modules/failpkg': {
+          version: '1.0.0',
+          resolved: 'https://registry.npmjs.org/failpkg/-/failpkg-1.0.0.tgz',
+        },
       },
     });
 
