@@ -16,7 +16,7 @@ import {
   exportSnapshotToSarif,
 } from '@orvian/core/exporter';
 import { describeNotChecked } from '@orvian/core/coverage';
-import { LockfileParseError } from '@orvian/core/lockfileParser';
+import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
 import type { SnapshotDiff } from '@orvian/core/types';
@@ -197,6 +197,13 @@ async function runGitHubActionUnchecked(
     lockfileStat = await fs.lstat(resolvedLockfile);
   } catch {
     command('error', `Could not read lockfile at "${relLockfile}".`);
+    return 2;
+  }
+  if (lockfileStat.size > MAX_LOCKFILE_BYTES) {
+    command(
+      'error',
+      `Lockfile error (FILE_TOO_LARGE): "${relLockfile}" exceeds the 15 MB size limit (${(lockfileStat.size / (1024 * 1024)).toFixed(1)} MB).`,
+    );
     return 2;
   }
   if (lockfileStat.isSymbolicLink()) {

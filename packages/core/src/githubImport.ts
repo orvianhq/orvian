@@ -1,4 +1,4 @@
-import { fetchJsonWithRetry, fetchWithRetry, HttpError } from './http';
+import { fetchJsonWithRetry, fetchTextWithRetry, HttpError, UpstreamPolicyError } from './http';
 import { MAX_LOCKFILE_BYTES } from './lockfileParser';
 import { parseGitHubRepoInput } from './security';
 
@@ -81,15 +81,16 @@ export async function fetchPublicGitHubLockfile(
 
   const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/${encodedRef}/${encodedPath}`;
 
-  let response: Response;
+  let rawText: string;
   try {
-    response = await fetchWithRetry(rawUrl, {
+    rawText = await fetchTextWithRetry(rawUrl, {
       method: 'GET',
-      timeoutMs: 12_000,
+      timeoutMs: 30_000,
       retries: 1,
       signal,
       fetchImpl,
       allowedOrigins: GITHUB_RAW_ORIGINS,
+      maxBytes: MAX_LOCKFILE_BYTES,
     });
   } catch (err) {
     if (err instanceof HttpError && err.status === 404) {
@@ -97,22 +98,10 @@ export async function fetchPublicGitHubLockfile(
         `Could not find "${target.lockfilePath}" on branch "${resolvedRef}" in ${target.owner}/${target.repo}.`,
       );
     }
-    throw err;
-  }
-
-  const contentLengthHeader = response.headers?.get?.('content-length');
-  if (contentLengthHeader) {
-    const contentLength = Number(contentLengthHeader);
-    if (Number.isFinite(contentLength) && contentLength > MAX_LOCKFILE_BYTES) {
-      throw new Error(
-        `Remote lockfile exceeds the 15 MB size limit (${(contentLength / (1024 * 1024)).toFixed(1)} MB).`,
-      );
+    if (err instanceof UpstreamPolicyError && /too large/i.test(err.message)) {
+      throw new Error('Remote lockfile exceeds the 15 MB size limit.');
     }
-  }
-
-  const rawText = await response.text();
-  if (new TextEncoder().encode(rawText).byteLength > MAX_LOCKFILE_BYTES) {
-    throw new Error('Remote lockfile exceeds the 15 MB size limit.');
+    throw err;
   }
 
   return {

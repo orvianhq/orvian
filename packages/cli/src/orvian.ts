@@ -9,7 +9,9 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvian/core/exporter';
-import { LockfileParseError } from '@orvian/core/lockfileParser';
+import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
+
+const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 import { runLockfileScan } from '@orvian/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
 import { normalizeStoredSnapshot } from '@orvian/core/storage';
@@ -168,6 +170,14 @@ async function readLockfileText(lockfileFlag: string | undefined, cwd: string): 
   resolvedPath: string;
 }> {
   const target = path.resolve(cwd, lockfileFlag || 'package-lock.json');
+  // Check the size before reading so an oversized file is never loaded into memory.
+  const size = await fs.stat(target).then((st) => st.size).catch(() => undefined);
+  if (size !== undefined && size > MAX_LOCKFILE_BYTES) {
+    throw new LockfileParseError(
+      'FILE_TOO_LARGE',
+      `File exceeds the 15 MB size limit (${(size / (1024 * 1024)).toFixed(1)} MB).`,
+    );
+  }
   let rawText: string;
   try {
     rawText = await fs.readFile(target, 'utf8');
@@ -185,6 +195,12 @@ async function readLockfileText(lockfileFlag: string | undefined, cwd: string): 
 
 async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnapshot> {
   const resolved = path.resolve(cwd, filePath);
+  const size = await fs.stat(resolved).then((st) => st.size).catch(() => undefined);
+  if (size !== undefined && size > MAX_SNAPSHOT_BYTES) {
+    throw new Error(
+      `Snapshot file "${resolved}" is too large (${(size / (1024 * 1024)).toFixed(1)} MB; limit ${MAX_SNAPSHOT_BYTES / (1024 * 1024)} MB).`,
+    );
+  }
   let raw: string;
   try {
     raw = await fs.readFile(resolved, 'utf8');

@@ -21,11 +21,28 @@ export interface FetchJsonOptions {
   method?: 'GET' | 'POST';
   body?: string;
   headers?: Record<string, string>;
+  /** Applies to the whole request, including reading the response body */
   timeoutMs?: number;
   retries?: number;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   allowedOrigins?: ReadonlySet<string>;
+  /** Maximum response body size in bytes (default 16 MB) */
+  maxBytes?: number;
+}
+
+export const DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+/** A request that violates policy (origin, size). Never retried. */
+export class UpstreamPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpstreamPolicyError';
+  }
+}
+
+function isAllowedOrigin(origin: string, allowedOrigins?: ReadonlySet<string>): boolean {
+  return GLOBAL_ALLOWED_ORIGINS.has(origin) && (!allowedOrigins || allowedOrigins.has(origin));
 }
 
 export function assertAllowedUpstreamUrl(
@@ -36,7 +53,7 @@ export function assertAllowedUpstreamUrl(
   if (url.protocol !== 'https:') {
     throw new Error(`Blocked non-HTTPS upstream request: ${url.protocol}`);
   }
-  if (!GLOBAL_ALLOWED_ORIGINS.has(url.origin) || !allowedOrigins.has(url.origin)) {
+  if (!isAllowedOrigin(url.origin, allowedOrigins)) {
     throw new Error(`Blocked request to disallowed origin: ${url.origin}`);
   }
   return url;
@@ -78,10 +95,67 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || status === 502 || status === 503 || status === 504;
 }
 
-export async function fetchWithRetry(
+function tooLarge(maxBytes: number): UpstreamPolicyError {
+  return new UpstreamPolicyError(
+    `Upstream response too large (limit ${Math.round(maxBytes / (1024 * 1024))} MB).`,
+  );
+}
+
+/** Reads a response body as text, stopping as soon as it exceeds maxBytes or the signal aborts. */
+async function readBodyLimited(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  const declared = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge(maxBytes);
+
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) throw tooLarge(maxBytes);
+    return text;
+  }
+
+  const reader = response.body.getReader();
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw tooLarge(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+/**
+ * Runs one request with retries. `consume` reads the response while the attempt's timeout
+ * is still active, so a server that stalls mid-body cannot hang the scan.
+ */
+async function requestWithRetry<T>(
   rawUrl: string,
-  options: FetchJsonOptions = {},
-): Promise<Response> {
+  options: FetchJsonOptions,
+  consume: (response: Response, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const url = assertAllowedUpstreamUrl(rawUrl, options.allowedOrigins);
   const {
     method = 'GET',
@@ -110,11 +184,17 @@ export async function fetchWithRetry(
         method,
         body,
         headers,
+        // Never follow redirects: the allowlist applies to every hop.
+        redirect: 'error',
         signal: controller.signal,
       });
 
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onParentAbort);
+      if (response.url) {
+        const finalOrigin = new URL(response.url).origin;
+        if (!isAllowedOrigin(finalOrigin, options.allowedOrigins)) {
+          throw new UpstreamPolicyError(`Blocked response from disallowed origin: ${finalOrigin}`);
+        }
+      }
 
       if (!response.ok) {
         const retryAfterMs = parseRetryAfter(response.headers?.get?.('Retry-After') ?? null);
@@ -124,6 +204,8 @@ export async function fetchWithRetry(
           retryAfterMs,
         );
         if (attempt < retries && isRetryableStatus(response.status)) {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onParentAbort);
           attempt++;
           const backoff = retryAfterMs ?? Math.min(400 * Math.pow(2, attempt - 1), 3000);
           await sleep(backoff, signal);
@@ -132,7 +214,10 @@ export async function fetchWithRetry(
         throw err;
       }
 
-      return response;
+      const result = await consume(response, controller.signal);
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onParentAbort);
+      return result;
     } catch (error) {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onParentAbort);
@@ -141,7 +226,7 @@ export async function fetchWithRetry(
         throw new DOMException('Aborted', 'AbortError');
       }
 
-      if (error instanceof HttpError) {
+      if (error instanceof HttpError || error instanceof UpstreamPolicyError) {
         throw error;
       }
 
@@ -161,12 +246,30 @@ export async function fetchWithRetry(
   }
 }
 
+/** Returns the response once headers arrive. Prefer fetchTextWithRetry / fetchJsonWithRetry. */
+export async function fetchWithRetry(
+  rawUrl: string,
+  options: FetchJsonOptions = {},
+): Promise<Response> {
+  return requestWithRetry(rawUrl, options, async (response) => response);
+}
+
+/** Fetches a response body as text within the timeout and size limit. */
+export async function fetchTextWithRetry(
+  rawUrl: string,
+  options: FetchJsonOptions = {},
+): Promise<string> {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  return requestWithRetry(rawUrl, options, (response, signal) =>
+    readBodyLimited(response, maxBytes, signal),
+  );
+}
+
 export async function fetchJsonWithRetry<T>(
   rawUrl: string,
   options: FetchJsonOptions = {},
 ): Promise<T> {
-  const response = await fetchWithRetry(rawUrl, options);
-  return (await response.json()) as T;
+  return JSON.parse(await fetchTextWithRetry(rawUrl, options)) as T;
 }
 
 export async function runWithConcurrency<T>(
