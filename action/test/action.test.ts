@@ -6,6 +6,25 @@ import { describe, expect, it, vi } from 'vitest';
 import { runGitHubAction } from '../src/index';
 
 describe('Orvian Node 24 GitHub Action', () => {
+  it('rejects an oversized lockfile before reading it (audit #15)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-big-'));
+    try {
+      const big = path.join(dir, 'package-lock.json');
+      await fs.writeFile(big, '');
+      await fs.truncate(big, 600 * 1024 * 1024);
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: dir,
+        log: (m) => logs.push(m),
+        env: { RUNNER_TEMP: dir, INPUT_LOCKFILE: 'package-lock.json', 'INPUT_LOCAL-ONLY': 'true', 'INPUT_COMPARE-BASE': 'false' },
+      });
+      expect(code).toBe(2);
+      expect(logs.join('\n')).toMatch(/::error::.*FILE_TOO_LARGE/);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   describe('audit #9 and #16: invalid input and lockfile location', () => {
     async function runIn(dir: string, extra: Record<string, string> = {}) {
       const logs: string[] = [];

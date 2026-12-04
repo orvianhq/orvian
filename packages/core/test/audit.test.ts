@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RequestCache } from '../src/cache';
 import { parsePackageLock } from '../src/lockfileParser';
+import { fetchJsonWithRetry } from '../src/http';
 import { queryOsvVulnerabilities } from '../src/osvClient';
 import { runLockfileScan } from '../src/scanner';
 import { formatDiffTable, formatScanTable } from '../src/formatters';
@@ -497,5 +498,45 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     const pkg = entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA');
     const diff = compareSnapshots(await scan(pkg), await scan(pkg));
     expect(diff.dependencyChanges).toEqual([]);
+  });
+});
+
+describe('audit #14 and #15: response limits and redirects', () => {
+  const url = 'https://api.osv.dev/v1/vulns/GHSA-test';
+
+  it('applies the timeout to reading the body, not only to the headers', async () => {
+    const neverEnds = vi.fn<typeof fetch>(async () =>
+      new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"id":')); } }), {
+        status: 200,
+      }),
+    );
+    const started = Date.now();
+    await expect(
+      fetchJsonWithRetry(url, { fetchImpl: neverEnds, timeoutMs: 150, retries: 0 }),
+    ).rejects.toThrow(/timed out/i);
+    expect(Date.now() - started).toBeLessThan(3000);
+  }, 5000);
+
+  it('rejects response bodies larger than the limit', async () => {
+    const big = vi.fn<typeof fetch>(async () => new Response('x'.repeat(2 * 1024 * 1024), { status: 200 }));
+    await expect(
+      fetchJsonWithRetry(url, { fetchImpl: big, retries: 0, maxBytes: 1024 * 1024 }),
+    ).rejects.toThrow(/too large/i);
+    expect(big).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses redirects and responses served from a non-allowlisted origin', async () => {
+    let seenRedirect: RequestRedirect | undefined;
+    const redirected = vi.fn<typeof fetch>(async (_input, init) => {
+      seenRedirect = init?.redirect;
+      const res = new Response('{"id":"x"}', { status: 200 });
+      Object.defineProperty(res, 'url', { value: 'https://evil.example/data' });
+      return res;
+    });
+    await expect(fetchJsonWithRetry(url, { fetchImpl: redirected, retries: 2 })).rejects.toThrow(
+      /disallowed origin/i,
+    );
+    expect(seenRedirect).toBe('error');
+    expect(redirected).toHaveBeenCalledTimes(1);
   });
 });

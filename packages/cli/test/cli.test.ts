@@ -12,6 +12,41 @@ function makeResponse(body: unknown, status = 200): Response {
 }
 
 describe('Orvian CLI', () => {
+  it('rejects oversized lockfiles and snapshots before reading them (audit #15)', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-big-'));
+    try {
+      // Sparse files: no disk or memory is used unless something reads them.
+      const big = path.join(tmpDir, 'package-lock.json');
+      await fs.writeFile(big, '');
+      await fs.truncate(big, 600 * 1024 * 1024);
+      const snap = path.join(tmpDir, 'baseline.json');
+      await fs.writeFile(snap, '');
+      await fs.truncate(snap, 600 * 1024 * 1024);
+
+      let err = '';
+      const started = Date.now();
+      const code = await runCli(['scan', '--local-only'], {
+        stdout: () => {},
+        stderr: (t) => (err += t),
+        cwd: tmpDir,
+      });
+      expect(code).toBe(2);
+      expect(err).toMatch(/FILE_TOO_LARGE.*15 MB/);
+
+      let err2 = '';
+      const code2 = await runCli(['compare', 'baseline.json', '--local-only'], {
+        stdout: () => {},
+        stderr: (t) => (err2 += t),
+        cwd: tmpDir,
+      });
+      expect(code2).toBe(2);
+      expect(err2).toMatch(/too large/i);
+      expect(Date.now() - started).toBeLessThan(2000);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('does not echo control sequences from an invalid lockfile to the terminal (audit #11)', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-esc-'));
     try {
