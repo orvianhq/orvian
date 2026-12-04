@@ -540,3 +540,26 @@ describe('audit #14 and #15: response limits and redirects', () => {
     expect(redirected).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('plain-language guidance for packages that are not checked', () => {
+  const mirror = lockfile({
+    '': { dependencies: { lodash: '4' } },
+    'node_modules/lodash': {
+      version: '4.17.20',
+      resolved: 'https://artifactory.example.com/api/npm/npm-remote/lodash/-/lodash-4.17.20.tgz',
+    },
+  });
+
+  it('tells web and report readers why and how to accept it', async () => {
+    const snap = await runLockfileScan(mirror, 'package-lock.json', {
+      cache: new RequestCache({ persistence: null }),
+    });
+    const warning = snap.warnings.find((w) => w.startsWith('Not checked:')) ?? '';
+    expect(warning).toMatch(/could not confirm .*public npm registry/i);
+    expect(warning).toMatch(/--allow-unchecked-sources/);
+    const table = formatScanTable(snap, false);
+    expect(table).toMatch(/Status: partial \(some packages not checked\)/);
+    expect(table).not.toMatch(/unchecked-sources\)/);
+    expect(table).toMatch(/Not checked: .*If this is expected.*--allow-unchecked-sources/);
+  });
+});
