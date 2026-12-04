@@ -384,6 +384,55 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(logs).toMatch(/::warning::.*evil\.example\.com/);
     });
 
+    const emptyLock = JSON.stringify({ name: 'pr', lockfileVersion: 3, packages: { '': {} } });
+
+    it('fails (exit 1) by default when a newly added dependency resolves from a host not in allowed-sources', async () => {
+      const { code, logs } = await runPr(emptyLock, lock('evil.example.com', sha('A')), {
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+        'INPUT_ALLOW-PARTIAL': 'true',
+      });
+      expect(code).toBe(1);
+      expect(logs).toMatch(/::error::.*lodash \(new: evil\.example\.com\).*allowed-sources/);
+    });
+
+    it('accepts a newly added dependency from registry.npmjs.org with the default allowed-sources', async () => {
+      const { code, logs } = await runPr(emptyLock, lock('registry.npmjs.org', sha('A')));
+      expect(code).toBe(0);
+      expect(logs).not.toMatch(/::error::/);
+    });
+
+    it('accepts a newly added dependency from a host listed in allowed-sources', async () => {
+      const { code } = await runPr(emptyLock, lock('npm.corp.example', sha('A')), {
+        'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org,npm.corp.example',
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+      });
+      expect(code).toBe(0);
+    });
+
+    it('only warns about a newly added disallowed host when fail-on-source-change is false', async () => {
+      const { code, logs } = await runPr(emptyLock, lock('evil.example.com', sha('A')), {
+        'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+      });
+      expect(code).toBe(0);
+      expect(logs).toMatch(/::warning::.*lodash \(new: evil\.example\.com\)/);
+    });
+
+    it('does not fail on a newly added workspace link', async () => {
+      const workspaceLock = JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { workspaces: ['packages/app'] },
+          'node_modules/app': { resolved: 'packages/app', link: true },
+          'packages/app': { name: 'app', version: '1.0.0' },
+        },
+      });
+      const { code, logs } = await runPr(emptyLock, workspaceLock);
+      expect(logs).not.toMatch(/allowed-sources/);
+      expect(code).toBe(0);
+    });
+
     it('rejects an invalid allowed-sources value with exit 2', async () => {
       const { code, logs } = await runPr(
         lock('registry.npmjs.org', sha('A')),
