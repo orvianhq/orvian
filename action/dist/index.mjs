@@ -1448,7 +1448,7 @@ function computeDependencyPaths(dependencies, adjacency) {
   }
 }
 function parsePackageLock(rawText, fileName = "package-lock.json") {
-  const byteSize = new TextEncoder().encode(rawText).byteLength;
+  const byteSize = rawText.length > MAX_LOCKFILE_BYTES || rawText.length * 3 <= MAX_LOCKFILE_BYTES ? rawText.length : new TextEncoder().encode(rawText).byteLength;
   if (byteSize > MAX_LOCKFILE_BYTES) {
     throw new LockfileParseError(
       "FILE_TOO_LARGE",
@@ -1703,12 +1703,22 @@ var HttpError = class extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 };
+var DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+var UpstreamPolicyError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "UpstreamPolicyError";
+  }
+};
+function isAllowedOrigin(origin, allowedOrigins) {
+  return GLOBAL_ALLOWED_ORIGINS.has(origin) && (!allowedOrigins || allowedOrigins.has(origin));
+}
 function assertAllowedUpstreamUrl(rawUrl, allowedOrigins = GLOBAL_ALLOWED_ORIGINS) {
   const url = new URL(rawUrl);
   if (url.protocol !== "https:") {
     throw new Error(`Blocked non-HTTPS upstream request: ${url.protocol}`);
   }
-  if (!GLOBAL_ALLOWED_ORIGINS.has(url.origin) || !allowedOrigins.has(url.origin)) {
+  if (!isAllowedOrigin(url.origin, allowedOrigins)) {
     throw new Error(`Blocked request to disallowed origin: ${url.origin}`);
   }
   return url;
@@ -1746,7 +1756,52 @@ function sleep(ms, signal) {
 function isRetryableStatus(status) {
   return status === 429 || status === 502 || status === 503 || status === 504;
 }
-async function fetchWithRetry(rawUrl, options = {}) {
+function tooLarge(maxBytes) {
+  return new UpstreamPolicyError(
+    `Upstream response too large (limit ${Math.round(maxBytes / (1024 * 1024))} MB).`
+  );
+}
+async function readBodyLimited(response, maxBytes, signal) {
+  const declared = Number(response.headers?.get?.("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge(maxBytes);
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) throw tooLarge(maxBytes);
+    return text;
+  }
+  const reader = response.body.getReader();
+  const onAbort = () => {
+    reader.cancel().catch(() => {
+    });
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {
+        });
+        throw tooLarge(maxBytes);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+async function requestWithRetry(rawUrl, options, consume) {
   const url = assertAllowedUpstreamUrl(rawUrl, options.allowedOrigins);
   const {
     method = "GET",
@@ -1771,10 +1826,16 @@ async function fetchWithRetry(rawUrl, options = {}) {
         method,
         body,
         headers,
+        // Never follow redirects: the allowlist applies to every hop.
+        redirect: "error",
         signal: controller.signal
       });
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onParentAbort);
+      if (response.url) {
+        const finalOrigin = new URL(response.url).origin;
+        if (!isAllowedOrigin(finalOrigin, options.allowedOrigins)) {
+          throw new UpstreamPolicyError(`Blocked response from disallowed origin: ${finalOrigin}`);
+        }
+      }
       if (!response.ok) {
         const retryAfterMs = parseRetryAfter(response.headers?.get?.("Retry-After") ?? null);
         const err = new HttpError(
@@ -1783,6 +1844,8 @@ async function fetchWithRetry(rawUrl, options = {}) {
           retryAfterMs
         );
         if (attempt < retries && isRetryableStatus(response.status)) {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onParentAbort);
           attempt++;
           const backoff = retryAfterMs ?? Math.min(400 * Math.pow(2, attempt - 1), 3e3);
           await sleep(backoff, signal);
@@ -1790,14 +1853,17 @@ async function fetchWithRetry(rawUrl, options = {}) {
         }
         throw err;
       }
-      return response;
+      const result = await consume(response, controller.signal);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+      return result;
     } catch (error) {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onParentAbort);
       if (signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
-      if (error instanceof HttpError) {
+      if (error instanceof HttpError || error instanceof UpstreamPolicyError) {
         throw error;
       }
       if (attempt < retries) {
@@ -1813,9 +1879,16 @@ async function fetchWithRetry(rawUrl, options = {}) {
     }
   }
 }
+async function fetchTextWithRetry(rawUrl, options = {}) {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  return requestWithRetry(
+    rawUrl,
+    options,
+    (response, signal) => readBodyLimited(response, maxBytes, signal)
+  );
+}
 async function fetchJsonWithRetry(rawUrl, options = {}) {
-  const response = await fetchWithRetry(rawUrl, options);
-  return await response.json();
+  return JSON.parse(await fetchTextWithRetry(rawUrl, options));
 }
 async function runWithConcurrency(items, concurrency, worker, signal) {
   if (items.length === 0) return;
@@ -2754,6 +2827,13 @@ async function runGitHubActionUnchecked(options, log) {
     lockfileStat = await fs.lstat(resolvedLockfile);
   } catch {
     command("error", `Could not read lockfile at "${relLockfile}".`);
+    return 2;
+  }
+  if (lockfileStat.size > MAX_LOCKFILE_BYTES) {
+    command(
+      "error",
+      `Lockfile error (FILE_TOO_LARGE): "${relLockfile}" exceeds the 15 MB size limit (${(lockfileStat.size / (1024 * 1024)).toFixed(1)} MB).`
+    );
     return 2;
   }
   if (lockfileStat.isSymbolicLink()) {

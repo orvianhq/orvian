@@ -231,7 +231,12 @@ function computeDependencyPaths(
 }
 
 export function parsePackageLock(rawText: string, fileName = 'package-lock.json'): ParsedLockfile {
-  const byteSize = new TextEncoder().encode(rawText).byteLength;
+  // UTF-8 needs at least one byte and at most three per UTF-16 code unit, so the string
+  // length usually settles the question without encoding a full copy.
+  const byteSize =
+    rawText.length > MAX_LOCKFILE_BYTES || rawText.length * 3 <= MAX_LOCKFILE_BYTES
+      ? rawText.length
+      : new TextEncoder().encode(rawText).byteLength;
   if (byteSize > MAX_LOCKFILE_BYTES) {
     throw new LockfileParseError(
       'FILE_TOO_LARGE',
