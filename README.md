@@ -75,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # needed for compare-base on pull requests
+          fetch-depth: 0 # required: the base branch must be in the checkout
           persist-credentials: false
       - uses: orvianhq/orvian@<full-commit-sha>
         with:
@@ -83,6 +83,8 @@ jobs:
           compare-base: 'true'
           fail-on-new: high
 ```
+
+**`fetch-depth: 0` is required for pull request comparisons.** With the default shallow checkout the base branch is not available. If `fail-on-new` is set and the base lockfile cannot be read, the action fails closed with exit code `2` instead of passing. If the base branch exists but has no lockfile yet, every dependency counts as new.
 
 The action needs no token. It reads the lockfile from the workspace, on `pull_request` events reads the base branch lockfile with `git show`, writes a Markdown job summary and optional JSON/SARIF files. All inputs and outputs are documented in [`action.yml`](action.yml).
 
