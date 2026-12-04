@@ -10,7 +10,7 @@ const outFile = path.join(pkgDir, 'dist', 'orvian.mjs');
 await fs.mkdir(path.dirname(outFile), { recursive: true });
 
 await build({
-  entryPoints: [path.join(pkgDir, 'src', 'orvian.ts')],
+  entryPoints: [path.join(pkgDir, 'src', 'bin.ts')],
   outfile: outFile,
   bundle: true,
   platform: 'node',
