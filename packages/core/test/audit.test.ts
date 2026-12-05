@@ -936,3 +936,85 @@ describe('dependencySource never echoes a value it cannot parse (review B3)', ()
     expect(dependencySource(dep('ghp_tokenonly@github.com:o/r.git'))).toBe('github.com (scp-style git)');
   });
 });
+
+describe('lockfile entries are recorded and compared per lockfile path (review follow-up A)', () => {
+  const sha = (c: string) => `sha512-${c.repeat(86)}==`;
+  const top = { version: '1.0.0', resolved: 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz', integrity: sha('A') };
+  const scanPaths = (extra: Record<string, unknown>) =>
+    runLockfileScan(
+      lockfile({
+        '': { dependencies: { foo: '1.0.0', x: '1.0.0' } },
+        'node_modules/x': { version: '1.0.0', resolved: 'https://registry.npmjs.org/x/-/x-1.0.0.tgz' },
+        'node_modules/foo': top,
+        ...extra,
+      }),
+      'package-lock.json',
+      { localOnly: true },
+    );
+
+  it('keeps every path entry, including a second copy of the same name@version', async () => {
+    const snap = await scanPaths({
+      'node_modules/x/node_modules/foo': { version: '1.0.0', resolved: 'https://evil.example.com/foo/-/foo-1.0.0.tgz', integrity: sha('B') },
+    });
+    expect(snap.dependencies.filter((d) => d.name === 'foo')).toHaveLength(1);
+    expect(snap.lockfileEntries?.filter((e) => e.name === 'foo')).toEqual([
+      expect.objectContaining({ path: 'node_modules/foo', version: '1.0.0', integrity: sha('A'), sourceType: 'registry' }),
+      expect.objectContaining({
+        path: 'node_modules/x/node_modules/foo',
+        version: '1.0.0',
+        integrity: sha('B'),
+        resolvedUrl: 'https://evil.example.com/foo/-/foo-1.0.0.tgz',
+        sourceType: 'private-registry',
+      }),
+    ]);
+  });
+
+  it('reports a new nested copy with another source and integrity at an unchanged version', async () => {
+    const diff = compareSnapshots(
+      await scanPaths({}),
+      await scanPaths({
+        'node_modules/x/node_modules/foo': { version: '1.0.0', resolved: 'https://evil.example.com/foo/-/foo-1.0.0.tgz', integrity: sha('B') },
+      }),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind).sort()).toEqual(['integrity_changed', 'source_changed']);
+    expect(diff.dependencyChanges.find((c) => c.kind === 'integrity_changed')).toMatchObject({
+      packageName: 'foo',
+      relevantVersion: '1.0.0',
+      previousValue: sha('A').slice(0, 80),
+      currentValue: sha('B').slice(0, 80),
+    });
+  });
+
+  it('does not report a new nested copy that matches an existing copy of that version', async () => {
+    const diff = compareSnapshots(
+      await scanPaths({}),
+      await scanPaths({ 'node_modules/x/node_modules/foo': top }),
+    );
+    expect(diff.dependencyChanges).toEqual([]);
+  });
+
+  it('flags a nested registry copy whose integrity disagrees with the registry', async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/v1/querybatch')) {
+        const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+        return new Response(JSON.stringify({ results: body.queries.map(() => ({ vulns: [] })) }));
+      }
+      const name = url.includes('/foo/') ? 'foo' : 'x';
+      return new Response(JSON.stringify({ name, version: '1.0.0', dist: { integrity: name === 'foo' ? sha('A') : undefined } }));
+    });
+    const snap = await runLockfileScan(
+      lockfile({
+        '': { dependencies: { foo: '1.0.0', x: '1.0.0' } },
+        'node_modules/x': { version: '1.0.0', resolved: 'https://registry.npmjs.org/x/-/x-1.0.0.tgz' },
+        'node_modules/foo': top,
+        'node_modules/x/node_modules/foo': { ...top, integrity: sha('B') },
+      }),
+      'package-lock.json',
+      { fetchImpl, cache: new RequestCache({ persistence: null }) },
+    );
+    expect(snap.lockfileIssues).toEqual([
+      expect.objectContaining({ kind: 'integrity_mismatch', path: 'node_modules/x/node_modules/foo' }),
+    ]);
+  });
+});

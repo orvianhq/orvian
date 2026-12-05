@@ -819,6 +819,74 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(1);
     });
 
+    // Review follow-up A: entries are compared per lockfile path, not per name@version.
+    const pathLock = (entries: Record<string, { resolved: string; integrity: string }>) =>
+      JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { foo: '1.0.0', x: '1.0.0' } },
+          'node_modules/x': {
+            version: '1.0.0',
+            resolved: 'https://registry.npmjs.org/x/-/x-1.0.0.tgz',
+            integrity: sha('X'),
+          },
+          ...Object.fromEntries(
+            Object.entries(entries).map(([p, e]) => [p, { version: '1.0.0', ...e }]),
+          ),
+        },
+      });
+    const topFoo = { resolved: 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz', integrity: sha('A') };
+
+    it('fails (exit 1) when a nested copy at the same version adds a disallowed source and a different integrity', async () => {
+      const { code, logs } = await runPr(
+        pathLock({ 'node_modules/foo': topFoo }),
+        pathLock({
+          'node_modules/foo': topFoo,
+          'node_modules/x/node_modules/foo': {
+            resolved: 'https://evil.example.com/foo/-/foo-1.0.0.tgz',
+            integrity: sha('B'),
+          },
+        }),
+        { 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' },
+      );
+      expect(logs).toMatch(/::error::Integrity changed.*foo@1\.0\.0/);
+      expect(logs).toMatch(/::error::Changed or newly added dependencies.*foo \(registry\.npmjs\.org -> evil\.example\.com\)/);
+      expect(code).toBe(1);
+    });
+
+    it('fails (exit 1) when a nested git copy at the same version is added, on integrity alone when source checks are off', async () => {
+      const gitCopy = {
+        'node_modules/foo': topFoo,
+        'node_modules/x/node_modules/foo': {
+          resolved: 'git+ssh://git@github.com/x/foo.git#abc',
+          integrity: sha('B'),
+        },
+      };
+      const byDefault = await runPr(pathLock({ 'node_modules/foo': topFoo }), pathLock(gitCopy), {
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+      });
+      expect(byDefault.logs).toMatch(/::error::.*foo.*git\+ssh:\/\/github\.com/);
+      expect(byDefault.code).toBe(1);
+      const integrityOnly = await runPr(pathLock({ 'node_modules/foo': topFoo }), pathLock(gitCopy), {
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+        'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
+      });
+      expect(integrityOnly.logs).toMatch(/::error::Integrity changed.*foo@1\.0\.0/);
+      expect(integrityOnly.code).toBe(1);
+    });
+
+    it('compares each copy with the copy at the same path, not the first one at that version', async () => {
+      const mirrorFoo = { resolved: 'https://npm.corp.example/foo/-/foo-1.0.0.tgz', integrity: sha('B') };
+      const { code, logs } = await runPr(
+        pathLock({ 'node_modules/foo': topFoo, 'node_modules/x/node_modules/foo': mirrorFoo }),
+        pathLock({ 'node_modules/x/node_modules/foo': mirrorFoo }),
+        { 'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org,npm.corp.example', 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' },
+      );
+      expect(logs).not.toMatch(/Integrity changed/);
+      expect(code).toBe(0);
+    });
+
     it('still accepts a move between allowed hosts when the integrity is the same', async () => {
       const { code, logs } = await runPr(
         lock('npm-a.corp.example', sha('A')),
