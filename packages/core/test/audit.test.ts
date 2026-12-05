@@ -555,6 +555,51 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     expect(strengthened.dependencyChanges).toEqual([]);
   });
 
+  it('reports changed integrity at the same version even when the host also moved (review B1)', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+      await scan(entry('4.17.21', 'npm.mirror.example', 'sha512-BBB')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind).sort()).toEqual([
+      'integrity_changed',
+      'source_changed',
+    ]);
+    expect(diff.summary.sourceChanges).toBe(2);
+  });
+
+  it('reports changed integrity at the same version when another instance with a different source was dropped (review B1)', async () => {
+    const twoInstances = (integrity: string, withGitCopy: boolean) =>
+      runLockfileScan(
+        lockfile({
+          '': { dependencies: { lodash: '4' } },
+          'node_modules/lodash': entry('4.17.21', 'registry.npmjs.org', integrity),
+          ...(withGitCopy
+            ? {
+                'node_modules/a/node_modules/lodash': {
+                  version: '5.0.0',
+                  resolved: 'git+ssh://git@github.com/x/lodash.git#abc',
+                  integrity: 'sha512-AAA',
+                },
+              }
+            : {}),
+        }),
+        'package-lock.json',
+        { localOnly: true },
+      );
+    const diff = compareSnapshots(
+      await twoInstances('sha512-AAA', true),
+      await twoInstances('sha512-BBB', false),
+    );
+    const integrity = diff.dependencyChanges.find((c) => c.kind === 'integrity_changed');
+    expect(integrity).toMatchObject({
+      packageName: 'lodash',
+      relevantVersion: '4.17.21',
+      previousValue: 'sha512-AAA',
+      currentValue: 'sha512-BBB',
+    });
+    expect(diff.dependencyChanges.some((c) => c.kind === 'source_changed')).toBe(true);
+  });
+
   it('reports nothing when sources are unchanged', async () => {
     const pkg = entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA');
     const diff = compareSnapshots(await scan(pkg), await scan(pkg));
