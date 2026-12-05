@@ -893,26 +893,25 @@ function compareSnapshots(previous, current) {
         source: "lockfile",
         explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${currDeps.some((d) => dependencySource(d).startsWith("http://")) && !prevDeps.some((d) => dependencySource(d).startsWith("http://")) ? " The new source uses plain http, an insecure transport." : ""} Check that the new source is expected.`
       });
-    } else {
-      for (const currDep of currDeps) {
-        const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
-        const change = integrityChange(prevDep?.integrity, currDep.integrity);
-        if (!prevDep?.integrity || !change) continue;
-        const id = `${name}@${currDep.resolvedVersion}`;
-        sourceChanges++;
-        dependencyChanges.push({
-          id: `dep-int:${id}`,
-          kind: "integrity_changed",
-          classification: "security",
-          packageName: name,
-          relevantVersion: currDep.resolvedVersion,
-          previousValue: prevDep.integrity.slice(0, 80),
-          currentValue: currDep.integrity?.slice(0, 80) || "None",
-          observedAt,
-          source: "lockfile",
-          explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
-        });
-      }
+    }
+    for (const currDep of currDeps) {
+      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+      const change = integrityChange(prevDep?.integrity, currDep.integrity);
+      if (!prevDep?.integrity || !change) continue;
+      const id = `${name}@${currDep.resolvedVersion}`;
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-int:${id}`,
+        kind: "integrity_changed",
+        classification: "security",
+        packageName: name,
+        relevantVersion: currDep.resolvedVersion,
+        previousValue: prevDep.integrity.slice(0, 80),
+        currentValue: currDep.integrity?.slice(0, 80) || "None",
+        observedAt,
+        source: "lockfile",
+        explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
+      });
     }
     const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
     const currRep = selectRepresentativeMetadata(currDeps, current.metadataByKey);

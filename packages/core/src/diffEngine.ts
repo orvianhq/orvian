@@ -178,32 +178,33 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
             : ''
         } Check that the new source is expected.`,
       });
-    } else {
-      // Same version and source but integrity changed, was removed or was weakened.
-      for (const currDep of currDeps) {
-        const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
-        const change = integrityChange(prevDep?.integrity, currDep.integrity);
-        if (!prevDep?.integrity || !change) continue;
-        const id = `${name}@${currDep.resolvedVersion}`;
-        sourceChanges++;
-        dependencyChanges.push({
-          id: `dep-int:${id}`,
-          kind: 'integrity_changed',
-          classification: 'security',
-          packageName: name,
-          relevantVersion: currDep.resolvedVersion,
-          previousValue: prevDep.integrity.slice(0, 80),
-          currentValue: currDep.integrity?.slice(0, 80) || 'None',
-          observedAt,
-          source: 'lockfile',
-          explanation:
-            change === 'removed'
-              ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.`
-              : change === 'downgraded'
-                ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.`
-                : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
-        });
-      }
+    }
+
+    // Same version but integrity changed, was removed or was weakened. Checked whether or not
+    // the source set also changed: a host move must not hide a different tarball.
+    for (const currDep of currDeps) {
+      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+      const change = integrityChange(prevDep?.integrity, currDep.integrity);
+      if (!prevDep?.integrity || !change) continue;
+      const id = `${name}@${currDep.resolvedVersion}`;
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-int:${id}`,
+        kind: 'integrity_changed',
+        classification: 'security',
+        packageName: name,
+        relevantVersion: currDep.resolvedVersion,
+        previousValue: prevDep.integrity.slice(0, 80),
+        currentValue: currDep.integrity?.slice(0, 80) || 'None',
+        observedAt,
+        source: 'lockfile',
+        explanation:
+          change === 'removed'
+            ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.`
+            : change === 'downgraded'
+              ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.`
+              : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
+      });
     }
 
     // Metadata comparison for registry packages present in both scans

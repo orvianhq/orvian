@@ -376,7 +376,12 @@ describe('Orvian Node 24 GitHub Action', () => {
       });
     }
 
-    async function runPr(baseLock: string, headLock: string, extra: Record<string, string> = {}) {
+    async function runPr(
+      baseLock: string,
+      headLock: string,
+      extra: Record<string, string> = {},
+      fetchImpl?: typeof fetch,
+    ) {
       const dir = await gitRepo({ 'package-lock.json': baseLock });
       try {
         execFileSync('git', ['branch', '-q', 'main'], { cwd: dir });
@@ -384,6 +389,7 @@ describe('Orvian Node 24 GitHub Action', () => {
         const logs: string[] = [];
         const code = await runGitHubAction({
           cwd: dir,
+          fetchImpl,
           log: (m) => logs.push(m),
           env: {
             RUNNER_TEMP: dir,
@@ -587,6 +593,105 @@ describe('Orvian Node 24 GitHub Action', () => {
       });
       const { code, logs } = await runPr(emptyLock, workspaceLock);
       expect(logs).not.toMatch(/allowed-sources/);
+      expect(code).toBe(0);
+    });
+
+    /** OSV with no advisories; the public registry publishes `integrity` for every version. */
+    const registryPublishes = (integrity: string) =>
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
+        if (url.endsWith('/v1/querybatch')) {
+          const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          return json({ results: body.queries.map(() => ({ vulns: [] })) });
+        }
+        if (url.startsWith('https://registry.npmjs.org/')) {
+          return json({ name: 'lodash', version: '4.17.21', dist: { integrity } });
+        }
+        return json({}, 404);
+      });
+
+    const modes = [
+      { mode: 'local-only', extra: { 'INPUT_LOCAL-ONLY': 'true' }, fetch: () => undefined },
+      {
+        mode: 'non-local',
+        extra: { 'INPUT_LOCAL-ONLY': 'false' },
+        fetch: () => registryPublishes(sha('A')),
+      },
+    ] as const;
+
+    for (const { mode, extra, fetch: fetchFor } of modes) {
+      it(`fails (exit 1) when a package moves between allowed hosts and its integrity changes, ${mode} (review B1)`, async () => {
+        const { code, logs } = await runPr(
+          lock('registry.npmjs.org', sha('A')),
+          lock('npm.corp.example', sha('B')),
+          {
+            'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org,npm.corp.example',
+            'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+            ...extra,
+          },
+          fetchFor(),
+        );
+        expect(logs).toMatch(/::error::.*integrity.*lodash@4\.17\.21/i);
+        expect(code).toBe(1);
+      });
+
+      it(`fails (exit 1) when a package moves between two allowed mirrors and its integrity changes, ${mode} (review B1)`, async () => {
+        const { code, logs } = await runPr(
+          lock('npm-a.corp.example', sha('A')),
+          lock('npm-b.corp.example', sha('B')),
+          {
+            'INPUT_ALLOWED-SOURCES': 'npm-a.corp.example,npm-b.corp.example',
+            'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+            ...extra,
+          },
+          fetchFor(),
+        );
+        expect(logs).toMatch(/::error::.*integrity.*lodash@4\.17\.21/i);
+        expect(code).toBe(1);
+      });
+    }
+
+    it('fails (exit 1) local-only when a git copy is dropped and the registry copy changes integrity (review B1)', async () => {
+      const withCopies = (integrity: string, gitCopy: boolean) =>
+        JSON.stringify({
+          name: 'pr',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: '4.17.21' } },
+            'node_modules/lodash': {
+              version: '4.17.21',
+              resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+              integrity,
+            },
+            ...(gitCopy
+              ? {
+                  'node_modules/a/node_modules/lodash': {
+                    version: '5.0.0',
+                    resolved: 'git+ssh://git@github.com/x/lodash.git#abc',
+                    integrity: sha('A'),
+                  },
+                }
+              : {}),
+          },
+        });
+      const { code, logs } = await runPr(withCopies(sha('A'), true), withCopies(sha('B'), false), {
+        'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+      });
+      expect(logs).toMatch(/::error::.*integrity.*lodash@4\.17\.21/i);
+      expect(code).toBe(1);
+    });
+
+    it('still accepts a move between allowed hosts when the integrity is the same', async () => {
+      const { code, logs } = await runPr(
+        lock('npm-a.corp.example', sha('A')),
+        lock('npm-b.corp.example', sha('A')),
+        {
+          'INPUT_ALLOWED-SOURCES': 'npm-a.corp.example,npm-b.corp.example',
+          'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+        },
+      );
+      expect(logs).not.toMatch(/::error::/);
       expect(code).toBe(0);
     });
 
