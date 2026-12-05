@@ -46,41 +46,82 @@ export function isPublicNpmRegistryUrl(rawUrl: string): boolean {
   }
 }
 
-// "scheme://": an absolute URL with an authority, which the URL parser handles.
-const URL_WITH_AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
-// "//user:pass@" at the start of a protocol-relative value.
-const PROTOCOL_RELATIVE_USERINFO_RE = /^\/\/[^/?#]*@/;
+// A scheme of two or more characters (so "C:\\" is not one) followed by slashes or
+// backslashes: "https://", and also "https:/" and "https:\\", which URL parsers accept.
+const SCHEME_WITH_SLASHES_RE = /^[a-z][a-z0-9+.-]+:[/\\]+/i;
+// Special schemes are parsed as having an authority even with no slash ("https:user:pass@host").
+const SPECIAL_SCHEME_NO_SLASH_RE = /^(?:https?|wss?|ftp):(?![/\\])/i;
+// Protocol-relative "//host" (or "\\\\host").
+const PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
+// Schemes the URL parser normalizes; others keep their text form unless written with "://".
+const NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
+// "@" that starts a path segment and names an npm scope ("/@babel/core", "/@corp%2fsdk").
+const SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
 // "user:secret@" before the first slash (scp-like git remotes, bare host paths).
 // Requires a non-empty secret so values such as "npm:@scope/pkg" or "dir@1.0.0/x" are kept.
 const LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
 
 /**
+ * Splits a value with an authority into its prefix (scheme and slashes, or "//") and the
+ * rest. file: values without a host ("file:../x", "file:///x") are paths, where "@" is
+ * common, and are left out; "file://host/..." is treated like any other authority.
+ */
+function splitAuthority(value: string): { prefix: string; rest: string } | undefined {
+  if (/^file:(?![/\\]{2}(?![/\\]))/i.test(value)) return undefined;
+  const match =
+    SCHEME_WITH_SLASHES_RE.exec(value) ??
+    SPECIAL_SCHEME_NO_SLASH_RE.exec(value) ??
+    PROTOCOL_RELATIVE_RE.exec(value);
+  if (!match) return undefined;
+  return { prefix: match[0], rest: value.slice(match[0].length) };
+}
+
+/**
+ * Removes userinfo from what follows "scheme://": everything up to the last "@" before the
+ * host. This works on the raw text, so a secret containing an unencoded "/", "?", "#" or "@"
+ * is removed whole. An "@" that starts a scoped package path segment is part of the path.
+ * The cost of failing safe: a path with "@" inside a segment loses the text before it.
+ */
+function removeUserinfo(rest: string): string {
+  for (let at = rest.lastIndexOf('@'); at >= 0; at = at > 0 ? rest.lastIndexOf('@', at - 1) : -1) {
+    const prev = rest[at - 1];
+    const startsSegment = prev === '/' || prev === '\\';
+    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) continue;
+    return rest.slice(at + 1);
+  }
+  return rest;
+}
+
+/**
  * Strips username, password, query strings and fragments from a resolved value
  * so private registry tokens or credentials are never stored or displayed.
- * Absolute URLs with an authority are parsed; everything else (relative paths,
- * file:, github: and scp-like git values) is cleaned as text, keeping its form.
+ * Credentials are removed from the raw text first, so this does not depend on the value
+ * being a URL the parser accepts. Absolute http(s) URLs, and other values written with
+ * "scheme://", are then parsed; everything else (relative paths, file:, github: and
+ * scp-like git values) is cleaned as text, keeping its form.
  */
 export function stripUrlCredentials(rawUrl: unknown): string | undefined {
   if (typeof rawUrl !== 'string') return undefined;
   const trimmed = rawUrl.trim();
   if (!trimmed) return undefined;
-  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+  const authority = splitAuthority(trimmed);
+  const withoutUserinfo = authority
+    ? authority.prefix + removeUserinfo(authority.rest)
+    : trimmed;
+  if (NORMALIZED_SCHEME_RE.test(withoutUserinfo) || /^[a-z][a-z0-9+.-]+:\/\//i.test(withoutUserinfo)) {
     try {
-      const parsed = new URL(trimmed);
+      const parsed = new URL(withoutUserinfo);
       parsed.username = '';
       parsed.password = '';
       parsed.search = '';
       parsed.hash = '';
-      return parsed.toString();
+      return parsed.toString().slice(0, 300);
     } catch {
       // Not parseable: clean it as text below.
     }
   }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0]!;
-  const cleaned = withoutQuery
-    .replace(PROTOCOL_RELATIVE_USERINFO_RE, '//')
-    .replace(LEADING_USERINFO_RE, '')
-    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
+  let cleaned = withoutUserinfo.split(/[?#]/, 1)[0]!;
+  if (!authority) cleaned = cleaned.replace(LEADING_USERINFO_RE, '');
   return cleaned.slice(0, 300) || undefined;
 }
 

@@ -45,9 +45,41 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
   return entries.length > 0 ? entries.join('; ') : 'None';
 }
 
+// "[user@]host:path" (scp-like git remote): the host is the only part shown.
+const SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
+
+/** FNV-1a: tells two unparseable values apart without showing either of them. */
+function fingerprint(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * A label for a resolved value the URL parser rejects. The value is never shown: it may
+ * still hold a credential that could not be recognised. A fingerprint keeps a change from
+ * one such value to another a source change.
+ */
+function unparseableSource(value: string): string {
+  if (value.startsWith('//')) {
+    try {
+      return `//${new URL(`https:${value}`).host}`;
+    } catch {
+      // Fall through to the generic label.
+    }
+  }
+  const scp = SCP_LIKE_RE.exec(value);
+  if (scp) return `${scp[1]!.toLowerCase()} (scp-style git)`;
+  return `unparseable resolved value (fingerprint ${fingerprint(value)})`;
+}
+
 /**
  * Where a dependency is fetched from: the host for https, "http://host" for plain http (so a
  * move to insecure transport is a source change), or a short label for non-URL sources.
+ * Never the full value, which is not shown anywhere.
  */
 export function dependencySource(dep: DependencyRecord): string {
   if (dep.sourceType === 'local') return 'local';
@@ -58,7 +90,7 @@ export function dependencySource(dep: DependencyRecord): string {
     if (url.protocol === 'http:') return `http://${url.host}`;
     return url.host ? `${url.protocol}//${url.host}` : url.protocol;
   } catch {
-    return dep.resolvedUrl.slice(0, 80);
+    return unparseableSource(dep.resolvedUrl);
   }
 }
 

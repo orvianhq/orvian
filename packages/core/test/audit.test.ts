@@ -7,7 +7,7 @@ import { queryOsvVulnerabilities } from '../src/osvClient';
 import { runLockfileScan } from '../src/scanner';
 import { countThresholdBreaches, formatDiffTable, formatScanTable } from '../src/formatters';
 import { dependencyScope } from '../src/stats';
-import { compareSnapshots } from '../src/diffEngine';
+import { compareSnapshots, dependencySource } from '../src/diffEngine';
 import { exportSnapshotToMarkdown, exportSnapshotToSarif } from '../src/exporter';
 
 export function lockfile(
@@ -903,5 +903,32 @@ describe('GitHub import: redirects allowed only within https://api.github.com', 
     } finally {
       if (!hadDocument) delete g.document;
     }
+  });
+});
+
+describe('dependencySource never echoes a value it cannot parse (review B3)', () => {
+  const dep = (resolvedUrl: string) =>
+    ({ sourceType: 'unknown', resolvedUrl }) as unknown as Parameters<typeof dependencySource>[0];
+
+  it('returns a redacted label, not the value', () => {
+    for (const value of [
+      'https://user:s3c/ret@exa mple.com/foo.tgz',
+      'https://exa mple.com/s3cret-path/foo.tgz',
+      '../vendor/s3cret.tgz',
+    ]) {
+      const label = dependencySource(dep(value));
+      expect(label, value).not.toContain(value);
+      expect(label, value).not.toMatch(/s3c|ret|vendor|mple/);
+      expect(label, value).toMatch(/^unparseable resolved value/);
+    }
+  });
+
+  it('gives different unparseable values different labels, so a change is still a source change', () => {
+    expect(dependencySource(dep('../vendor/a.tgz'))).not.toBe(dependencySource(dep('../vendor/b.tgz')));
+    expect(dependencySource(dep('../vendor/a.tgz'))).toBe(dependencySource(dep('../vendor/a.tgz')));
+  });
+
+  it('labels an scp-style git value by its host only', () => {
+    expect(dependencySource(dep('ghp_tokenonly@github.com:o/r.git'))).toBe('github.com (scp-style git)');
   });
 });

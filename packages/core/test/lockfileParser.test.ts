@@ -257,6 +257,59 @@ describe('security and GitHub import helpers', () => {
     expect(stripUrlCredentials('vendor/foo@1.0.0/pkg.tgz')).toBe('vendor/foo@1.0.0/pkg.tgz');
   });
 
+  it('strips credentials whose password contains an unencoded /, # or ? (review B3)', () => {
+    const cases: Array<[string, string]> = [
+      ['https://user:s3c/ret@npm.example.com/foo/-/foo-1.0.0.tgz', 'https://npm.example.com/foo/-/foo-1.0.0.tgz'],
+      ['https://user:s3c#ret@npm.example.com/foo.tgz', 'https://npm.example.com/foo.tgz'],
+      ['https://user:s3c?ret@npm.example.com/foo.tgz', 'https://npm.example.com/foo.tgz'],
+      ['https://user:a/b?c#d@npm.example.com/foo.tgz?token=x#y', 'https://npm.example.com/foo.tgz'],
+      ['https://s3c/retTokenOnly@npm.example.com/foo.tgz', 'https://npm.example.com/foo.tgz'],
+      ['//user:s3c/ret@npm.example.com/foo.tgz', '//npm.example.com/foo.tgz'],
+      ['https:user:s3c/ret@npm.example.com/x', 'https://npm.example.com/x'],
+      ['git+https://x-access-token:ghs_s3c/ret@github.com/o/r.git#abc', 'git+https://github.com/o/r.git'],
+    ];
+    for (const [input, expected] of cases) {
+      const out = stripUrlCredentials(input);
+      expect(out, input).toBe(expected);
+      expect(out, input).not.toMatch(/user|s3c|ret|token|ghs_/);
+    }
+  });
+
+  it('strips credentials after a single slash or backslashes, which URL parsers accept (review B3)', () => {
+    const cases: Array<[string, string]> = [
+      ['https:/user:s3cret@npm.example.com/x', 'https://npm.example.com/x'],
+      ['https:///user:s3cret@npm.example.com/x', 'https://npm.example.com/x'],
+      ['https:\\\\user:s3cret@npm.example.com/x', 'https://npm.example.com/x'],
+      ['HTTPS:/USER:S3CRET@NPM.EXAMPLE.COM/x', 'https://npm.example.com/x'],
+    ];
+    for (const [input, expected] of cases) {
+      // WHATWG URL treats each of these as an https URL with credentials.
+      expect(new URL(input).password, input).not.toBe('');
+      const out = stripUrlCredentials(input);
+      expect(out, input).toBe(expected);
+      expect(out, input).not.toMatch(/user|s3c/i);
+    }
+  });
+
+  it('keeps @ in scoped package paths while stripping credentials before the host', () => {
+    expect(stripUrlCredentials('https://registry.npmjs.org/@babel/core/-/core-7.24.0.tgz')).toBe(
+      'https://registry.npmjs.org/@babel/core/-/core-7.24.0.tgz',
+    );
+    expect(stripUrlCredentials('https://npm.example.com/npm/@corp/sdk/-/sdk-1.0.0.tgz')).toBe(
+      'https://npm.example.com/npm/@corp/sdk/-/sdk-1.0.0.tgz',
+    );
+    expect(
+      stripUrlCredentials('https://user:s3c/ret@npm.example.com/@corp/sdk/-/sdk-1.0.0.tgz'),
+    ).toBe('https://npm.example.com/@corp/sdk/-/sdk-1.0.0.tgz');
+    expect(stripUrlCredentials('git+ssh://git@github.com/o/r.git#abc')).toBe(
+      'git+ssh://github.com/o/r.git',
+    );
+    // file: paths keep "@"; a file: URL with a host loses its userinfo.
+    expect(stripUrlCredentials('file:../vendor/foo@1.0.0/pkg.tgz')).toBe('file:../vendor/foo@1.0.0/pkg.tgz');
+    expect(stripUrlCredentials('file:///abs/foo@1.0.0/pkg.tgz')).toBe('file:///abs/foo@1.0.0/pkg.tgz');
+    expect(stripUrlCredentials('file://alice:s3c/ret@host/pkg.tgz')).toBe('file://host/pkg.tgz');
+  });
+
   it('strips scheme://user:pass@ credentials from values the URL parser rejects', () => {
     const unparseable = [
       'https://alice:secret@exa mple.com/pkg.tgz?token=abc',

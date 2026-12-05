@@ -57,26 +57,46 @@ function isPublicNpmRegistryUrl(rawUrl) {
     return false;
   }
 }
-var URL_WITH_AUTHORITY_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
-var PROTOCOL_RELATIVE_USERINFO_RE = /^\/\/[^/?#]*@/;
+var SCHEME_WITH_SLASHES_RE = /^[a-z][a-z0-9+.-]+:[/\\]+/i;
+var SPECIAL_SCHEME_NO_SLASH_RE = /^(?:https?|wss?|ftp):(?![/\\])/i;
+var PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
+var NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
+var SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
 var LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
+function splitAuthority(value) {
+  if (/^file:(?![/\\]{2}(?![/\\]))/i.test(value)) return void 0;
+  const match = SCHEME_WITH_SLASHES_RE.exec(value) ?? SPECIAL_SCHEME_NO_SLASH_RE.exec(value) ?? PROTOCOL_RELATIVE_RE.exec(value);
+  if (!match) return void 0;
+  return { prefix: match[0], rest: value.slice(match[0].length) };
+}
+function removeUserinfo(rest) {
+  for (let at = rest.lastIndexOf("@"); at >= 0; at = at > 0 ? rest.lastIndexOf("@", at - 1) : -1) {
+    const prev = rest[at - 1];
+    const startsSegment = prev === "/" || prev === "\\";
+    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) continue;
+    return rest.slice(at + 1);
+  }
+  return rest;
+}
 function stripUrlCredentials(rawUrl) {
   if (typeof rawUrl !== "string") return void 0;
   const trimmed = rawUrl.trim();
   if (!trimmed) return void 0;
-  if (URL_WITH_AUTHORITY_RE.test(trimmed)) {
+  const authority = splitAuthority(trimmed);
+  const withoutUserinfo = authority ? authority.prefix + removeUserinfo(authority.rest) : trimmed;
+  if (NORMALIZED_SCHEME_RE.test(withoutUserinfo) || /^[a-z][a-z0-9+.-]+:\/\//i.test(withoutUserinfo)) {
     try {
-      const parsed = new URL(trimmed);
+      const parsed = new URL(withoutUserinfo);
       parsed.username = "";
       parsed.password = "";
       parsed.search = "";
       parsed.hash = "";
-      return parsed.toString();
+      return parsed.toString().slice(0, 300);
     } catch {
     }
   }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
-  const cleaned = withoutQuery.replace(PROTOCOL_RELATIVE_USERINFO_RE, "//").replace(LEADING_USERINFO_RE, "").replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, "$1");
+  let cleaned = withoutUserinfo.split(/[?#]/, 1)[0];
+  if (!authority) cleaned = cleaned.replace(LEADING_USERINFO_RE, "");
   return cleaned.slice(0, 300) || void 0;
 }
 function parseRegistryTarballUrl(rawUrl) {
@@ -788,6 +808,26 @@ function formatScripts(scripts) {
   );
   return entries.length > 0 ? entries.join("; ") : "None";
 }
+var SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
+function fingerprint(value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+function unparseableSource(value) {
+  if (value.startsWith("//")) {
+    try {
+      return `//${new URL(`https:${value}`).host}`;
+    } catch {
+    }
+  }
+  const scp = SCP_LIKE_RE.exec(value);
+  if (scp) return `${scp[1].toLowerCase()} (scp-style git)`;
+  return `unparseable resolved value (fingerprint ${fingerprint(value)})`;
+}
 function dependencySource(dep) {
   if (dep.sourceType === "local") return "local";
   if (!dep.resolvedUrl) return "no resolved URL";
@@ -797,7 +837,7 @@ function dependencySource(dep) {
     if (url.protocol === "http:") return `http://${url.host}`;
     return url.host ? `${url.protocol}//${url.host}` : url.protocol;
   } catch {
-    return dep.resolvedUrl.slice(0, 80);
+    return unparseableSource(dep.resolvedUrl);
   }
 }
 function sourceSet(deps) {
