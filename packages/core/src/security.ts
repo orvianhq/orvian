@@ -296,6 +296,28 @@ export function integrityChange(
   return undefined;
 }
 
+/**
+ * The algorithm of a hash added at a strength above everything the previous entry listed
+ * ("sha1-X" to "sha512-Y" or "sha1-X sha512-Y"), or undefined. npm verifies the tarball
+ * against the strongest algorithm only, so this hash alone decides which content passes.
+ */
+export function addedStrongerAlgorithm(
+  previous: string | undefined,
+  current: string | undefined,
+): string | undefined {
+  const before = parseIntegrity(previous ?? '');
+  if (before.size === 0) return undefined;
+  const after = parseIntegrity(current ?? '');
+  const strongest = strongestAlgorithm(after);
+  if (strongest <= strongestAlgorithm(before)) return undefined;
+  return [...after.keys()].find((algo) => INTEGRITY_ALGORITHM_STRENGTH[algo] === strongest);
+}
+
+/** True when an SRI integrity string lists at least one hash of the given algorithm. */
+export function integrityHasAlgorithm(value: string, algorithm: string): boolean {
+  return parseIntegrity(value).has(algorithm);
+}
+
 // C0/C1 control characters (including ESC, CR, LF, BEL), DEL, and bidirectional overrides.
 const UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 

@@ -78,6 +78,8 @@ export interface SourceGateOptions {
   allowedSources: ReadonlySet<string>;
   failOnIntegrityChange: boolean;
   failOnSourceChange: boolean;
+  /** Fail on a stronger hash that could not be verified (default: only warn) */
+  failOnUnverifiedIntegrity?: boolean;
 }
 
 /** How the caller names its settings and baseline, so messages match its own interface. */
@@ -90,6 +92,10 @@ export interface SourceGateWording {
   integrityOff: string;
   /** Sentence telling the user how to only warn about disallowed sources */
   sourceOff: string;
+  /** Sentence telling the user how to fail on unverified hashes */
+  unverifiedOn?: string;
+  /** Sentence telling the user how to only warn about unverified hashes */
+  unverifiedOff?: string;
 }
 
 export interface SourceGateMessage {
@@ -137,6 +143,20 @@ export function runSourceGate(
       level: options.failOnSourceChange ? 'error' : 'warning',
       text: sanitizeText(
         `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ''}`,
+      ),
+    });
+  }
+  const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+  if (unverified.length > 0) {
+    const failOn = options.failOnUnverifiedIntegrity === true;
+    const hint = failOn ? wording.unverifiedOff : wording.unverifiedOn;
+    failed ||= failOn;
+    messages.push({
+      level: failOn ? 'error' : 'warning',
+      text: sanitizeText(
+        `Unverified integrity hash, compared with ${wording.baseline}: ${listChanges(
+          unverified.map((u) => `${u.packageName}@${u.version} (new ${u.algorithm} hash; ${u.reason})`),
+        )}. The package keeps its version, but its integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted.${hint ? ` ${hint}` : ''}`,
       ),
     });
   }

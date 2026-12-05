@@ -248,6 +248,19 @@ export interface DiffChange {
   explanation: string;
 }
 
+/**
+ * A package that kept its version while its integrity gained a stronger hash algorithm that
+ * could not be checked against the npm registry.
+ */
+export interface UnverifiedIntegrityUpgrade {
+  packageName: string;
+  version: string;
+  /** The new strongest algorithm, for example sha512 */
+  algorithm: string;
+  /** Why it could not be checked */
+  reason: string;
+}
+
 export interface SnapshotDiff {
   previousScanId: string;
   previousScanCreatedAt: string;
@@ -257,6 +270,8 @@ export interface SnapshotDiff {
   dependencyChanges: DiffChange[];
   metadataChanges: DiffChange[];
   unavailableMetadataComparisons: number;
+  /** Stronger-algorithm hashes added at the same version that could not be verified */
+  unverifiedIntegrityUpgrades: UnverifiedIntegrityUpgrade[];
   summary: {
     addedDependencies: number;
     removedDependencies: number;
