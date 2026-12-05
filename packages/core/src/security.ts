@@ -178,7 +178,7 @@ function strongestAlgorithm(parsed: Map<string, Set<string>>): number {
 }
 
 /** How a lockfile entry's integrity changed between two lockfiles, at the same version. */
-export type IntegrityChange = 'removed' | 'downgraded' | 'conflict';
+export type IntegrityChange = 'removed' | 'downgraded' | 'conflict' | 'added-hash';
 
 /**
  * Compares the integrity of one lockfile entry before and after a change.
@@ -186,7 +186,11 @@ export type IntegrityChange = 'removed' | 'downgraded' | 'conflict';
  * - conflict: an algorithm in common, but no hash value in common
  * - downgraded: the strongest algorithm is weaker than before (for example sha512 to
  *   sha1 only), even if a weaker hash still matches
- * Adding integrity, or adding a stronger algorithm, is not a change.
+ * - added-hash: a new hash value for an algorithm the previous entry already had
+ *   ("sha512-A" to "sha512-A sha512-B"). npm accepts a tarball that matches any hash of
+ *   the algorithm it checks, so the extra hash lets different content pass.
+ * Adding integrity, or adding a hash for an algorithm the previous entry did not have,
+ * is not a change.
  */
 export function integrityChange(
   previous: string | undefined,
@@ -198,6 +202,11 @@ export function integrityChange(
   if (after.size === 0) return 'removed';
   if (integrityConflicts(previous!, current!)) return 'conflict';
   if (strongestAlgorithm(after) < strongestAlgorithm(before)) return 'downgraded';
+  for (const [algo, hashes] of after) {
+    const known = before.get(algo);
+    if (!known) continue;
+    for (const h of hashes) if (!known.has(h)) return 'added-hash';
+  }
   return undefined;
 }
 

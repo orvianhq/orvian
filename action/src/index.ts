@@ -412,7 +412,7 @@ async function runGitHubActionUnchecked(
       command(
         failOnIntegrityChange ? 'error' : 'warning',
         sanitizeText(
-          `Integrity changed, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? ' Set fail-on-integrity-change: false to only warn.' : ''}`,
+          `Integrity changed, gained another hash for an algorithm it already had, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? ' Set fail-on-integrity-change: false to only warn.' : ''}`,
         ),
       );
     }

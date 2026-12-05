@@ -203,7 +203,9 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
             ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.`
             : change === 'downgraded'
               ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.`
-              : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
+              : change === 'added-hash'
+                ? `Integrity of ${id} gained another hash for an algorithm it already had, without a version change. npm accepts a tarball that matches any listed hash, so the lockfile no longer pins only the original content.`
+                : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
       });
     }
 
