@@ -1407,6 +1407,75 @@ function exportSnapshotToSarif(snapshot) {
   return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
 
+// packages/core/src/gate.ts
+var DEFAULT_ALLOWED_SOURCES = "registry.npmjs.org";
+var ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
+var MAX_LISTED_CHANGES = 10;
+function parseAllowedSources(raw, settingName = "allowed-sources") {
+  const hosts = raw.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
+  if (hosts.length === 0) {
+    throw new Error(`${settingName} must list at least one host, for example registry.npmjs.org.`);
+  }
+  for (const host of hosts) {
+    if (!ALLOWED_SOURCE_RE.test(host)) {
+      throw new Error(
+        `Invalid ${settingName} entry "${sanitizeText(host)}". Use host names such as registry.npmjs.org or npm.example.com:8443, without a scheme or path.`
+      );
+    }
+  }
+  return new Set(hosts);
+}
+function evaluateSourceGate(diff, current, allowedSources) {
+  const integrityChanges = [];
+  const disallowedSources = [];
+  for (const change of diff.dependencyChanges) {
+    if (change.kind === "integrity_changed") {
+      integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === "source_changed" || change.kind === "dependency_added") {
+      const added = change.kind === "dependency_added";
+      const sources = new Set(
+        current.dependencies.filter((d) => d.name === change.packageName && !(added && d.sourceType === "local")).map(dependencySource)
+      );
+      const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
+      if (disallowed.length > 0) {
+        disallowedSources.push(
+          added ? `${change.packageName} (new: ${disallowed.join(", ")})` : `${change.packageName} (${change.previousValue} -> ${disallowed.join(", ")})`
+        );
+      }
+    }
+  }
+  return { integrityChanges, disallowedSources };
+}
+function listChanges(items) {
+  const shown = items.slice(0, MAX_LISTED_CHANGES).join("; ");
+  const rest = items.length - MAX_LISTED_CHANGES;
+  return rest > 0 ? `${shown}; and ${rest} more` : shown;
+}
+function runSourceGate(diff, current, options, wording) {
+  const gate = evaluateSourceGate(diff, current, options.allowedSources);
+  const messages = [];
+  let failed = false;
+  if (gate.integrityChanges.length > 0) {
+    failed ||= options.failOnIntegrityChange;
+    messages.push({
+      level: options.failOnIntegrityChange ? "error" : "warning",
+      text: sanitizeText(
+        `Integrity changed, gained another hash for an algorithm it already had, was removed or was downgraded to a weaker hash algorithm without a version change, compared with ${wording.baseline}: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${options.failOnIntegrityChange ? ` ${wording.integrityOff}` : ""}`
+      )
+    });
+  }
+  if (gate.disallowedSources.length > 0) {
+    failed ||= options.failOnSourceChange;
+    messages.push({
+      level: options.failOnSourceChange ? "error" : "warning",
+      text: sanitizeText(
+        `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ""}`
+      )
+    });
+  }
+  return { failed, messages };
+}
+
 // packages/core/src/lockfileParser.ts
 var MAX_LOCKFILE_BYTES = 15 * 1024 * 1024;
 var MAX_PACKAGE_ENTRIES = 15e3;
@@ -2958,48 +3027,12 @@ async function appendOutput(filePath, key, value) {
 function escapeCommandData(value) {
   return value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
-var ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
-var MAX_LISTED_CHANGES = 10;
-function parseAllowedSources(raw) {
-  const hosts = raw.split(",").map((h) => h.trim().toLowerCase()).filter(Boolean);
-  if (hosts.length === 0) {
-    throw new Error("allowed-sources must list at least one host, for example registry.npmjs.org.");
-  }
-  for (const host of hosts) {
-    if (!ALLOWED_SOURCE_RE.test(host)) {
-      throw new Error(
-        `Invalid allowed-sources entry "${host}". Use host names such as registry.npmjs.org or npm.example.com:8443, without a scheme or path.`
-      );
-    }
-  }
-  return new Set(hosts);
-}
-function listChanges(items) {
-  const shown = items.slice(0, MAX_LISTED_CHANGES).join("; ");
-  const rest = items.length - MAX_LISTED_CHANGES;
-  return rest > 0 ? `${shown}; and ${rest} more` : shown;
-}
-function evaluateSourceGate(diff, current, allowedSources) {
-  const integrityChanges = [];
-  const disallowedSources = [];
-  for (const change of diff.dependencyChanges) {
-    if (change.kind === "integrity_changed") {
-      integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
-    } else if (change.kind === "source_changed" || change.kind === "dependency_added") {
-      const added = change.kind === "dependency_added";
-      const sources = new Set(
-        current.dependencies.filter((d) => d.name === change.packageName && !(added && d.sourceType === "local")).map(dependencySource)
-      );
-      const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
-      if (disallowed.length > 0) {
-        disallowedSources.push(
-          added ? `${change.packageName} (new: ${disallowed.join(", ")})` : `${change.packageName} (${change.previousValue} -> ${disallowed.join(", ")})`
-        );
-      }
-    }
-  }
-  return { integrityChanges, disallowedSources };
-}
+var ACTION_GATE_WORDING = {
+  allowedSources: "allowed-sources",
+  baseline: "the base branch",
+  integrityOff: "Set fail-on-integrity-change: false to only warn.",
+  sourceOff: "Set fail-on-source-change: false to only warn."
+};
 async function runGitHubAction(options) {
   const log = options?.log ?? ((m) => process.stdout.write(`${m}
 `));
@@ -3030,7 +3063,7 @@ async function runGitHubActionUnchecked(options, log) {
   const failOnSourceChange = getBoolInput(env, "fail-on-source-change", true);
   let allowedSources;
   try {
-    allowedSources = parseAllowedSources(getInput(env, "allowed-sources", "registry.npmjs.org"));
+    allowedSources = parseAllowedSources(getInput(env, "allowed-sources", DEFAULT_ALLOWED_SOURCES));
   } catch (err) {
     command("error", err instanceof Error ? err.message : String(err));
     return 2;
@@ -3181,27 +3214,14 @@ async function runGitHubActionUnchecked(options, log) {
     return 1;
   }
   if (diff) {
-    const gate = evaluateSourceGate(diff, current, allowedSources);
-    let gateFailed = false;
-    if (gate.integrityChanges.length > 0) {
-      gateFailed ||= failOnIntegrityChange;
-      command(
-        failOnIntegrityChange ? "error" : "warning",
-        sanitizeText(
-          `Integrity changed, gained another hash for an algorithm it already had, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? " Set fail-on-integrity-change: false to only warn." : ""}`
-        )
-      );
-    }
-    if (gate.disallowedSources.length > 0) {
-      gateFailed ||= failOnSourceChange;
-      command(
-        failOnSourceChange ? "error" : "warning",
-        sanitizeText(
-          `Changed or newly added dependencies resolve from a source not in allowed-sources (${[...allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to allowed-sources.${failOnSourceChange ? " Set fail-on-source-change: false to only warn." : ""}`
-        )
-      );
-    }
-    if (gateFailed) return 1;
+    const gate = runSourceGate(
+      diff,
+      current,
+      { allowedSources, failOnIntegrityChange, failOnSourceChange },
+      ACTION_GATE_WORDING
+    );
+    for (const message of gate.messages) command(message.level, message.text);
+    if (gate.failed) return 1;
   }
   if (baseUnreadableReason && needsBase) {
     if (failOnNewRaw !== "none") {
