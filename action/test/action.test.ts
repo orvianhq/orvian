@@ -682,6 +682,64 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(1);
     });
 
+    const mirrorEntry = (resolvedPath: string, integrity: string) =>
+      JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { foo: '1.0.0' } },
+          'node_modules/foo': {
+            version: '1.0.0',
+            resolved: `https://npm.example.com/${resolvedPath}`,
+            integrity,
+          },
+        },
+      });
+    const mirrorInputs = {
+      'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org,npm.example.com',
+      'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+    };
+
+    for (const { mode, extra, fetch: fetchFor } of modes) {
+      it(`fails (exit 1) when a mirror entry points at another tarball and appends a second sha512, ${mode} (review B2)`, async () => {
+        const { code, logs } = await runPr(
+          mirrorEntry('foo/-/foo-1.0.0.tgz', sha('A')),
+          mirrorEntry('evil/-/evil-9.9.9.tgz', `${sha('A')} ${sha('B')}`),
+          { ...mirrorInputs, ...extra },
+          fetchFor(),
+        );
+        expect(logs).toMatch(/::error::.*integrity.*foo@1\.0\.0/i);
+        expect(code).toBe(1);
+      });
+    }
+
+    it('fails (exit 1) when a second sha512 is appended on the public registry (review B2)', async () => {
+      const { code } = await runPr(
+        lock('registry.npmjs.org', sha('A')),
+        lock('registry.npmjs.org', `${sha('A')} ${sha('B')}`),
+      );
+      expect(code).toBe(1);
+    });
+
+    it('only warns about an appended hash when fail-on-integrity-change is false (review B2)', async () => {
+      const { code, logs } = await runPr(
+        mirrorEntry('foo/-/foo-1.0.0.tgz', sha('A')),
+        mirrorEntry('foo/-/foo-1.0.0.tgz', `${sha('A')} ${sha('B')}`),
+        { ...mirrorInputs, 'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false' },
+      );
+      expect(logs).toMatch(/::warning::.*integrity.*foo@1\.0\.0/i);
+      expect(code).toBe(0);
+    });
+
+    it('still accepts a stronger algorithm added alongside the matching hash', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', `sha1-${'C'.repeat(27)}=`),
+        lock('registry.npmjs.org', `sha1-${'C'.repeat(27)}= ${sha('A')}`),
+      );
+      expect(logs).not.toMatch(/::error::/);
+      expect(code).toBe(0);
+    });
+
     it('still accepts a move between allowed hosts when the integrity is the same', async () => {
       const { code, logs } = await runPr(
         lock('npm-a.corp.example', sha('A')),

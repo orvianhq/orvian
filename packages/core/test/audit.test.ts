@@ -600,6 +600,16 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     expect(diff.dependencyChanges.some((c) => c.kind === 'source_changed')).toBe(true);
   });
 
+  it('reports a second hash appended for an algorithm the entry already had (review B2)', async () => {
+    const diff = compareSnapshots(
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA')),
+      await scan(entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA sha512-BBB')),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['integrity_changed']);
+    expect(diff.dependencyChanges[0]!.explanation).toMatch(/another hash for an algorithm it already had/);
+    expect(diff.summary.sourceChanges).toBe(1);
+  });
+
   it('reports nothing when sources are unchanged', async () => {
     const pkg = entry('4.17.21', 'registry.npmjs.org', 'sha512-AAA');
     const diff = compareSnapshots(await scan(pkg), await scan(pkg));
