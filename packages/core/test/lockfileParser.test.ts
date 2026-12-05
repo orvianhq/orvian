@@ -478,3 +478,51 @@ describe('integrityChange', () => {
     expect(integrityChange('sha512-A sha1-C', 'sha1-C')).toBe('downgraded');
   });
 });
+
+describe('integrity algorithms other than sha1, sha256, sha384 and sha512 (review follow-up B)', () => {
+  const sha512 = `sha512-${'A'.repeat(86)}==`;
+  const parse = (integrity: string) =>
+    parsePackageLock(
+      JSON.stringify({
+        name: 'b',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { foo: '1.0.0' } },
+          'node_modules/foo': {
+            version: '1.0.0',
+            resolved: 'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz',
+            integrity,
+          },
+        },
+      }),
+    );
+
+  it('are a lockfile finding, also when appended to a valid sha512', () => {
+    for (const [integrity, algorithm] of [
+      [`${sha512} sha3-512-${'X'.repeat(86)}==`, 'sha3'],
+      [`${sha512} zz9-${'X'.repeat(20)}`, 'zz9'],
+      [`md5-${'X'.repeat(22)}==`, 'md5'],
+    ] as const) {
+      const issues = parse(integrity).issues;
+      expect(issues, integrity).toEqual([
+        expect.objectContaining({
+          kind: 'unsupported_integrity_algorithm',
+          path: 'node_modules/foo',
+          packageKey: 'foo@1.0.0',
+          actual: algorithm,
+        }),
+      ]);
+      expect(issues[0]!.message).toMatch(/node_modules\/foo: integrity of foo@1\.0\.0 uses a hash algorithm other than sha1, sha256, sha384 or sha512/);
+    }
+  });
+
+  it('are not reported for sha1, sha256, sha384 and sha512, in any case and combination', () => {
+    for (const integrity of [
+      sha512,
+      `sha1-${'C'.repeat(27)}= ${sha512}`,
+      `SHA256-${'Z'.repeat(43)}= sha384-${'Y'.repeat(64)}`,
+    ]) {
+      expect(parse(integrity).issues, integrity).toEqual([]);
+    }
+  });
+});
