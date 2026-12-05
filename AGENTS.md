@@ -26,6 +26,7 @@ Rebuild and commit `action/dist/index.mjs` after changing `packages/core/src` or
 - Outbound requests only to the HTTPS allowlist enforced by `assertAllowedUpstreamUrl` in `packages/core/src/http.ts` (`api.osv.dev`, `registry.npmjs.org`, `api.github.com`, `raw.githubusercontent.com`).
 - Validate package names, versions and GitHub `owner/repo` values before building URLs (`packages/core/src/security.ts`).
 - Exclude non-public registry packages from external lookups. Strip URL credentials before storing or printing.
+- Never store or print anything computed from an unstripped value (no hashes or fingerprints of secrets). Compare unstripped values in memory only.
 - Keep local-only mode and scope exclusions working in every entry point.
 - Never treat a failed or unavailable lookup as a clean result.
 - In the Action, call external programs with `execFileSync` and argument arrays only. Never pass input through a shell.

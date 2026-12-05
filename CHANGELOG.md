@@ -40,12 +40,46 @@ There are no open items from this review.
 - **A move from `https://` to `http://` on the same host was not a source change.** Plain-http sources are now recorded as `http://host`. The diff reports the move as an insecure-transport source change, and since `allowed-sources` cannot list them, the Action fails by default. (#33)
 - **The credential-stripping fallback for `scheme://user:pass@` values that the URL parser rejects had no test.** It now has one. (#34)
 
+A review of #31–#34 (2026-12-04) found the following. Each fix has a regression test that reproduced the problem first:
+
+- **An integrity change was not checked when the package's source also changed (high).** The integrity comparison only ran when a package's set of sources was unchanged. A hash conflict at the same version therefore passed in two cases: when the package moved between two allowed hosts (mirror users, any mode), or when another copy of the package from a different source was dropped (`--local-only`). Integrity is now compared whether or not the source changed. (#36)
+- **A second hash for an algorithm the entry already had was not reported.** `sha512-A` → `sha512-A sha512-B` counted as unchanged because one hash was shared. npm accepts a tarball that matches either hash, so on a mirror a pull request could point a package at different content with no signal. It is now `integrity_changed`, and the Action fails on it by default. (#37)
+- **Some credential forms were not stripped and reached output.** These were kept:
+  - passwords with an unencoded `/`, `?` or `#`
+  - `https:/user:pass@host` (one slash)
+  - values the URL parser rejects, which were echoed as the dependency source
+
+  They reached Action annotations, `orvian compare` output and `orvian snapshot` files. Credentials are now removed from the raw text, and unparseable values are never printed. A baseline snapshot written by an older version is stripped again when read. (#38)
+- **Ambiguous credentials are redacted whole.** If a password ends in `/` right before what looks like a scoped package path (`https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz`), the value is replaced with a redacted form instead of being guessed at (since #46 without a fingerprint). Scoped package paths and `host:port` registry URLs still display normally. Also adds regression tests for the review's X4 case (copy dropped + integrity change) in non-local mode. (#41)
+- **The private core package used an unclaimed npm scope.** `@orvian/core` was listed in the published `@orvianlabs/cli` manifest's `devDependencies`. It is now `@orvianlabs/core` (still private), and the CLI manifest lists no packages; core is bundled. Code that imports `@orvian/core/<module>`, such as the web app's submodule checkout, must switch to `@orvianlabs/core/<module>`. (#39)
+- **The CLI had no source or integrity gate.** `orvian compare` printed `integrity_changed` and `source_changed` but exited 0. The gate now lives in `packages/core` and the CLI and Action share it. `orvian compare` gains `--allowed-sources`, `--fail-on-integrity-change` / `--no-fail-on-integrity-change` and `--fail-on-source-change` / `--no-fail-on-source-change`, with the Action's defaults and exit codes. (#40)
+- **A stronger hash algorithm that cannot be verified is now named.** npm verifies a tarball against the strongest algorithm only, so `sha1-X` → `sha512-Y` (or `sha1-X sha512-Y`) at the same version lets the new hash decide what is installed. Orvian can check it against the registry only for `registry.npmjs.org` packages in non-local scans. In other cases (`--local-only`, mirror hosts in any mode, or no published hash of that algorithm) the CLI and Action now print an `Unverified integrity hash` warning naming the package, and the job summary lists it. It does not fail by default. `fail-on-unverified-integrity: 'true'` / `--fail-on-unverified-integrity` makes it exit 1. (#42)
+- **A nested copy of an unchanged version was invisible.** Lockfile entries with the same name and version were merged, keeping the first entry's `resolved` and `integrity`. Adding `node_modules/x/node_modules/foo` at the same version as the top-level `foo`, from another host or with another integrity, therefore passed. Entries are now recorded per lockfile path. Sources and integrity are compared for each path, and the registry integrity check runs for each. This also stops a copy from being compared with the wrong copy of the same version. (#44)
+- **Integrity hashes in other algorithms were ignored.** `sha512-A` → `sha512-A sha3-512-X` (or an unknown algorithm) counted as unchanged. Orvian cannot check such hashes, and a client that prefers that algorithm would verify the tarball against it. Any algorithm other than `sha1`, `sha256`, `sha384` and `sha512` is now an `unsupported_integrity_algorithm` lockfile source finding (exit 1). (#45)
+- **Redacted values carried a fingerprint of the original value.** The 32-bit fingerprint in `[redacted:<fingerprint>]`, and in the label of unparseable values, could be used to test guesses of a weak password. Nothing computed from an unstripped value is shown or stored any more; the output is `[redacted]`. Within one run, the original values are compared in memory only. Against a snapshot file, two redacted values cannot be compared: `orvian compare` and the Action warn and exit 2 unless unchecked sources are allowed. (#46)
+- **Credential gaps in scp-style git values and dotless hosts.**
+  - scp-style values keep their user part only if it is exactly `git`; tokens such as `ghp_xxxx@github.com:o/r.git` were kept before.
+  - scp-style values now lose everything up to the last `@` before the host (`user:se/cret@github.com:o/r.git`).
+  - `https://abc/@registry.example.com/…`, where a scope-style `@` leaves a dotless host, is redacted whole.
+  - IPv6 literal hosts before a scoped path are no longer redacted.
+
+  (#47)
+- **Documentation.** The stronger-algorithm limitation, credential handling, per-path comparison, the new CLI flags and the remaining limitations are documented. (#43)
+
 ### Behaviour changes
 
 - New exit conditions: lockfile source findings (exit 1), packages that cannot be checked (exit 2 unless `--allow-unchecked-sources`), and an unreadable base lockfile with `fail-on-new` in the Action (exit 2).
 - New exit condition in the Action on pull requests (exit 1): integrity changed, removed or downgraded at the same version, or a changed or newly added dependency resolves from a host not in `allowed-sources` or over plain http. (#27, #31, #33)
-- New exit condition in the Action on pull requests (exit 2): the base lockfile cannot be read while `fail-on-new`, `fail-on-integrity-change` or `fail-on-source-change` is enabled. With default inputs, a shallow checkout now fails instead of passing. (#32)
-- New options: CLI `--allow-unchecked-sources`, Action inputs `allow-unchecked-sources`, `allowed-sources`, `fail-on-integrity-change` and `fail-on-source-change`, Action output `base-compared`.
+- New exit condition in the Action on pull requests (exit 2): the base lockfile cannot be read while `fail-on-new`, `fail-on-integrity-change`, `fail-on-source-change` or `fail-on-unverified-integrity` is enabled. With default inputs, a shallow checkout now fails instead of passing. (#32, #42)
+- New exit conditions (exit 1): a same-version integrity change is reported even when the source also changed (#36), and a second hash for an algorithm the entry already had counts as an integrity change (#37).
+- `orvian compare` now exits 1 by default on an integrity change, or on a changed or newly added dependency from a source not in `--allowed-sources`, as the Action does. It exits 2 for an invalid `--allowed-sources` value or conflicting switches. (#40)
+- A resolved value whose credentials cannot be separated safely is shown and stored as `https://[redacted]`. Unparseable values are labelled by host or as `[redacted]` instead of being echoed. (#38, #41, #46)
+- A changed redacted value is a source change within one run. Two redacted values that must be compared with a snapshot file cannot be compared: exit 2 unless `--allow-unchecked-sources` / `allow-unchecked-sources: true`. (#46)
+- New exit conditions (exit 1): a nested copy of a version with another source or integrity (#44), and an integrity hash in an algorithm other than `sha1`/`sha256`/`sha384`/`sha512` (#45).
+- scp-style git values keep only the user `git`; other user parts are removed. Scoped packages on a dotless host other than `localhost` are redacted whole. (#47)
+- Snapshots now include `lockfileEntries` (one per lockfile path). Older snapshots still load; their entries are derived from the dependency records. (#44)
+- New options: CLI `--allow-unchecked-sources`, `--allowed-sources`, `--fail-on-integrity-change` / `--no-fail-on-integrity-change`, `--fail-on-source-change` / `--no-fail-on-source-change` and `--fail-on-unverified-integrity`; Action inputs `allow-unchecked-sources`, `allowed-sources`, `fail-on-integrity-change`, `fail-on-source-change` and `fail-on-unverified-integrity`; Action output `base-compared`. (#40, #42)
+- The private core workspace package is renamed from `@orvian/core` to `@orvianlabs/core`. (#39)
 - Reports show three dependency scopes (production, optional, development) instead of two.
 - `--allow-partial` only covers upstream API failures.
 
