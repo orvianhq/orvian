@@ -49,6 +49,10 @@ One check only warns unless you turn it on:
 
 - `--fail-on-unverified-integrity` (default off, warn only): a package keeps its version but its `integrity` gains a stronger algorithm (for example `sha1` to `sha512`) that could not be checked against the npm registry. This applies with `--local-only`, for packages not resolved from `registry.npmjs.org`, or when the registry publishes no hash of that algorithm. npm verifies the strongest algorithm only, so the new hash alone decides which content is accepted.
 
+Sources and integrity are compared for each lockfile entry (each `packages` path), so a nested copy of an unchanged version that resolves from another host or has another integrity is reported.
+
+If a package's resolved values are shown as `[redacted]` in both the baseline snapshot and the lockfile, they cannot be compared: the snapshot keeps nothing of the original value. `orvian compare` then prints a warning naming the package and exits `2`, unless `--allow-unchecked-sources` is set.
+
 `--allowed-sources` takes host names, optionally with a port, without a scheme or path. An invalid value, `--x` together with `--no-x`, or a switch value other than `true`/`false` exits `2`.
 
 Run `orvian --help` for the full option list.
@@ -65,12 +69,12 @@ Without `--local-only`, package names and versions are sent to `api.osv.dev` and
 
 - `0`: completed without exceeding configured thresholds
 - `1`: `--fail-on` or `--fail-on-new` threshold exceeded, lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball), or `orvian compare` found an integrity change at the same version or a changed or new dependency from a source not in `--allowed-sources` (unless `--no-fail-on-integrity-change` / `--no-fail-on-source-change`), or an unverified stronger integrity hash with `--fail-on-unverified-integrity`
-- `2`: invalid usage (including an invalid `--allowed-sources` value or conflicting switches), missing or unsupported lockfile, or incomplete upstream data without `--allow-partial`
+- `2`: invalid usage (including an invalid `--allowed-sources` value or conflicting switches), missing or unsupported lockfile, incomplete upstream data without `--allow-partial`, or redacted sources that cannot be compared with the baseline snapshot without `--allow-unchecked-sources`
 
 ## Safety
 
 - Never installs, imports or executes analyzed packages.
-- Excludes packages from non-public registries from external lookups and strips URL credentials. Values whose credentials cannot be separated safely are redacted whole; scp-style git values with a bare token as the user part are kept (see the [repository README](https://github.com/orvianhq/orvian#credentials-in-resolved-urls)).
+- Excludes packages from non-public registries from external lookups and strips URL credentials. Values whose credentials cannot be separated safely are shown and stored only as `[redacted]`, with nothing computed from them. scp-style git values keep only the user `git`. See the [repository README](https://github.com/orvianhq/orvian#credentials-in-resolved-urls).
 
 ## License
 

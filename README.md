@@ -38,10 +38,16 @@ By default the CLI and Action send package names and versions to:
 
 User names, passwords, query strings and fragments are removed from `resolved` values before anything is stored or printed. This works on the raw text, so a password that contains an unencoded `/`, `?`, `#` or `@` is removed whole, and forms that URL parsers accept, such as `https:/user:pass@host`, are covered.
 
-- **Ambiguous values are redacted whole.** If Orvian cannot tell where a credential ends, for example a password ending in `/` right before what looks like a scoped package path (`https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz`), the value becomes `https://[redacted:<fingerprint>]`. The fingerprint is a 32-bit FNV-1a hash of the original value, so a change between two such values is still a source change. It does not contain the credential. But someone who knows the rest of the URL could test guesses of a weak password against it.
-- **Values the URL parser rejects are never printed.** Reports and annotations show only their host, or `unparseable resolved value (fingerprint …)`.
-- **Ordinary values are shown in full.** Scoped package paths (`/@scope/name/-/…`) and `host:port` registry URLs display normally.
-- **One form is kept: an scp-style git value whose user part is a token without a password,** such as `ghp_xxxx@github.com:org/repo.git`. A token in that position cannot be told apart from an ordinary user name like `git@github.com:org/repo.git`. The value is stored unchanged in snapshots (`resolvedUrl` in `orvian snapshot` output). Reports and annotations show only `github.com (scp-style git)`. Do not put tokens in git dependency URLs.
+- **Ambiguous values are redacted whole.** Sometimes Orvian cannot tell where a credential ends. The value then becomes `https://[redacted]`, keeping only the scheme. This happens in two cases:
+  - A password ends in `/` right before what looks like a scoped package path, as in `https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz`.
+  - Splitting at a scope-style `/@` leaves a "host" with no dot that is neither `localhost` nor an IP literal, as in `https://abc/@registry.example.com/…`.
+- **Nothing computed from the original value is shown or stored.** There is no hash or fingerprint, because a short hash of a weak password can be brute-forced. Values the URL parser rejects are shown only as their host or as `[redacted]`.
+- **Changes to a redacted value:**
+  - Within one run, the original values are compared in memory only. This covers `orvian compare` against a lockfile, and the Action comparing the base branch with the pull request. A change is reported as a source change from `[redacted]` to `[redacted]`.
+  - A snapshot file stores only `[redacted]`, so two redacted values can't be compared when one side comes from a snapshot file. `orvian compare` then prints a warning naming the package and exits `2`, unless `--allow-unchecked-sources` is set.
+  - Snapshots written by earlier versions may hold `[redacted:<fingerprint>]`. That fingerprint is dropped when the snapshot is read.
+- **scp-style git values keep only the user `git`.** `git@github.com:org/repo.git` is kept as is. Any other user part is removed, such as `ghp_xxxx@` or `user:se/cret@`: everything up to the last `@` before the host goes.
+- **Ordinary values are shown in full.** Scoped package paths (`/@scope/name/-/…`), `host:port` registry URLs, `localhost` and IP-literal hosts display normally.
 
 ## CLI
 
@@ -147,7 +153,12 @@ Every report lists them as `Not checked`, by reason. If any exist, the scan stat
 
 ## Lockfile source checks
 
-npm installs the tarball named by an entry's `resolved` URL (verified against `integrity`), not the `version` field. For packages on the public registry, Orvian checks that the tarball path matches the entry's name and version and, when registry metadata is fetched, that the lockfile `integrity` matches the registry's published `dist.integrity`. Disagreements are reported as lockfile source findings, the package is reported under the identity of the tarball, and the CLI and Action exit `1`.
+npm installs the tarball named by an entry's `resolved` URL (verified against `integrity`), not the `version` field. For packages on the public registry, Orvian checks two things:
+
+- the tarball path matches the entry's name and version
+- when registry metadata is fetched, the lockfile `integrity` matches the registry's published `dist.integrity`
+
+These checks run for every entry in the lockfile, including nested copies of a version that also appears elsewhere. An `integrity` that lists a hash in an algorithm other than `sha1`, `sha256`, `sha384` or `sha512` is also a finding. Disagreements are reported as lockfile source findings, the package is reported under the identity of the tarball, and the CLI and Action exit `1`.
 
 ## Limitations
 
@@ -158,7 +169,11 @@ npm installs the tarball named by an entry's `resolved` URL (verified against `i
 - **An integrity upgrade to a stronger hash algorithm is not reported as an integrity change and does not fail by default,** even when the stronger hash names different content. This covers a package that keeps its version while its `integrity` goes from, for example, `sha1-X` to `sha512-Y` with no hash in common, or to `sha1-X sha512-Y`.
   - It is checked only for packages resolved from `registry.npmjs.org` in a non-local scan, against the registry's published `dist.integrity`, and only when the registry publishes a hash of that algorithm.
   - It is not checked with `--local-only` / `local-only`, and not checked **in any mode** for packages on registry mirrors or other non-public hosts. In those cases Orvian prints an `Unverified integrity hash` warning naming the package. It fails only with `--fail-on-unverified-integrity` / `fail-on-unverified-integrity: 'true'`.
-- Credential stripping errs towards removing too much: a URL path with `@` inside a segment (other than a scoped package segment) loses the text before the `@`, and an ambiguous value is redacted whole. An scp-style git value with a bare token as its user part is kept (see [Credentials in `resolved` URLs](#credentials-in-resolved-urls)).
+- Credential stripping fails closed, at the cost of some false source changes. See [Credentials in `resolved` URLs](#credentials-in-resolved-urls).
+  - **`@` inside a path segment:** an `@` inside a URL path segment, other than a scoped package segment, is taken as the end of a user name and password. For example, `https://npm.example.com/files/a@b/foo-1.0.0.tgz` is read as host `b`. It is then reported as a source change to a host not in `allowed-sources`, which fails by default.
+  - **Dotless hosts with scoped packages:** a scoped package on a registry host without a dot is redacted whole, for example `https://verdaccio:4873/@corp/sdk/-/sdk-1.0.0.tgz`. Unscoped packages on such hosts are not affected. Against a snapshot file, such packages can't be compared and `orvian compare` exits `2` unless `--allow-unchecked-sources` is set.
+- Snapshots written before lockfile entries were recorded per path keep one `resolved` and `integrity` per name and version. Comparing against such a baseline treats every copy of a version as the first one. Write a new baseline snapshot to compare copies at nested paths.
+- Integrity hashes in algorithms other than `sha1`, `sha256`, `sha384` and `sha512` (for example `sha3-512`) cannot be compared or verified. Any such hash is a lockfile source finding (exit `1`), even next to a known hash.
 
 ## Documentation
 
