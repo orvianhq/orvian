@@ -530,3 +530,67 @@ describe('integrity algorithms other than sha1, sha256, sha384 and sha512 (revie
     }
   });
 });
+
+describe('credential gaps in scp-style and dotless-host values (review follow-up D)', () => {
+  it('keeps the user part of an scp-style git value only when it is exactly "git"', () => {
+    expect(stripUrlCredentials('git@github.com:o/r.git')).toBe('git@github.com:o/r.git');
+    for (const input of [
+      'ghp_tokenonly@github.com:o/r.git',
+      'deploy@github.com:o/r.git',
+      'GIT@github.com:o/r.git',
+      'git2@github.com:o/r.git',
+      'x-access-token:ghs_abc@github.com:o/r.git',
+    ]) {
+      expect(stripUrlCredentials(input), input).toBe('github.com:o/r.git');
+    }
+  });
+
+  it('removes everything up to the last @ before the host of an scp-style value', () => {
+    for (const input of [
+      'user:se/cret@github.com:o/r.git',
+      'user:se#cret@github.com:o/r.git',
+      'user:se?cret@github.com:o/r.git',
+      'user:se@cret@github.com:o/r.git',
+      'se/cret@github.com:o/r.git',
+    ]) {
+      const out = stripUrlCredentials(input);
+      expect(out, input).toBe('github.com:o/r.git');
+      expect(out, input).not.toMatch(/se|cret|user/);
+    }
+    expect(stripUrlCredentials('git@github.com:o/r.git#v1.0.0')).toBe('git@github.com:o/r.git');
+  });
+
+  it('redacts the whole value when a /@ split leaves a host without a dot', () => {
+    for (const input of [
+      'https://abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz',
+      'https://abc:8443/@registry.example.com/pkg/-/pkg-1.0.0.tgz',
+      'https://verdaccio/@corp/sdk/-/sdk-1.0.0.tgz',
+      '//abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz',
+    ]) {
+      const out = stripUrlCredentials(input);
+      expect(out, input).toMatch(/^(?:https:)?\/\/\[redacted\]$/);
+      expect(out, input).not.toMatch(/abc|verdaccio/);
+    }
+  });
+
+  it('still shows localhost, IP literals and dotted hosts before a scoped path normally', () => {
+    for (const url of [
+      'https://localhost:4873/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://localhost/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://127.0.0.1:4873/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://[::1]:4873/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://[2001:db8::1]/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://npm.example.com:8443/@corp/u/-/u-1.0.0.tgz',
+      'https://registry.npmjs.org/@babel/core/-/core-7.0.0.tgz',
+      'https://registry.npmjs.org/foo/-/foo-1.0.0.tgz',
+    ]) {
+      expect(stripUrlCredentials(url), url).toBe(url);
+    }
+    expect(stripUrlCredentials('https://u:p@npm.example.com/@corp/x/-/x-1.0.0.tgz')).toBe(
+      'https://npm.example.com/@corp/x/-/x-1.0.0.tgz',
+    );
+    expect(stripUrlCredentials('https://u:p@localhost:4873/@corp/x/-/x-1.0.0.tgz')).toBe(
+      'https://localhost:4873/@corp/x/-/x-1.0.0.tgz',
+    );
+  });
+});

@@ -25,6 +25,10 @@ const CREDENTIAL_RESOLVED: Record<string, string> = {
   s: 'git+https://QUSRS:XSEC11/YSEC11@github.com/o/s.git#abc',
   // Password ending in "/": the "@" looks like a scoped path segment, so the value is ambiguous.
   t: 'https://QUSRT:XSEC12/@registry.example.com/t/-/t-1.0.0.tgz',
+  // Review follow-up D: scp-style user parts other than "git", and a dotless "host".
+  u: 'QUSRU:XSEC13/YSEC13@github.com:o/u.git',
+  v: 'XSEC14@github.com:o/v.git',
+  w: 'https://XSEC15/@registry.example.com/w/-/w-1.0.0.tgz',
 };
 
 /** Ordinary values that must keep displaying normally next to the redacted ones. */
