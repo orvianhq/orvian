@@ -60,6 +60,8 @@ const SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
 // A plain authority: host name, IPv4 or bracketed IPv6, with an optional numeric port.
 const PLAIN_AUTHORITY_RE =
   /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
+// An scp-style git value ("user@host:path"): what follows an "@" when it is the host.
+const SCP_HOST_RE = /^[A-Za-z0-9.-]+:(?![/\\])/;
 // A ":" that is not a numeric port right before a "/" (or "\\").
 const NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
 // The form stripUrlCredentials gives a value it cannot split safely ("https://[redacted]").
@@ -120,9 +122,29 @@ function removeUserinfo(rest: string): string | undefined {
   if (firstScopeAt >= 0) {
     const beforeScope = rest.slice(userinfoEnd + 1, firstScopeAt);
     const authority = beforeScope.split(/[/\\]/, 1)[0]!;
-    if (NON_PORT_COLON_RE.test(beforeScope) || !PLAIN_AUTHORITY_RE.test(authority)) return undefined;
+    // The colons of a bracketed IPv6 literal are not port separators.
+    const withoutIpv6 = beforeScope.replace(/^\[[0-9a-f:.]+\]/i, '[]');
+    if (NON_PORT_COLON_RE.test(withoutIpv6) || !PLAIN_AUTHORITY_RE.test(authority)) return undefined;
+    // A password with no user ("abc/@host") also leaves a plain name: accept only hosts
+    // that look like one (a dot, localhost, or an IP literal).
+    const host = authority.replace(/:\d+$/, '').toLowerCase();
+    if (!host.startsWith('[') && !host.includes('.') && host !== 'localhost') return undefined;
   }
   return rest.slice(userinfoEnd + 1);
+}
+
+/**
+ * Userinfo of a value without "scheme://". For an scp-style git value ("user@host:path")
+ * everything up to the last "@" before the host goes, unless the user part is exactly
+ * "git" (the usual ssh user, not a secret). Otherwise a leading "user:password@" goes.
+ */
+function removeTextUserinfo(value: string): string {
+  for (let at = value.lastIndexOf('@'); at > 0; at = value.lastIndexOf('@', at - 1)) {
+    if (SCP_HOST_RE.test(value.slice(at + 1))) {
+      return value.slice(0, at) === 'git' ? value : value.slice(at + 1);
+    }
+  }
+  return value.replace(LEADING_USERINFO_RE, '');
 }
 
 /**
@@ -163,8 +185,9 @@ export function stripUrlCredentials(rawUrl: unknown): string | undefined {
       // Not parseable: clean it as text below.
     }
   }
-  let cleaned = withoutUserinfo.split(/[?#]/, 1)[0]!;
-  if (!authority) cleaned = cleaned.replace(LEADING_USERINFO_RE, '');
+  // Userinfo is removed before the query and fragment, which a password can contain.
+  if (!authority) withoutUserinfo = removeTextUserinfo(withoutUserinfo);
+  const cleaned = withoutUserinfo.split(/[?#]/, 1)[0]!;
   return cleaned.slice(0, 300) || undefined;
 }
 

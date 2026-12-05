@@ -63,6 +63,7 @@ var PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
 var NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
 var SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
 var PLAIN_AUTHORITY_RE = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
+var SCP_HOST_RE = /^[A-Za-z0-9.-]+:(?![/\\])/;
 var NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
 var REDACTED_VALUE_RE = /^((?:[a-z][a-z0-9+.-]+:)?)\/\/\[redacted(?::[0-9a-f]{8})?\]$/i;
 var REDACTED_LABEL = "[redacted]";
@@ -92,9 +93,20 @@ function removeUserinfo(rest) {
   if (firstScopeAt >= 0) {
     const beforeScope = rest.slice(userinfoEnd + 1, firstScopeAt);
     const authority = beforeScope.split(/[/\\]/, 1)[0];
-    if (NON_PORT_COLON_RE.test(beforeScope) || !PLAIN_AUTHORITY_RE.test(authority)) return void 0;
+    const withoutIpv6 = beforeScope.replace(/^\[[0-9a-f:.]+\]/i, "[]");
+    if (NON_PORT_COLON_RE.test(withoutIpv6) || !PLAIN_AUTHORITY_RE.test(authority)) return void 0;
+    const host = authority.replace(/:\d+$/, "").toLowerCase();
+    if (!host.startsWith("[") && !host.includes(".") && host !== "localhost") return void 0;
   }
   return rest.slice(userinfoEnd + 1);
+}
+function removeTextUserinfo(value) {
+  for (let at = value.lastIndexOf("@"); at > 0; at = value.lastIndexOf("@", at - 1)) {
+    if (SCP_HOST_RE.test(value.slice(at + 1))) {
+      return value.slice(0, at) === "git" ? value : value.slice(at + 1);
+    }
+  }
+  return value.replace(LEADING_USERINFO_RE, "");
 }
 function stripUrlCredentials(rawUrl) {
   if (typeof rawUrl !== "string") return void 0;
@@ -123,8 +135,8 @@ function stripUrlCredentials(rawUrl) {
     } catch {
     }
   }
-  let cleaned = withoutUserinfo.split(/[?#]/, 1)[0];
-  if (!authority) cleaned = cleaned.replace(LEADING_USERINFO_RE, "");
+  if (!authority) withoutUserinfo = removeTextUserinfo(withoutUserinfo);
+  const cleaned = withoutUserinfo.split(/[?#]/, 1)[0];
   return cleaned.slice(0, 300) || void 0;
 }
 function parseRegistryTarballUrl(rawUrl) {
