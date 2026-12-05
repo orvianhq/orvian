@@ -214,6 +214,24 @@ describe('orvian compare: source and integrity gate (review N2)', () => {
     expect((await compare(base, base, ['--allowed-sources='])).code).toBe(2);
   });
 
+  it('warns, without failing, about a stronger hash it could not verify', async () => {
+    const sha1 = `sha1-${'C'.repeat(27)}=`;
+    const { code, err } = await compare(
+      lockfile({ foo: registry('foo', sha1) }),
+      lockfile({ foo: registry('foo', sha('B')) }),
+    );
+    expect(err).toMatch(/Warning: Unverified integrity hash, compared with the baseline snapshot: foo@1\.0\.0 \(new sha512 hash; local-only scan/);
+    expect(err).toMatch(/--fail-on-unverified-integrity to fail on this/);
+    expect(code).toBe(0);
+    const strict = await compare(
+      lockfile({ foo: registry('foo', sha1) }),
+      lockfile({ foo: registry('foo', sha('B')) }),
+      ['--fail-on-unverified-integrity'],
+    );
+    expect(strict.err).toMatch(/Error: Unverified integrity hash/);
+    expect(strict.code).toBe(1);
+  });
+
   it('documents the new flags in --help', async () => {
     let out = '';
     await runCli(['--help'], { stdout: (t) => (out += t), stderr: () => {} });
@@ -224,6 +242,7 @@ describe('orvian compare: source and integrity gate (review N2)', () => {
       '--fail-on-source-change',
       '--no-fail-on-source-change',
       '--allow-unchecked-sources',
+      '--fail-on-unverified-integrity',
     ]) {
       expect(out).toContain(flag);
     }
