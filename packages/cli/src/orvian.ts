@@ -16,6 +16,12 @@ import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/secu
 import { normalizeStoredSnapshot } from '@orvianlabs/core/storage';
 import { validateSnapshot } from '@orvianlabs/core/snapshotSchema';
 import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvianlabs/core/coverage';
+import {
+  DEFAULT_ALLOWED_SOURCES,
+  parseAllowedSources,
+  runSourceGate,
+  type SourceGateWording,
+} from '@orvianlabs/core/gate';
 import type { ScanSnapshot } from '@orvianlabs/core/types';
 import {
   countNewAdvisoryThresholdBreaches,
@@ -70,10 +76,24 @@ Options:
   -h, --help                 Show this help text
   -v, --version              Show CLI version
 
+Compare options (source and integrity checks, as in the GitHub Action):
+  --allowed-sources <hosts>  Comma-separated hosts that changed or newly added dependencies
+                             may resolve from (default: registry.npmjs.org). Add your
+                             registry mirror here. Plain http sources are never allowed.
+  --fail-on-integrity-change Exit 1 if a package keeps its version but its integrity changes,
+                             gains another hash for an algorithm it already had, is removed
+                             or is downgraded to a weaker algorithm only (default: on)
+  --no-fail-on-integrity-change
+                             Only warn about those integrity changes
+  --fail-on-source-change    Exit 1 if a changed or newly added dependency resolves from a
+                             source not in --allowed-sources (default: on)
+  --no-fail-on-source-change Only warn about those sources
+
 Exit codes:
   0  Completed without exceeding failure thresholds
-  1  Failure threshold exceeded (--fail-on or --fail-on-new), or the lockfile
-     does not match what npm would install (lockfile source findings)
+  1  Failure threshold exceeded (--fail-on or --fail-on-new), the lockfile does not
+     match what npm would install (lockfile source findings), or compare found an
+     integrity change or a source not in --allowed-sources
   2  Invalid usage, unreadable lockfile, or incomplete scan (upstream failures unless
      --allow-partial; unchecked packages unless --allow-unchecked-sources)
 `;
@@ -120,6 +140,7 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     'fail-on',
     'fail-on-new',
     'exclude-scope',
+    'allowed-sources',
   ]);
 
   let i = 0;
@@ -163,6 +184,32 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     positionals: positionals.slice(1),
     flags,
   };
+}
+
+const CLI_GATE_WORDING: SourceGateWording = {
+  allowedSources: '--allowed-sources',
+  baseline: 'the baseline snapshot',
+  integrityOff: 'Pass --no-fail-on-integrity-change to only warn.',
+  sourceOff: 'Pass --no-fail-on-source-change to only warn.',
+};
+
+/**
+ * Reads an on-by-default switch: --name, --name=true|false, or --no-name.
+ * Throws on a conflicting pair or an invalid value (exit 2).
+ */
+function readSwitch(flags: ParsedArgs['flags'], name: string): boolean {
+  const on = flags[name];
+  const off = flags[`no-${name}`];
+  if (on !== undefined && off !== undefined) {
+    throw new Error(`--${name} and --no-${name} cannot be used together.`);
+  }
+  if (off !== undefined) {
+    if (off !== true) throw new Error(`--no-${name} does not take a value.`);
+    return false;
+  }
+  if (on === undefined || on === true || on === 'true') return true;
+  if (on === 'false') return false;
+  throw new Error(`Invalid value for --${name}: "${on}". Use true or false.`);
 }
 
 async function readLockfileText(lockfileFlag: string | undefined, cwd: string): Promise<{
@@ -395,6 +442,16 @@ export async function runCli(
         return 2;
       }
 
+      const allowedSourcesFlag = parsed.flags['allowed-sources'];
+      const gateOptions = {
+        allowedSources: parseAllowedSources(
+          typeof allowedSourcesFlag === 'string' ? allowedSourcesFlag : DEFAULT_ALLOWED_SOURCES,
+          '--allowed-sources',
+        ),
+        failOnIntegrityChange: readSwitch(parsed.flags, 'fail-on-integrity-change'),
+        failOnSourceChange: readSwitch(parsed.flags, 'fail-on-source-change'),
+      };
+
       const baseline = await readSnapshotFile(baselineArg, cwd);
       const currentSnapshotArg = parsed.positionals[1];
 
@@ -432,6 +489,13 @@ export async function runCli(
       }
 
       if (reportLockfileIssues(current, io)) return 1;
+
+      // Same checks, messages and order as the Action: before incomplete-scan exits.
+      const gate = runSourceGate(diff, current, gateOptions, CLI_GATE_WORDING);
+      for (const message of gate.messages) {
+        io.stderr(`${message.level === 'error' ? 'Error' : 'Warning'}: ${message.text}\n`);
+      }
+      if (gate.failed) return 1;
 
       const compareIncomplete = incompleteMessage(current, allowPartial);
       if (compareIncomplete) {

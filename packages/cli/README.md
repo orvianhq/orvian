@@ -48,7 +48,7 @@ Without `--local-only`, package names and versions are sent to `api.osv.dev` and
 ## Exit codes
 
 - `0`: completed without exceeding configured thresholds
-- `1`: `--fail-on` or `--fail-on-new` threshold exceeded, or lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball)
+- `1`: `--fail-on` or `--fail-on-new` threshold exceeded, lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball), or `orvian compare` found an integrity change at the same version or a changed or new dependency from a source not in `--allowed-sources` (unless `--no-fail-on-integrity-change` / `--no-fail-on-source-change`)
 - `2`: invalid usage, missing or unsupported lockfile, or incomplete upstream data without `--allow-partial`
 
 ## Safety

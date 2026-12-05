@@ -1,0 +1,144 @@
+// The source and integrity gate shared by the CLI (orvian compare) and the GitHub Action.
+import { dependencySource } from './diffEngine';
+import { sanitizeText } from './security';
+import type { ScanSnapshot, SnapshotDiff } from './types';
+
+/** Default for allowed-sources (Action) and --allowed-sources (CLI). */
+export const DEFAULT_ALLOWED_SOURCES = 'registry.npmjs.org';
+
+const ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
+const MAX_LISTED_CHANGES = 10;
+
+/**
+ * Parses a comma-separated list of hosts (host or host:port), compared case-insensitively.
+ * Schemes and paths are rejected, so a plain-http source can never be allowed.
+ * `settingName` is how the caller spells the setting in error messages.
+ */
+export function parseAllowedSources(raw: string, settingName = 'allowed-sources'): Set<string> {
+  const hosts = raw
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (hosts.length === 0) {
+    throw new Error(`${settingName} must list at least one host, for example registry.npmjs.org.`);
+  }
+  for (const host of hosts) {
+    if (!ALLOWED_SOURCE_RE.test(host)) {
+      throw new Error(
+        `Invalid ${settingName} entry "${sanitizeText(host)}". Use host names such as registry.npmjs.org or npm.example.com:8443, without a scheme or path.`,
+      );
+    }
+  }
+  return new Set(hosts);
+}
+
+export interface SourceGateResult {
+  /** "name@version" of packages whose integrity changed at the same version */
+  integrityChanges: string[];
+  /** Changed or newly added packages with a source not in the allowed list */
+  disallowedSources: string[];
+}
+
+/**
+ * Integrity changes at the same version, and changed or newly added dependencies that
+ * resolve from a source not in the allowed list.
+ */
+export function evaluateSourceGate(
+  diff: SnapshotDiff,
+  current: ScanSnapshot,
+  allowedSources: ReadonlySet<string>,
+): SourceGateResult {
+  const integrityChanges: string[] = [];
+  const disallowedSources: string[] = [];
+  for (const change of diff.dependencyChanges) {
+    if (change.kind === 'integrity_changed') {
+      integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === 'source_changed' || change.kind === 'dependency_added') {
+      const added = change.kind === 'dependency_added';
+      // Workspace links point at code in the repository itself, not at a download source.
+      const sources = new Set(
+        current.dependencies
+          .filter((d) => d.name === change.packageName && !(added && d.sourceType === 'local'))
+          .map(dependencySource),
+      );
+      const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
+      if (disallowed.length > 0) {
+        disallowedSources.push(
+          added
+            ? `${change.packageName} (new: ${disallowed.join(', ')})`
+            : `${change.packageName} (${change.previousValue} -> ${disallowed.join(', ')})`,
+        );
+      }
+    }
+  }
+  return { integrityChanges, disallowedSources };
+}
+
+export interface SourceGateOptions {
+  allowedSources: ReadonlySet<string>;
+  failOnIntegrityChange: boolean;
+  failOnSourceChange: boolean;
+}
+
+/** How the caller names its settings and baseline, so messages match its own interface. */
+export interface SourceGateWording {
+  /** For example "allowed-sources" or "--allowed-sources" */
+  allowedSources: string;
+  /** For example "the base branch" or "the baseline snapshot" */
+  baseline: string;
+  /** Sentence telling the user how to only warn about integrity changes */
+  integrityOff: string;
+  /** Sentence telling the user how to only warn about disallowed sources */
+  sourceOff: string;
+}
+
+export interface SourceGateMessage {
+  level: 'error' | 'warning';
+  text: string;
+}
+
+export interface SourceGateOutcome {
+  /** True when a check that is set to fail found something: exit 1 */
+  failed: boolean;
+  messages: SourceGateMessage[];
+}
+
+function listChanges(items: readonly string[]): string {
+  const shown = items.slice(0, MAX_LISTED_CHANGES).join('; ');
+  const rest = items.length - MAX_LISTED_CHANGES;
+  return rest > 0 ? `${shown}; and ${rest} more` : shown;
+}
+
+/**
+ * Runs the gate and returns what to print and whether to fail. A check that is switched
+ * off still reports what it found, as a warning.
+ */
+export function runSourceGate(
+  diff: SnapshotDiff,
+  current: ScanSnapshot,
+  options: SourceGateOptions,
+  wording: SourceGateWording,
+): SourceGateOutcome {
+  const gate = evaluateSourceGate(diff, current, options.allowedSources);
+  const messages: SourceGateMessage[] = [];
+  let failed = false;
+  if (gate.integrityChanges.length > 0) {
+    failed ||= options.failOnIntegrityChange;
+    messages.push({
+      level: options.failOnIntegrityChange ? 'error' : 'warning',
+      text: sanitizeText(
+        `Integrity changed, gained another hash for an algorithm it already had, was removed or was downgraded to a weaker hash algorithm without a version change, compared with ${wording.baseline}: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${options.failOnIntegrityChange ? ` ${wording.integrityOff}` : ''}`,
+      ),
+    });
+  }
+  if (gate.disallowedSources.length > 0) {
+    failed ||= options.failOnSourceChange;
+    messages.push({
+      level: options.failOnSourceChange ? 'error' : 'warning',
+      text: sanitizeText(
+        `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ''}`,
+      ),
+    });
+  }
+  return { failed, messages };
+}
