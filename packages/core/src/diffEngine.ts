@@ -1,4 +1,4 @@
-import { integrityChange } from './security';
+import { fingerprint, integrityChange, isRedactedResolvedValue } from './security';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
@@ -48,22 +48,13 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
 // "[user@]host:path" (scp-like git remote): the host is the only part shown.
 const SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
 
-/** FNV-1a: tells two unparseable values apart without showing either of them. */
-function fingerprint(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
 /**
  * A label for a resolved value the URL parser rejects. The value is never shown: it may
  * still hold a credential that could not be recognised. A fingerprint keeps a change from
  * one such value to another a source change.
  */
 function unparseableSource(value: string): string {
+  if (isRedactedResolvedValue(value)) return value;
   if (value.startsWith('//')) {
     try {
       return `//${new URL(`https:${value}`).host}`;

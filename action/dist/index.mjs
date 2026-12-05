@@ -62,6 +62,20 @@ var SPECIAL_SCHEME_NO_SLASH_RE = /^(?:https?|wss?|ftp):(?![/\\])/i;
 var PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
 var NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
 var SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
+var PLAIN_AUTHORITY_RE = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
+var NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
+var REDACTED_VALUE_RE = /^(?:[a-z][a-z0-9+.-]+:)?\/\/\[redacted:[0-9a-f]{8}\]$/;
+function fingerprint(value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+function isRedactedResolvedValue(value) {
+  return REDACTED_VALUE_RE.test(value);
+}
 var LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
 function splitAuthority(value) {
   if (/^file:(?![/\\]{2}(?![/\\]))/i.test(value)) return void 0;
@@ -70,20 +84,39 @@ function splitAuthority(value) {
   return { prefix: match[0], rest: value.slice(match[0].length) };
 }
 function removeUserinfo(rest) {
+  let userinfoEnd = -1;
+  let firstScopeAt = -1;
   for (let at = rest.lastIndexOf("@"); at >= 0; at = at > 0 ? rest.lastIndexOf("@", at - 1) : -1) {
     const prev = rest[at - 1];
     const startsSegment = prev === "/" || prev === "\\";
-    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) continue;
-    return rest.slice(at + 1);
+    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) {
+      firstScopeAt = at;
+      continue;
+    }
+    userinfoEnd = at;
+    break;
   }
-  return rest;
+  if (firstScopeAt >= 0) {
+    const beforeScope = rest.slice(userinfoEnd + 1, firstScopeAt);
+    const authority = beforeScope.split(/[/\\]/, 1)[0];
+    if (NON_PORT_COLON_RE.test(beforeScope) || !PLAIN_AUTHORITY_RE.test(authority)) return void 0;
+  }
+  return rest.slice(userinfoEnd + 1);
 }
 function stripUrlCredentials(rawUrl) {
   if (typeof rawUrl !== "string") return void 0;
   const trimmed = rawUrl.trim();
   if (!trimmed) return void 0;
   const authority = splitAuthority(trimmed);
-  const withoutUserinfo = authority ? authority.prefix + removeUserinfo(authority.rest) : trimmed;
+  let withoutUserinfo = trimmed;
+  if (authority) {
+    const rest = removeUserinfo(authority.rest);
+    if (rest === void 0) {
+      const scheme = /^[a-z][a-z0-9+.-]+:/i.exec(authority.prefix)?.[0].toLowerCase() ?? "";
+      return `${scheme}//[redacted:${fingerprint(trimmed)}]`;
+    }
+    withoutUserinfo = authority.prefix + rest;
+  }
   if (NORMALIZED_SCHEME_RE.test(withoutUserinfo) || /^[a-z][a-z0-9+.-]+:\/\//i.test(withoutUserinfo)) {
     try {
       const parsed = new URL(withoutUserinfo);
@@ -809,15 +842,8 @@ function formatScripts(scripts) {
   return entries.length > 0 ? entries.join("; ") : "None";
 }
 var SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
-function fingerprint(value) {
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
 function unparseableSource(value) {
+  if (isRedactedResolvedValue(value)) return value;
   if (value.startsWith("//")) {
     try {
       return `//${new URL(`https:${value}`).host}`;
