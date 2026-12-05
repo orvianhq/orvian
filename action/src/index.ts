@@ -6,19 +6,19 @@ import {
   countNewAdvisoryThresholdBreaches,
   countThresholdBreaches,
   isValidFailThreshold,
-} from '@orvian/core/formatters';
-import { RequestCache } from '@orvian/core/cache';
-import { compareSnapshots, dependencySource } from '@orvian/core/diffEngine';
+} from '@orvianlabs/core/formatters';
+import { RequestCache } from '@orvianlabs/core/cache';
+import { compareSnapshots, dependencySource } from '@orvianlabs/core/diffEngine';
 import {
   exportSnapshotToJson,
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
-} from '@orvian/core/exporter';
-import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/coverage';
-import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
-import { runLockfileScan } from '@orvian/core/scanner';
-import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
-import type { ScanSnapshot, SnapshotDiff } from '@orvian/core/types';
+} from '@orvianlabs/core/exporter';
+import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvianlabs/core/coverage';
+import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
+import { runLockfileScan } from '@orvianlabs/core/scanner';
+import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
+import type { ScanSnapshot, SnapshotDiff } from '@orvianlabs/core/types';
 
 export interface ActionEnv {
   [key: string]: string | undefined;

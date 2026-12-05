@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { BRAND } from '@orvian/core/brand';
+import { BRAND } from '@orvianlabs/core/brand';
 import cliPackageJson from '../package.json';
 
 const expectedVersion = cliPackageJson.version;

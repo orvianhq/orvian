@@ -4,7 +4,7 @@ Conventions for anyone changing this repository, including coding agents.
 
 ## Layout
 
-- `packages/core/src`: analysis core. Imported as `@orvian/core/<module>` by the CLI, the Action and the orvianlabs.dev web app (which pins this repository as a git submodule).
+- `packages/core/src`: analysis core. Imported as `@orvianlabs/core/<module>` by the CLI, the Action and the orvianlabs.dev web app (which pins this repository as a git submodule).
 - `packages/cli/src/orvian.ts`: CLI entry. Built to `packages/cli/dist/orvian.mjs`.
 - `action/src/main.ts`: Action entry (runs `runGitHubAction` from `action/src/index.ts`). Built to `action/dist/index.mjs`, which is committed.
 

@@ -1,4 +1,4 @@
-import { sanitizeText } from '@orvian/core/security';
+import { sanitizeText } from '@orvianlabs/core/security';
 import { runCli } from './orvian';
 
 runCli(process.argv.slice(2))
