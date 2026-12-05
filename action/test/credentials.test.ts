@@ -23,6 +23,14 @@ const CREDENTIAL_RESOLVED: Record<string, string> = {
   h: 'https://QUSRH:XSEC8@npm.example.com/h/-/h-1.0.0.tgz?token=YSEC8#ZSEC8',
   r: 'https://QUSRR:XSEC10/YSEC10@registry.npmjs.org/r/-/r-1.0.0.tgz',
   s: 'git+https://QUSRS:XSEC11/YSEC11@github.com/o/s.git#abc',
+  // Password ending in "/": the "@" looks like a scoped path segment, so the value is ambiguous.
+  t: 'https://QUSRT:XSEC12/@registry.example.com/t/-/t-1.0.0.tgz',
+};
+
+/** Ordinary values that must keep displaying normally next to the redacted ones. */
+const ORDINARY_RESOLVED: Record<string, string> = {
+  '@corp/u': 'https://npm.example.com:8443/@corp/u/-/u-1.0.0.tgz',
+  '@babel/v': 'https://registry.npmjs.org/@babel/v/-/v-1.0.0.tgz',
 };
 
 function lockfile(resolvedByName: Record<string, string>): string {
@@ -35,12 +43,16 @@ function lockfile(resolvedByName: Record<string, string>): string {
   return JSON.stringify({ name: 'creds', version: '1.0.0', lockfileVersion: 3, packages });
 }
 
-// Base: "m" on the public registry. Head: "m" moves to a credential-bearing mirror URL and
+// Base: "m" and "t" on the public registry. Head: both move to credential-bearing URLs and
 // every other package is new, so both source-change and new-dependency annotations list them.
-const baseLock = lockfile({ m: 'https://registry.npmjs.org/m/-/m-1.0.0.tgz' });
+const baseLock = lockfile({
+  m: 'https://registry.npmjs.org/m/-/m-1.0.0.tgz',
+  t: 'https://registry.npmjs.org/t/-/t-1.0.0.tgz',
+});
 const headLock = lockfile({
   m: 'https://QUSRM:XSEC9/YSEC9@npm.example.com/m/-/m-1.0.0.tgz',
   ...CREDENTIAL_RESOLVED,
+  ...ORDINARY_RESOLVED,
 });
 
 async function readAllFiles(dir: string): Promise<string> {
@@ -100,6 +112,7 @@ describe('credentials never reach any output (review B3)', () => {
         // The run must actually list the changed sources, as an error or as a warning.
         expect(log).toMatch(/::(error|warning)::Changed or newly added dependencies.*\bm \(/);
         expect(log).toMatch(/\ba \(new: npm\.example\.com\)/);
+        expect(log).toMatch(/@corp\/u \(new: npm\.example\.com:8443\)/);
         expect(code).toBe(failOnSourceChange === 'true' ? 1 : 0);
         expect(log, 'annotations').not.toMatch(SECRET_RE);
       }
@@ -108,6 +121,8 @@ describe('credentials never reach any output (review B3)', () => {
       expect(written).toMatch(/orvian-report\.json/);
       expect(written).toMatch(/orvian-report\.sarif\.json/);
       expect(written).toMatch(/step-summary\.md/);
+      // The ambiguous value is shown redacted, with its fingerprint.
+      expect(written).toMatch(/https:\/\/\[redacted:[0-9a-f]{8}\]/);
       expect(written, 'reports, job summary and step outputs').not.toMatch(SECRET_RE);
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -159,6 +174,10 @@ describe('credentials never reach any output (review B3)', () => {
         await fs.readFile(path.join(dir, 'head.snap.json'), 'utf8'),
       ].join('\n');
       expect(snapshots).toMatch(/"resolvedUrl": "https:\/\/npm\.example\.com\/a\/-\/a-1\.0\.0\.tgz"/);
+      expect(snapshots).toMatch(/"resolvedUrl": "https:\/\/\[redacted:[0-9a-f]{8}\]"/);
+      for (const url of Object.values(ORDINARY_RESOLVED)) {
+        expect(snapshots).toContain(`"resolvedUrl": "${url}"`);
+      }
       expect(snapshots, 'snapshot resolvedUrl').not.toMatch(SECRET_RE);
     } finally {
       await fs.rm(dir, { recursive: true, force: true });

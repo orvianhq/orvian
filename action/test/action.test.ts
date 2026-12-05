@@ -740,6 +740,46 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(0);
     });
 
+    // Review case X4 in non-local mode. Regression tests only: B1 (#36) is already merged, so
+    // these cannot fail first. Reverting #36 makes the second one fail (the registry check
+    // cannot catch it, because the registry agrees with the head lockfile).
+    const x4 = (integrity: string, gitCopy: boolean) =>
+      JSON.stringify({
+        name: 'pr',
+        lockfileVersion: 3,
+        packages: {
+          '': { dependencies: { lodash: '4.17.21' } },
+          'node_modules/lodash': {
+            version: '4.17.21',
+            resolved: 'https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz',
+            integrity,
+          },
+          ...(gitCopy
+            ? {
+                'node_modules/a/node_modules/lodash': {
+                  version: '5.0.0',
+                  resolved: 'git+ssh://git@github.com/x/lodash.git#abc',
+                  integrity: sha('A'),
+                },
+              }
+            : {}),
+        },
+      });
+    const nonLocal = { 'INPUT_LOCAL-ONLY': 'false', 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' };
+
+    it('X4 non-local: git copy dropped and integrity changed, registry publishes the base hash: exit 1', async () => {
+      const { code, logs } = await runPr(x4(sha('A'), true), x4(sha('B'), false), nonLocal, registryPublishes(sha('A')));
+      expect(logs).toMatch(/::error::.*lockfile source finding/);
+      expect(code).toBe(1);
+    });
+
+    it('X4 non-local: git copy dropped and integrity changed, registry publishes the head hash: exit 1', async () => {
+      const { code, logs } = await runPr(x4(sha('A'), true), x4(sha('B'), false), nonLocal, registryPublishes(sha('B')));
+      expect(logs).not.toMatch(/lockfile source finding/);
+      expect(logs).toMatch(/::error::Integrity changed.*lodash@4\.17\.21/);
+      expect(code).toBe(1);
+    });
+
     it('still accepts a move between allowed hosts when the integrity is the same', async () => {
       const { code, logs } = await runPr(
         lock('npm-a.corp.example', sha('A')),

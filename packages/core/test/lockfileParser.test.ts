@@ -310,6 +310,51 @@ describe('security and GitHub import helpers', () => {
     expect(stripUrlCredentials('file://alice:s3c/ret@host/pkg.tgz')).toBe('file://host/pkg.tgz');
   });
 
+  it('redacts the whole value when a credential could end at a scope-style @ (ambiguous authority)', () => {
+    const redacted = /^https:\/\/\[redacted:[0-9a-f]{8}\]$/;
+    const ambiguous = [
+      // Password ending in "/": "@registry.example.com/" looks like a scoped path segment.
+      'https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz',
+      'https://u:abc/def/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://u:abc\\@registry.example.com/pkg/-/pkg-1.0.0.tgz',
+      // A ":" before the scope segment that is not a numeric port right before "/".
+      'https://npm.example.com/p:abc/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://npm.example.com:abc/@corp/sdk/-/sdk-1.0.0.tgz',
+      // The authority before the scope segment is not a plain host.
+      'https://ab+c=/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://user:pw@ab?c/@corp/sdk/-/sdk-1.0.0.tgz',
+    ];
+    for (const input of ambiguous) {
+      const out = stripUrlCredentials(input);
+      expect(out, input).toMatch(redacted);
+      expect(out, input).not.toMatch(/abc|def|ab\+c|user|pw/);
+    }
+    expect(stripUrlCredentials('//u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz')).toMatch(
+      /^\/\/\[redacted:[0-9a-f]{8}\]$/,
+    );
+    // The fingerprint tells two values apart and is stable for one value.
+    expect(stripUrlCredentials(ambiguous[0])).toBe(stripUrlCredentials(ambiguous[0]));
+    expect(stripUrlCredentials(ambiguous[0])).not.toBe(stripUrlCredentials(ambiguous[1]));
+  });
+
+  it('still shows scoped registry URLs and host:port registry URLs normally', () => {
+    const unchanged = [
+      'https://registry.npmjs.org/@babel/core/-/core-7.24.0.tgz',
+      'https://npm.example.com/npm/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://npm.example.com:8443/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://npm.example.com:8443/repository/npm/@corp/sdk/-/sdk-1.0.0.tgz',
+      'https://npm.example.com/@corp%2fsdk/-/sdk-1.0.0.tgz',
+      'https://127.0.0.1:4873/@corp/sdk/-/sdk-1.0.0.tgz',
+    ];
+    for (const input of unchanged) expect(stripUrlCredentials(input), input).toBe(input);
+    expect(stripUrlCredentials('https://u:p@npm.example.com:8443/@corp/sdk/-/sdk-1.0.0.tgz?t=1')).toBe(
+      'https://npm.example.com:8443/@corp/sdk/-/sdk-1.0.0.tgz',
+    );
+    expect(stripUrlCredentials('https://u:p/q@npm.example.com/@corp/sdk/-/sdk-1.0.0.tgz')).toBe(
+      'https://npm.example.com/@corp/sdk/-/sdk-1.0.0.tgz',
+    );
+  });
+
   it('strips scheme://user:pass@ credentials from values the URL parser rejects', () => {
     const unparseable = [
       'https://alice:secret@exa mple.com/pkg.tgz?token=abc',
