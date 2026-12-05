@@ -1,22 +1,22 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { BRAND } from '@orvian/core/brand';
-import { RequestCache } from '@orvian/core/cache';
-import { compareSnapshots } from '@orvian/core/diffEngine';
+import { BRAND } from '@orvianlabs/core/brand';
+import { RequestCache } from '@orvianlabs/core/cache';
+import { compareSnapshots } from '@orvianlabs/core/diffEngine';
 import {
   exportSnapshotToJson,
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
-} from '@orvian/core/exporter';
-import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvian/core/lockfileParser';
+} from '@orvianlabs/core/exporter';
+import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
 
 const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
-import { runLockfileScan } from '@orvian/core/scanner';
-import { normalizeExcludedNamespaces, sanitizeText } from '@orvian/core/security';
-import { normalizeStoredSnapshot } from '@orvian/core/storage';
-import { validateSnapshot } from '@orvian/core/snapshotSchema';
-import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvian/core/coverage';
-import type { ScanSnapshot } from '@orvian/core/types';
+import { runLockfileScan } from '@orvianlabs/core/scanner';
+import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
+import { normalizeStoredSnapshot } from '@orvianlabs/core/storage';
+import { validateSnapshot } from '@orvianlabs/core/snapshotSchema';
+import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvianlabs/core/coverage';
+import type { ScanSnapshot } from '@orvianlabs/core/types';
 import {
   countNewAdvisoryThresholdBreaches,
   countThresholdBreaches,
@@ -24,7 +24,7 @@ import {
   formatScanTable,
   isValidFailThreshold,
   type FailThreshold,
-} from '@orvian/core/formatters';
+} from '@orvianlabs/core/formatters';
 
 export interface CliIo {
   stdout: (text: string) => void;
