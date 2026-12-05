@@ -121,8 +121,9 @@ describe('credentials never reach any output (review B3)', () => {
       expect(written).toMatch(/orvian-report\.json/);
       expect(written).toMatch(/orvian-report\.sarif\.json/);
       expect(written).toMatch(/step-summary\.md/);
-      // The ambiguous value is shown redacted, with its fingerprint.
-      expect(written).toMatch(/https:\/\/\[redacted:[0-9a-f]{8}\]/);
+      // The ambiguous value is shown only as [redacted], with nothing derived from it.
+      expect(written).toMatch(/\[redacted\]/);
+      expect(written).not.toMatch(/redacted:/);
       expect(written, 'reports, job summary and step outputs').not.toMatch(SECRET_RE);
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -174,7 +175,8 @@ describe('credentials never reach any output (review B3)', () => {
         await fs.readFile(path.join(dir, 'head.snap.json'), 'utf8'),
       ].join('\n');
       expect(snapshots).toMatch(/"resolvedUrl": "https:\/\/npm\.example\.com\/a\/-\/a-1\.0\.0\.tgz"/);
-      expect(snapshots).toMatch(/"resolvedUrl": "https:\/\/\[redacted:[0-9a-f]{8}\]"/);
+      expect(snapshots).toMatch(/"resolvedUrl": "https:\/\/\[redacted\]"/);
+      expect(snapshots).not.toMatch(/redacted:/);
       for (const url of Object.values(ORDINARY_RESOLVED)) {
         expect(snapshots).toContain(`"resolvedUrl": "${url}"`);
       }
@@ -182,5 +184,92 @@ describe('credentials never reach any output (review B3)', () => {
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('nothing derived from an unstripped value reaches any output (review follow-up C)', () => {
+  // A low-entropy password: a short hash or fingerprint of it would be easy to brute-force.
+  const ambiguous = (password: string) => `https://u:${password}/@registry.example.com/t/-/t-1.0.0.tgz`;
+  const lockWith = (password: string) =>
+    lockfile({ t: ambiguous(password), '@corp/u': ORDINARY_RESOLVED['@corp/u']! });
+
+  /** Every output of the Action and the CLI for a lockfile whose only secret is `password`. */
+  async function outputsFor(basePassword: string, headPassword: string) {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-c-repo-'));
+    const runnerTemp = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-c-tmp-'));
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo, stdio: 'ignore' });
+      git('init', '-q', '-b', 'main');
+      await fs.writeFile(path.join(repo, 'package-lock.json'), lockWith(basePassword));
+      git('add', '-A');
+      git('commit', '-q', '-m', 'base');
+      git('checkout', '-q', '-b', 'pr');
+      await fs.writeFile(path.join(repo, 'package-lock.json'), lockWith(headPassword));
+      const logs: string[] = [];
+      const actionCode = await runGitHubAction({
+        cwd: repo,
+        log: (m) => logs.push(m),
+        env: {
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_WORKSPACE: repo,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          GITHUB_STEP_SUMMARY: path.join(runnerTemp, 'step-summary.md'),
+          GITHUB_OUTPUT: path.join(runnerTemp, 'github-output.txt'),
+          INPUT_LOCKFILE: 'package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_ALLOW-UNCHECKED-SOURCES': 'true',
+          'INPUT_ALLOWED-SOURCES': 'registry.npmjs.org,npm.example.com:8443',
+          'INPUT_GENERATE-SARIF': 'true',
+        },
+      });
+
+      await fs.writeFile(path.join(runnerTemp, 'base.json'), lockWith(basePassword));
+      await fs.writeFile(path.join(runnerTemp, 'head.json'), lockWith(headPassword));
+      let printed = '';
+      const io = { stdout: (t: string) => (printed += t), stderr: (t: string) => (printed += t), cwd: runnerTemp };
+      const cli = (args: string[]) => runCli([...args, '--local-only', '--allow-unchecked-sources'], io);
+      for (const format of ['table', 'json', 'markdown', 'sarif']) {
+        await cli(['scan', '--lockfile', 'head.json', '--format', format]);
+      }
+      await cli(['snapshot', '--lockfile', 'base.json', '--output', 'base.snap.json']);
+      await cli(['snapshot', '--lockfile', 'head.json', '--output', 'head.snap.json']);
+      for (const format of ['table', 'json', 'markdown']) {
+        await cli(['compare', 'base.snap.json', '--lockfile', 'head.json', '--format', format]);
+      }
+      const text = [logs.join('\n'), printed, await readAllFiles(runnerTemp)]
+        .join('\n')
+        .replaceAll(repo, '<repo>')
+        .replaceAll(runnerTemp, '<tmp>')
+        .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, '<time>')
+        .replace(/"(?:durationMs|elapsedMs)": \d+/g, '"<duration>"');
+      return { actionCode, logs: logs.join('\n'), text };
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(runnerTemp, { recursive: true, force: true });
+    }
+  }
+
+  it('a known low-entropy password appears nowhere, and outputs do not depend on it', async () => {
+    const one = await outputsFor('hunter1', 'hunter2');
+    const two = await outputsFor('hunter3', 'hunter4');
+    // The run sees the change (raw values compared in memory) and shows only [redacted].
+    expect(one.logs).toMatch(/::error::Changed or newly added dependencies.*\bt \(\[redacted\] -> \[redacted\]\)/);
+    expect(one.actionCode).toBe(1);
+    expect(one.text).toMatch(/"resolvedUrl": "https:\/\/\[redacted\]"/);
+    expect(one.text).toContain('npm.example.com:8443');
+    for (const { text } of [one, two]) {
+      expect(text).not.toMatch(/hunter/i);
+      expect(text).not.toMatch(/redacted:/);
+    }
+    // Anything derived from the password would make the outputs differ.
+    expect(one.text).toBe(two.text);
+  });
+
+  it('the Action reports nothing when the redacted value is unchanged', async () => {
+    const same = await outputsFor('hunter2', 'hunter2');
+    expect(same.logs).not.toMatch(/Changed or newly added|source or integrity change/);
+    expect(same.actionCode).toBe(0);
   });
 });

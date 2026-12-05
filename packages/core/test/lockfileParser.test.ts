@@ -311,7 +311,7 @@ describe('security and GitHub import helpers', () => {
   });
 
   it('redacts the whole value when a credential could end at a scope-style @ (ambiguous authority)', () => {
-    const redacted = /^https:\/\/\[redacted:[0-9a-f]{8}\]$/;
+    const redacted = /^https:\/\/\[redacted\]$/;
     const ambiguous = [
       // Password ending in "/": "@registry.example.com/" looks like a scoped path segment.
       'https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz',
@@ -330,11 +330,15 @@ describe('security and GitHub import helpers', () => {
       expect(out, input).not.toMatch(/abc|def|ab\+c|user|pw/);
     }
     expect(stripUrlCredentials('//u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz')).toMatch(
-      /^\/\/\[redacted:[0-9a-f]{8}\]$/,
+      /^\/\/\[redacted\]$/,
     );
-    // The fingerprint tells two values apart and is stable for one value.
-    expect(stripUrlCredentials(ambiguous[0])).toBe(stripUrlCredentials(ambiguous[0]));
-    expect(stripUrlCredentials(ambiguous[0])).not.toBe(stripUrlCredentials(ambiguous[1]));
+    // Nothing derived from the value is kept (review follow-up C): different secrets give
+    // the same result.
+    expect(stripUrlCredentials('https://u:hunter2/@registry.example.com/pkg/-/pkg-1.0.0.tgz')).toBe(
+      stripUrlCredentials('https://u:hunter3/@registry.example.com/pkg/-/pkg-1.0.0.tgz'),
+    );
+    // The fingerprinted form written by an earlier build is normalised.
+    expect(stripUrlCredentials('https://[redacted:0123abcd]')).toBe('https://[redacted]');
   });
 
   it('still shows scoped registry URLs and host:port registry URLs normally', () => {
