@@ -162,6 +162,11 @@ function integrityChange(previous, current) {
   if (after.size === 0) return "removed";
   if (integrityConflicts(previous, current)) return "conflict";
   if (strongestAlgorithm(after) < strongestAlgorithm(before)) return "downgraded";
+  for (const [algo, hashes] of after) {
+    const known = before.get(algo);
+    if (!known) continue;
+    for (const h of hashes) if (!known.has(h)) return "added-hash";
+  }
   return void 0;
 }
 var UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -910,7 +915,7 @@ function compareSnapshots(previous, current) {
         currentValue: currDep.integrity?.slice(0, 80) || "None",
         observedAt,
         source: "lockfile",
-        explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
+        explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : change === "added-hash" ? `Integrity of ${id} gained another hash for an algorithm it already had, without a version change. npm accepts a tarball that matches any listed hash, so the lockfile no longer pins only the original content.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
       });
     }
     const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
@@ -3143,7 +3148,7 @@ async function runGitHubActionUnchecked(options, log) {
       command(
         failOnIntegrityChange ? "error" : "warning",
         sanitizeText(
-          `Integrity changed, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? " Set fail-on-integrity-change: false to only warn." : ""}`
+          `Integrity changed, gained another hash for an algorithm it already had, was removed or was downgraded to a weaker hash algorithm without a version change, compared with the base branch: ${listChanges(gate.integrityChanges)}. A published npm version cannot change, so the lockfile no longer pins the same content.${failOnIntegrityChange ? " Set fail-on-integrity-change: false to only warn." : ""}`
         )
       );
     }

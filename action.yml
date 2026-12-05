@@ -40,7 +40,7 @@ inputs:
     required: false
     default: 'false'
   fail-on-integrity-change:
-    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes, is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
+    description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes (including a second hash added for an algorithm it already had), is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
     required: false
     default: 'true'
   allowed-sources:

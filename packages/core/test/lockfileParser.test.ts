@@ -6,6 +6,7 @@ import {
 } from '../src/lockfileParser';
 import {
   extractInstallScripts,
+  integrityChange,
   isPublicNpmRegistryUrl,
   isValidNpmPackageName,
   isValidPackageVersion,
@@ -354,5 +355,28 @@ describe('security and GitHub import helpers', () => {
       preinstall: 'echo checking',
       postinstall: 'node install.js',
     });
+  });
+});
+
+describe('integrityChange', () => {
+  it('reports a second hash appended for an algorithm the entry already had (review B2)', () => {
+    expect(integrityChange('sha512-A', 'sha512-A sha512-B')).toBe('added-hash');
+    expect(integrityChange('sha512-A sha1-C', 'sha512-A sha1-C sha1-D')).toBe('added-hash');
+    expect(integrityChange('SHA512-A', 'sha512-B sha512-A')).toBe('added-hash');
+  });
+
+  it('keeps the documented behaviour for a hash of a new algorithm', () => {
+    // Integrity added, or a stronger algorithm added alongside the matching hash: not a change.
+    expect(integrityChange(undefined, 'sha512-A')).toBeUndefined();
+    expect(integrityChange('sha1-C', 'sha1-C sha512-A')).toBeUndefined();
+    // Dropping one of several same-algorithm hashes narrows what npm accepts: not a change.
+    expect(integrityChange('sha512-A sha512-B', 'sha512-A')).toBeUndefined();
+    expect(integrityChange('sha512-A', 'sha512-A')).toBeUndefined();
+  });
+
+  it('still reports removed, conflicting and downgraded integrity', () => {
+    expect(integrityChange('sha512-A', undefined)).toBe('removed');
+    expect(integrityChange('sha512-A', 'sha512-B')).toBe('conflict');
+    expect(integrityChange('sha512-A sha1-C', 'sha1-C')).toBe('downgraded');
   });
 });

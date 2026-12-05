@@ -88,7 +88,7 @@ jobs:
 
 **Source and integrity changes fail pull requests by default.** When the base branch is compared, the action exits `1` if:
 
-- a package keeps its version but its `integrity` changes, is removed, or is downgraded to a weaker hash algorithm only (for example `sha512` to `sha1`). A published npm version cannot change, so the lockfile no longer pins the same content. This is checked whether or not the package's source also changes, including a move between two allowed hosts. Adding integrity or a stronger algorithm is not reported. Set `fail-on-integrity-change: 'false'` to only warn.
+- a package keeps its version but its `integrity` changes, is removed, or is downgraded to a weaker hash algorithm only (for example `sha512` to `sha1`). A second hash added for an algorithm the entry already had (`sha512-A` to `sha512-A sha512-B`) also counts as a change, because npm accepts a tarball that matches either hash. A published npm version cannot change, so the lockfile no longer pins the same content. This is checked whether or not the package's source also changes, including a move between two allowed hosts. Adding integrity, or a hash for an algorithm the entry did not have before, is not reported. Set `fail-on-integrity-change: 'false'` to only warn.
 - a package's resolved source changes to a host not in `allowed-sources` (default `registry.npmjs.org`), or
 - a dependency added in the pull request resolves from a host not in `allowed-sources`. This applies even with `allow-unchecked-sources: 'true'`. If the base branch has no lockfile, every dependency counts as added.
 
