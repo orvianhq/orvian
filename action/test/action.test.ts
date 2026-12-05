@@ -780,6 +780,45 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(1);
     });
 
+    const sha1 = `sha1-${'C'.repeat(27)}=`;
+
+    it('warns, without failing, about a stronger hash it could not verify (local-only)', async () => {
+      const { code, logs } = await runPr(lock('registry.npmjs.org', sha1), lock('registry.npmjs.org', sha('B')));
+      expect(logs).toMatch(/::warning::Unverified integrity hash.*lodash@4\.17\.21 \(new sha512 hash; local-only scan/);
+      expect(logs).not.toMatch(/::error::/);
+      expect(code).toBe(0);
+    });
+
+    it('warns about a stronger hash on a mirror in non-local mode too', async () => {
+      const { code, logs } = await runPr(
+        lock('npm.corp.example', sha1),
+        lock('npm.corp.example', `${sha1} ${sha('B')}`),
+        { 'INPUT_ALLOWED-SOURCES': 'npm.corp.example', 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true', 'INPUT_LOCAL-ONLY': 'false' },
+        registryPublishes(sha('A')),
+      );
+      expect(logs).toMatch(/::warning::Unverified integrity hash.*lodash@4\.17\.21 \(new sha512 hash; not resolved from the public npm registry\)/);
+      expect(code).toBe(0);
+    });
+
+    it('does not warn when the npm registry publishes the new hash (non-local)', async () => {
+      const { code, logs } = await runPr(
+        lock('registry.npmjs.org', sha1),
+        lock('registry.npmjs.org', sha('B')),
+        { 'INPUT_LOCAL-ONLY': 'false' },
+        registryPublishes(`${sha1} ${sha('B')}`),
+      );
+      expect(logs).not.toMatch(/Unverified/);
+      expect(code).toBe(0);
+    });
+
+    it('fails on an unverified stronger hash with fail-on-unverified-integrity: true', async () => {
+      const { code, logs } = await runPr(lock('registry.npmjs.org', sha1), lock('registry.npmjs.org', sha('B')), {
+        'INPUT_FAIL-ON-UNVERIFIED-INTEGRITY': 'true',
+      });
+      expect(logs).toMatch(/::error::Unverified integrity hash.*lodash@4\.17\.21/);
+      expect(code).toBe(1);
+    });
+
     it('still accepts a move between allowed hosts when the integrity is the same', async () => {
       const { code, logs } = await runPr(
         lock('npm-a.corp.example', sha('A')),

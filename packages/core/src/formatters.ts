@@ -214,6 +214,19 @@ export function formatDiffTable(diff: SnapshotDiff): string {
     }
   }
 
+  const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+  if (unverified.length > 0) {
+    totalPrinted += unverified.length;
+    lines.push('');
+    lines.push(`Unverified integrity hashes (${unverified.length}):`);
+    for (const u of unverified) {
+      lines.push(`  ${u.packageName}@${u.version}: new ${u.algorithm} hash not verified (${u.reason})`);
+    }
+    lines.push(
+      '    npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted.',
+    );
+  }
+
   if (totalPrinted === 0) {
     lines.push('');
     lines.push('No differences detected between snapshots.');

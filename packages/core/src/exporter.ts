@@ -277,9 +277,10 @@ export function exportSnapshotToMarkdown(
       ...diff.dependencyChanges,
       ...diff.metadataChanges,
     ];
-    if (allChanges.length === 0) {
+    const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+    if (allChanges.length === 0 && unverified.length === 0) {
       lines.push('No differences detected between the two scans.');
-    } else {
+    } else if (allChanges.length > 0) {
       lines.push('| Type | Package | Version | Previous | Current | Source | Explanation |');
       lines.push('| --- | --- | --- | --- | --- | --- | --- |');
       for (const c of allChanges) {
@@ -289,6 +290,20 @@ export function exportSnapshotToMarkdown(
       }
     }
     lines.push('');
+    if (unverified.length > 0) {
+      lines.push('### Unverified integrity hashes');
+      lines.push('');
+      lines.push(
+        'These packages keep their version, but their integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted.',
+      );
+      lines.push('');
+      for (const u of unverified) {
+        lines.push(
+          `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`,
+        );
+      }
+      lines.push('');
+    }
   }
 
   return lines.join('\n');

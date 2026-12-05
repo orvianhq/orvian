@@ -222,6 +222,17 @@ function integrityChange(previous, current) {
   }
   return void 0;
 }
+function addedStrongerAlgorithm(previous, current) {
+  const before = parseIntegrity(previous ?? "");
+  if (before.size === 0) return void 0;
+  const after = parseIntegrity(current ?? "");
+  const strongest = strongestAlgorithm(after);
+  if (strongest <= strongestAlgorithm(before)) return void 0;
+  return [...after.keys()].find((algo) => INTEGRITY_ALGORITHM_STRENGTH[algo] === strongest);
+}
+function integrityHasAlgorithm(value, algorithm) {
+  return parseIntegrity(value).has(algorithm);
+}
 var UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 function sanitizeText(value) {
   return String(value ?? "").replace(UNSAFE_TEXT_RE, (ch) => {
@@ -866,6 +877,16 @@ function dependencySource(dep) {
     return unparseableSource(dep.resolvedUrl);
   }
 }
+function unverifiedReason(dep, algorithm, current) {
+  if (dep.sourceType !== "registry") return "not resolved from the public npm registry";
+  if (current.localOnly) return "local-only scan: the npm registry was not asked";
+  const meta = current.metadataByKey[dep.key];
+  if (!meta || meta.status !== "ok") return "npm registry metadata was not available";
+  if (!meta.registryIntegrity || !integrityHasAlgorithm(meta.registryIntegrity, algorithm)) {
+    return `the npm registry publishes no ${algorithm} hash for this version`;
+  }
+  return void 0;
+}
 function sourceSet(deps) {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(", ");
 }
@@ -890,6 +911,7 @@ function compareSnapshots(previous, current) {
   let versionChanges = 0;
   let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
+  const unverifiedIntegrityUpgrades = [];
   const observedAt = current.completedAt ?? current.createdAt;
   for (const name of allNames) {
     const prevDeps = prevByName.get(name);
@@ -967,8 +989,21 @@ function compareSnapshots(previous, current) {
     }
     for (const currDep of currDeps) {
       const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
-      const change = integrityChange(prevDep?.integrity, currDep.integrity);
-      if (!prevDep?.integrity || !change) continue;
+      if (!prevDep?.integrity) continue;
+      const change = integrityChange(prevDep.integrity, currDep.integrity);
+      if (!change) {
+        const algorithm = addedStrongerAlgorithm(prevDep.integrity, currDep.integrity);
+        const reason = algorithm && unverifiedReason(currDep, algorithm, current);
+        if (algorithm && reason) {
+          unverifiedIntegrityUpgrades.push({
+            packageName: name,
+            version: currDep.resolvedVersion,
+            algorithm,
+            reason
+          });
+        }
+        continue;
+      }
       const id = `${name}@${currDep.resolvedVersion}`;
       sourceChanges++;
       dependencyChanges.push({
@@ -1123,6 +1158,7 @@ function compareSnapshots(previous, current) {
     dependencyChanges,
     metadataChanges,
     unavailableMetadataComparisons,
+    unverifiedIntegrityUpgrades,
     summary: {
       addedDependencies,
       removedDependencies,
@@ -1329,9 +1365,10 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
       ...diff.dependencyChanges,
       ...diff.metadataChanges
     ];
-    if (allChanges.length === 0) {
+    const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+    if (allChanges.length === 0 && unverified.length === 0) {
       lines.push("No differences detected between the two scans.");
-    } else {
+    } else if (allChanges.length > 0) {
       lines.push("| Type | Package | Version | Previous | Current | Source | Explanation |");
       lines.push("| --- | --- | --- | --- | --- | --- | --- |");
       for (const c of allChanges) {
@@ -1341,6 +1378,20 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
       }
     }
     lines.push("");
+    if (unverified.length > 0) {
+      lines.push("### Unverified integrity hashes");
+      lines.push("");
+      lines.push(
+        "These packages keep their version, but their integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted."
+      );
+      lines.push("");
+      for (const u of unverified) {
+        lines.push(
+          `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`
+        );
+      }
+      lines.push("");
+    }
   }
   return lines.join("\n");
 }
@@ -1496,6 +1547,20 @@ function runSourceGate(diff, current, options, wording) {
       level: options.failOnSourceChange ? "error" : "warning",
       text: sanitizeText(
         `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ""}`
+      )
+    });
+  }
+  const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+  if (unverified.length > 0) {
+    const failOn = options.failOnUnverifiedIntegrity === true;
+    const hint = failOn ? wording.unverifiedOff : wording.unverifiedOn;
+    failed ||= failOn;
+    messages.push({
+      level: failOn ? "error" : "warning",
+      text: sanitizeText(
+        `Unverified integrity hash, compared with ${wording.baseline}: ${listChanges(
+          unverified.map((u) => `${u.packageName}@${u.version} (new ${u.algorithm} hash; ${u.reason})`)
+        )}. The package keeps its version, but its integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted.${hint ? ` ${hint}` : ""}`
       )
     });
   }
@@ -3057,7 +3122,9 @@ var ACTION_GATE_WORDING = {
   allowedSources: "allowed-sources",
   baseline: "the base branch",
   integrityOff: "Set fail-on-integrity-change: false to only warn.",
-  sourceOff: "Set fail-on-source-change: false to only warn."
+  sourceOff: "Set fail-on-source-change: false to only warn.",
+  unverifiedOn: "Set fail-on-unverified-integrity: true to fail on this.",
+  unverifiedOff: "Set fail-on-unverified-integrity: false to only warn."
 };
 async function runGitHubAction(options) {
   const log = options?.log ?? ((m) => process.stdout.write(`${m}
@@ -3087,6 +3154,7 @@ async function runGitHubActionUnchecked(options, log) {
   const excludeScopes = normalizeExcludedNamespaces(getInput(env, "exclude-scopes", ""));
   const failOnIntegrityChange = getBoolInput(env, "fail-on-integrity-change", true);
   const failOnSourceChange = getBoolInput(env, "fail-on-source-change", true);
+  const failOnUnverifiedIntegrity = getBoolInput(env, "fail-on-unverified-integrity", false);
   let allowedSources;
   try {
     allowedSources = parseAllowedSources(getInput(env, "allowed-sources", DEFAULT_ALLOWED_SOURCES));
@@ -3163,7 +3231,7 @@ async function runGitHubActionUnchecked(options, log) {
   let baseUnreadableReason;
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
-  const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange;
+  const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity;
   if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
     if (base.kind === "unreadable") {
@@ -3243,7 +3311,7 @@ async function runGitHubActionUnchecked(options, log) {
     const gate = runSourceGate(
       diff,
       current,
-      { allowedSources, failOnIntegrityChange, failOnSourceChange },
+      { allowedSources, failOnIntegrityChange, failOnSourceChange, failOnUnverifiedIntegrity },
       ACTION_GATE_WORDING
     );
     for (const message of gate.messages) command(message.level, message.text);
@@ -3256,10 +3324,10 @@ async function runGitHubActionUnchecked(options, log) {
         "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
       );
     }
-    if (failOnIntegrityChange || failOnSourceChange) {
+    if (failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity) {
       command(
         "error",
-        "The source and integrity checks (fail-on-integrity-change, fail-on-source-change) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison."
+        "The source and integrity checks (fail-on-integrity-change, fail-on-source-change, fail-on-unverified-integrity) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison."
       );
     }
     return 2;

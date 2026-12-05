@@ -130,6 +130,8 @@ const ACTION_GATE_WORDING: SourceGateWording = {
   baseline: 'the base branch',
   integrityOff: 'Set fail-on-integrity-change: false to only warn.',
   sourceOff: 'Set fail-on-source-change: false to only warn.',
+  unverifiedOn: 'Set fail-on-unverified-integrity: true to fail on this.',
+  unverifiedOff: 'Set fail-on-unverified-integrity: false to only warn.',
 };
 
 type CommandKind = 'error' | 'warning' | 'notice';
@@ -178,6 +180,7 @@ async function runGitHubActionUnchecked(
   const excludeScopes = normalizeExcludedNamespaces(getInput(env, 'exclude-scopes', ''));
   const failOnIntegrityChange = getBoolInput(env, 'fail-on-integrity-change', true);
   const failOnSourceChange = getBoolInput(env, 'fail-on-source-change', true);
+  const failOnUnverifiedIntegrity = getBoolInput(env, 'fail-on-unverified-integrity', false);
   let allowedSources: Set<string>;
   try {
     allowedSources = parseAllowedSources(getInput(env, 'allowed-sources', DEFAULT_ALLOWED_SOURCES));
@@ -267,7 +270,8 @@ async function runGitHubActionUnchecked(
   const eventName = env.GITHUB_EVENT_NAME?.trim();
 
   // Without a readable base lockfile these checks cannot run, so they fail closed.
-  const needsBase = failOnNewRaw !== 'none' || failOnIntegrityChange || failOnSourceChange;
+  const needsBase =
+    failOnNewRaw !== 'none' || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity;
 
   if (compareBase && (eventName === 'pull_request' || eventName === 'pull_request_target')) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
@@ -353,7 +357,7 @@ async function runGitHubActionUnchecked(
     const gate = runSourceGate(
       diff,
       current,
-      { allowedSources, failOnIntegrityChange, failOnSourceChange },
+      { allowedSources, failOnIntegrityChange, failOnSourceChange, failOnUnverifiedIntegrity },
       ACTION_GATE_WORDING,
     );
     for (const message of gate.messages) command(message.level, message.text);
@@ -366,9 +370,9 @@ async function runGitHubActionUnchecked(
         'error', 'fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed.',
       );
     }
-    if (failOnIntegrityChange || failOnSourceChange) {
+    if (failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity) {
       command(
-        'error', 'The source and integrity checks (fail-on-integrity-change, fail-on-source-change) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison.',
+        'error', 'The source and integrity checks (fail-on-integrity-change, fail-on-source-change, fail-on-unverified-integrity) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison.',
       );
     }
     return 2;

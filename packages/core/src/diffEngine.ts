@@ -1,4 +1,10 @@
-import { fingerprint, integrityChange, isRedactedResolvedValue } from './security';
+import {
+  addedStrongerAlgorithm,
+  fingerprint,
+  integrityChange,
+  integrityHasAlgorithm,
+  isRedactedResolvedValue,
+} from './security';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
@@ -6,6 +12,7 @@ import {
   type PackageMetadata,
   type ScanSnapshot,
   type SnapshotDiff,
+  type UnverifiedIntegrityUpgrade,
 } from './types';
 
 function groupByPackageName(deps: readonly DependencyRecord[]): Map<string, DependencyRecord[]> {
@@ -85,6 +92,26 @@ export function dependencySource(dep: DependencyRecord): string {
   }
 }
 
+/**
+ * Why a stronger hash added to a lockfile entry could not be checked against the npm
+ * registry, or undefined when the registry publishes a hash of that algorithm. (If that
+ * hash differs, the scan already reports a lockfile source finding.)
+ */
+function unverifiedReason(
+  dep: DependencyRecord,
+  algorithm: string,
+  current: ScanSnapshot,
+): string | undefined {
+  if (dep.sourceType !== 'registry') return 'not resolved from the public npm registry';
+  if (current.localOnly) return 'local-only scan: the npm registry was not asked';
+  const meta = current.metadataByKey[dep.key];
+  if (!meta || meta.status !== 'ok') return 'npm registry metadata was not available';
+  if (!meta.registryIntegrity || !integrityHasAlgorithm(meta.registryIntegrity, algorithm)) {
+    return `the npm registry publishes no ${algorithm} hash for this version`;
+  }
+  return undefined;
+}
+
 function sourceSet(deps: readonly DependencyRecord[]): string {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(', ');
 }
@@ -113,6 +140,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
   let versionChanges = 0;
   let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
+  const unverifiedIntegrityUpgrades: UnverifiedIntegrityUpgrade[] = [];
 
   const observedAt = current.completedAt ?? current.createdAt;
 
@@ -207,8 +235,23 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     // the source set also changed: a host move must not hide a different tarball.
     for (const currDep of currDeps) {
       const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
-      const change = integrityChange(prevDep?.integrity, currDep.integrity);
-      if (!prevDep?.integrity || !change) continue;
+      if (!prevDep?.integrity) continue;
+      const change = integrityChange(prevDep.integrity, currDep.integrity);
+      if (!change) {
+        // Not a change Orvian can judge from the two lockfiles alone: a stronger algorithm
+        // replaces the old pin. Listed when the registry cannot vouch for the new hash.
+        const algorithm = addedStrongerAlgorithm(prevDep.integrity, currDep.integrity);
+        const reason = algorithm && unverifiedReason(currDep, algorithm, current);
+        if (algorithm && reason) {
+          unverifiedIntegrityUpgrades.push({
+            packageName: name,
+            version: currDep.resolvedVersion,
+            algorithm,
+            reason,
+          });
+        }
+        continue;
+      }
       const id = `${name}@${currDep.resolvedVersion}`;
       sourceChanges++;
       dependencyChanges.push({
@@ -418,6 +461,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     dependencyChanges,
     metadataChanges,
     unavailableMetadataComparisons,
+    unverifiedIntegrityUpgrades,
     summary: {
       addedDependencies,
       removedDependencies,

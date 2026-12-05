@@ -88,6 +88,11 @@ Compare options (source and integrity checks, as in the GitHub Action):
   --fail-on-source-change    Exit 1 if a changed or newly added dependency resolves from a
                              source not in --allowed-sources (default: on)
   --no-fail-on-source-change Only warn about those sources
+  --fail-on-unverified-integrity
+                             Exit 1, instead of warning, if a package keeps its version but
+                             its integrity gains a stronger hash algorithm that could not be
+                             checked against the npm registry (--local-only, or not resolved
+                             from registry.npmjs.org). Default: warn only
 
 Exit codes:
   0  Completed without exceeding failure thresholds
@@ -191,13 +196,15 @@ const CLI_GATE_WORDING: SourceGateWording = {
   baseline: 'the baseline snapshot',
   integrityOff: 'Pass --no-fail-on-integrity-change to only warn.',
   sourceOff: 'Pass --no-fail-on-source-change to only warn.',
+  unverifiedOn: 'Pass --fail-on-unverified-integrity to fail on this.',
+  unverifiedOff: 'Omit --fail-on-unverified-integrity to only warn.',
 };
 
 /**
- * Reads an on-by-default switch: --name, --name=true|false, or --no-name.
+ * Reads a switch: --name, --name=true|false, or --no-name; `fallback` when absent.
  * Throws on a conflicting pair or an invalid value (exit 2).
  */
-function readSwitch(flags: ParsedArgs['flags'], name: string): boolean {
+function readSwitch(flags: ParsedArgs['flags'], name: string, fallback = true): boolean {
   const on = flags[name];
   const off = flags[`no-${name}`];
   if (on !== undefined && off !== undefined) {
@@ -207,7 +214,8 @@ function readSwitch(flags: ParsedArgs['flags'], name: string): boolean {
     if (off !== true) throw new Error(`--no-${name} does not take a value.`);
     return false;
   }
-  if (on === undefined || on === true || on === 'true') return true;
+  if (on === undefined) return fallback;
+  if (on === true || on === 'true') return true;
   if (on === 'false') return false;
   throw new Error(`Invalid value for --${name}: "${on}". Use true or false.`);
 }
@@ -450,6 +458,7 @@ export async function runCli(
         ),
         failOnIntegrityChange: readSwitch(parsed.flags, 'fail-on-integrity-change'),
         failOnSourceChange: readSwitch(parsed.flags, 'fail-on-source-change'),
+        failOnUnverifiedIntegrity: readSwitch(parsed.flags, 'fail-on-unverified-integrity', false),
       };
 
       const baseline = await readSnapshotFile(baselineArg, cwd);
