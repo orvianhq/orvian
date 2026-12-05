@@ -10,6 +10,7 @@ import type {
   DependencyEdge,
   DependencyRecord,
   DependencySourceType,
+  LockfileEntry,
   LockfileIssue,
 } from './types';
 
@@ -39,6 +40,8 @@ export interface ParsedLockfile {
   lockfileVersion: 2 | 3;
   fileName: string;
   dependencies: DependencyRecord[];
+  /** Every entry by lockfile path, including copies that share a name@version */
+  entries: LockfileEntry[];
   dependencyEdges: DependencyEdge[];
   /** Entries whose name or version disagree with their resolved registry tarball */
   issues: LockfileIssue[];
@@ -307,6 +310,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
   const pathToKey = new Map<string, string>();
   const rawEntryByPath = new Map<string, RawLockfilePackage>();
   const issues: LockfileIssue[] = [];
+  const entries: LockfileEntry[] = [];
   let skippedInvalidEntries = 0;
 
   for (const [pkgPath, rawEntry] of packageEntries) {
@@ -398,6 +402,15 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
         : undefined;
 
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
+    entries.push({
+      path: pkgPath,
+      key,
+      name: actualName,
+      version: resolvedVersion,
+      sourceType,
+      resolvedUrl: sanitizedResolved,
+      integrity: typeof entry.integrity === 'string' ? entry.integrity : undefined,
+    });
 
     const existing = byKey.get(key);
     if (existing) {
@@ -541,6 +554,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     lockfileVersion,
     fileName,
     dependencies,
+    entries: entries.sort((a, b) => a.path.localeCompare(b.path)),
     dependencyEdges,
     issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings,

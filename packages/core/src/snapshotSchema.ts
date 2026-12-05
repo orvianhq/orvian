@@ -6,6 +6,7 @@ import {
   type DependencyEdge,
   type DependencyRecord,
   type DependencySourceType,
+  type LockfileEntry,
   type LockfileIssue,
   type PackageMetadata,
   type ScanSnapshot,
@@ -178,6 +179,19 @@ function vulnerability(v: unknown, p: string): VulnerabilityFinding {
   };
 }
 
+function lockfileEntry(v: unknown, p: string): LockfileEntry {
+  const e = obj(v, p);
+  return {
+    path: str(e.path, `${p}.path`),
+    key: str(e.key, `${p}.key`),
+    name: str(e.name, `${p}.name`),
+    version: str(e.version, `${p}.version`),
+    sourceType: oneOf(e.sourceType, SOURCE_TYPES, `${p}.sourceType`),
+    resolvedUrl: stripUrlCredentials(optStr(e.resolvedUrl, `${p}.resolvedUrl`)),
+    integrity: optStr(e.integrity, `${p}.integrity`),
+  };
+}
+
 function issue(v: unknown, p: string): LockfileIssue {
   const i = obj(v, p);
   const kind = oneOf(i.kind, ISSUE_KINDS, `${p}.kind`);
@@ -233,6 +247,13 @@ export function validateSnapshot(raw: unknown): ScanSnapshot {
     completedAt: optStr(s.completedAt, 'completedAt'),
     status: oneOf(s.status, STATUSES, 'status', 'complete'),
     dependencies,
+    ...(s.lockfileEntries === undefined
+      ? {}
+      : {
+          lockfileEntries: arr(s.lockfileEntries, 'lockfileEntries').map((v, i) =>
+            lockfileEntry(v, `lockfileEntries[${i}]`),
+          ),
+        }),
     dependencyEdges,
     metadataByKey,
     vulnerabilities:

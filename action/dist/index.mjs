@@ -821,6 +821,38 @@ var RequestCache = class {
 };
 var sharedRequestCache = new RequestCache();
 
+// packages/core/src/lockfileEntries.ts
+function snapshotEntries(snapshot) {
+  if (snapshot.lockfileEntries) return snapshot.lockfileEntries;
+  return entriesFromRecords(snapshot.dependencies);
+}
+function entriesFromRecords(dependencies) {
+  const entries = [];
+  for (const dep of dependencies) {
+    for (const path2 of dep.paths) {
+      entries.push({
+        path: path2,
+        key: dep.key,
+        name: dep.name,
+        version: dep.resolvedVersion,
+        sourceType: dep.sourceType,
+        resolvedUrl: dep.resolvedUrl,
+        integrity: dep.integrity
+      });
+    }
+  }
+  return entries.sort((a, b) => a.path.localeCompare(b.path));
+}
+function groupEntriesByName(entries) {
+  const map = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    const list = map.get(entry.name);
+    if (list) list.push(entry);
+    else map.set(entry.name, [entry]);
+  }
+  return map;
+}
+
 // packages/core/src/diffEngine.ts
 function groupByPackageName(deps) {
   const map = /* @__PURE__ */ new Map();
@@ -887,6 +919,12 @@ function unverifiedReason(dep, algorithm, current) {
   }
   return void 0;
 }
+function previousCopy(prevEntries, curr) {
+  const samePath = prevEntries.find((e) => e.path === curr.path && e.version === curr.version);
+  if (samePath) return samePath;
+  const sameVersion = prevEntries.filter((e) => e.version === curr.version && e.integrity);
+  return sameVersion.find((e) => !integrityChange(e.integrity, curr.integrity) && !addedStrongerAlgorithm(e.integrity, curr.integrity)) ?? sameVersion[0];
+}
 function sourceSet(deps) {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(", ");
 }
@@ -903,6 +941,8 @@ function compareSnapshots(previous, current) {
   const metadataChanges = [];
   const prevByName = groupByPackageName(previous.dependencies);
   const currByName = groupByPackageName(current.dependencies);
+  const prevEntriesByName = groupEntriesByName(snapshotEntries(previous));
+  const currEntriesByName = groupEntriesByName(snapshotEntries(current));
   const allNames = Array.from(/* @__PURE__ */ new Set([...prevByName.keys(), ...currByName.keys()])).sort(
     (a, b) => a.localeCompare(b)
   );
@@ -970,8 +1010,10 @@ function compareSnapshots(previous, current) {
         explanation: `Resolved version changed from ${prevVersions} to ${currVersions}.`
       });
     }
-    const prevSources = sourceSet(prevDeps);
-    const currSources = sourceSet(currDeps);
+    const prevEntries = prevEntriesByName.get(name) ?? [];
+    const currEntries = currEntriesByName.get(name) ?? [];
+    const prevSources = sourceSet(prevEntries);
+    const currSources = sourceSet(currEntries);
     if (prevSources !== currSources) {
       sourceChanges++;
       dependencyChanges.push({
@@ -984,34 +1026,39 @@ function compareSnapshots(previous, current) {
         currentValue: currSources,
         observedAt,
         source: "lockfile",
-        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${currDeps.some((d) => dependencySource(d).startsWith("http://")) && !prevDeps.some((d) => dependencySource(d).startsWith("http://")) ? " The new source uses plain http, an insecure transport." : ""} Check that the new source is expected.`
+        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${currEntries.some((d) => dependencySource(d).startsWith("http://")) && !prevEntries.some((d) => dependencySource(d).startsWith("http://")) ? " The new source uses plain http, an insecure transport." : ""} Check that the new source is expected.`
       });
     }
-    for (const currDep of currDeps) {
-      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+    const reportedIntegrity = /* @__PURE__ */ new Set();
+    for (const currDep of currEntries) {
+      const prevDep = previousCopy(prevEntries, currDep);
       if (!prevDep?.integrity) continue;
       const change = integrityChange(prevDep.integrity, currDep.integrity);
       if (!change) {
         const algorithm = addedStrongerAlgorithm(prevDep.integrity, currDep.integrity);
         const reason = algorithm && unverifiedReason(currDep, algorithm, current);
-        if (algorithm && reason) {
+        const seen = `${currDep.version}\0${algorithm}\0${reason}`;
+        if (algorithm && reason && !reportedIntegrity.has(seen)) {
+          reportedIntegrity.add(seen);
           unverifiedIntegrityUpgrades.push({
             packageName: name,
-            version: currDep.resolvedVersion,
+            version: currDep.version,
             algorithm,
             reason
           });
         }
         continue;
       }
-      const id = `${name}@${currDep.resolvedVersion}`;
+      const id = `${name}@${currDep.version}`;
+      if (reportedIntegrity.has(id)) continue;
+      reportedIntegrity.add(id);
       sourceChanges++;
       dependencyChanges.push({
         id: `dep-int:${id}`,
         kind: "integrity_changed",
         classification: "security",
         packageName: name,
-        relevantVersion: currDep.resolvedVersion,
+        relevantVersion: currDep.version,
         previousValue: prevDep.integrity.slice(0, 80),
         currentValue: currDep.integrity?.slice(0, 80) || "None",
         observedAt,
@@ -1511,7 +1558,7 @@ function evaluateSourceGate(diff, current, allowedSources) {
     } else if (change.kind === "source_changed" || change.kind === "dependency_added") {
       const added = change.kind === "dependency_added";
       const sources = new Set(
-        current.dependencies.filter((d) => d.name === change.packageName && !(added && d.sourceType === "local")).map(dependencySource)
+        snapshotEntries(current).filter((d) => d.name === change.packageName && !(added && d.sourceType === "local")).map(dependencySource)
       );
       const disallowed = [...sources].filter((s) => !allowedSources.has(s.toLowerCase())).sort();
       if (disallowed.length > 0) {
@@ -1752,6 +1799,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
   const pathToKey = /* @__PURE__ */ new Map();
   const rawEntryByPath = /* @__PURE__ */ new Map();
   const issues = [];
+  const entries = [];
   let skippedInvalidEntries = 0;
   for (const [pkgPath, rawEntry] of packageEntries) {
     if (pkgPath === "") continue;
@@ -1811,6 +1859,15 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
     const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: claimedName, version: claimedVersion } : void 0;
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
+    entries.push({
+      path: pkgPath,
+      key,
+      name: actualName,
+      version: resolvedVersion,
+      sourceType,
+      resolvedUrl: sanitizedResolved,
+      integrity: typeof entry.integrity === "string" ? entry.integrity : void 0
+    });
     const existing = byKey.get(key);
     if (existing) {
       if (!existing.paths.includes(pkgPath)) {
@@ -1935,6 +1992,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     lockfileVersion,
     fileName,
     dependencies,
+    entries: entries.sort((a, b) => a.path.localeCompare(b.path)),
     dependencyEdges,
     issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings
@@ -2812,15 +2870,16 @@ async function parseLockfileOffThread(rawText, fileName) {
   }
   return parsePackageLock(rawText, fileName);
 }
-function appendIntegrityIssues(issues, warnings, dependencies, metadataByKey) {
-  for (const dep of dependencies) {
+function appendIntegrityIssues(issues, warnings, entries, metadataByKey) {
+  for (const dep of entries) {
+    if (dep.sourceType !== "registry") continue;
     const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
     if (!dep.integrity || !registryIntegrity) continue;
     if (!integrityConflicts(dep.integrity, registryIntegrity)) continue;
-    const message = `${dep.paths[0] ?? dep.key}: lockfile integrity for ${dep.name}@${dep.resolvedVersion} does not match the integrity published by the npm registry.`;
+    const message = `${dep.path}: lockfile integrity for ${dep.name}@${dep.version} does not match the integrity published by the npm registry.`;
     issues.push({
       kind: "integrity_mismatch",
-      path: dep.paths[0] ?? dep.key,
+      path: dep.path,
       packageKey: dep.key,
       claimed: dep.integrity.slice(0, 120),
       actual: registryIntegrity.slice(0, 120),
@@ -2889,6 +2948,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     completedAt,
     status,
     dependencies: parsed.dependencies,
+    lockfileEntries: parsed.entries,
     dependencyEdges: parsed.dependencyEdges,
     metadataByKey: state.metadataByKey,
     vulnerabilities: state.vulnerabilities,
@@ -3022,7 +3082,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     });
     return cancelledSnapshot;
   }
-  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.dependencies, state.metadataByKey);
+  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.entries, state.metadataByKey);
   const finalStats = computeScanStats(
     parsed.dependencies,
     state.metadataByKey,

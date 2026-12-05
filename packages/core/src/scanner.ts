@@ -13,10 +13,11 @@ import {
   NOT_CHECKED_EXPLANATION,
   NOT_CHECKED_PREFIX,
 } from './coverage';
+import { snapshotEntries } from './lockfileEntries';
 import { computeScanStats } from './stats';
 import type {
+  LockfileEntry,
   CoverageSummary,
-  DependencyRecord,
   IncompleteReason,
   LockfileIssue,
   PackageMetadata,
@@ -95,23 +96,25 @@ export interface RunScanOptions {
 }
 
 /**
- * Compares lockfile integrity with the registry's dist.integrity for the same version.
+ * Compares the integrity of every public-registry lockfile entry (each path, including
+ * copies that share a name@version) with the registry's dist.integrity for that version.
  * A disagreement means the lockfile does not describe the published tarball.
  */
 function appendIntegrityIssues(
   issues: LockfileIssue[],
   warnings: string[],
-  dependencies: readonly DependencyRecord[],
+  entries: readonly LockfileEntry[],
   metadataByKey: Readonly<Record<string, PackageMetadata>>,
 ): void {
-  for (const dep of dependencies) {
+  for (const dep of entries) {
+    if (dep.sourceType !== 'registry') continue;
     const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
     if (!dep.integrity || !registryIntegrity) continue;
     if (!integrityConflicts(dep.integrity, registryIntegrity)) continue;
-    const message = `${dep.paths[0] ?? dep.key}: lockfile integrity for ${dep.name}@${dep.resolvedVersion} does not match the integrity published by the npm registry.`;
+    const message = `${dep.path}: lockfile integrity for ${dep.name}@${dep.version} does not match the integrity published by the npm registry.`;
     issues.push({
       kind: 'integrity_mismatch',
-      path: dep.paths[0] ?? dep.key,
+      path: dep.path,
       packageKey: dep.key,
       claimed: dep.integrity.slice(0, 120),
       actual: registryIntegrity.slice(0, 120),
@@ -210,6 +213,7 @@ export async function runLockfileScan(
     completedAt,
     status,
     dependencies: parsed.dependencies,
+    lockfileEntries: parsed.entries,
     dependencyEdges: parsed.dependencyEdges,
     metadataByKey: state.metadataByKey,
     vulnerabilities: state.vulnerabilities,
@@ -353,7 +357,7 @@ export async function runLockfileScan(
     return cancelledSnapshot;
   }
 
-  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.dependencies, state.metadataByKey);
+  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.entries, state.metadataByKey);
 
   const finalStats = computeScanStats(
     parsed.dependencies,
@@ -455,6 +459,7 @@ export async function rescanSnapshotDependencies(
     completedAt,
     status,
     dependencies: sourceSnapshot.dependencies,
+    ...(sourceSnapshot.lockfileEntries ? { lockfileEntries: sourceSnapshot.lockfileEntries } : {}),
     dependencyEdges: sourceSnapshot.dependencyEdges ?? [],
     metadataByKey: state.metadataByKey,
     vulnerabilities: state.vulnerabilities,
@@ -575,7 +580,12 @@ export async function rescanSnapshotDependencies(
     return cancelled;
   }
 
-  appendIntegrityIssues(state.lockfileIssues, warnings, sourceSnapshot.dependencies, state.metadataByKey);
+  appendIntegrityIssues(
+    state.lockfileIssues,
+    warnings,
+    snapshotEntries(sourceSnapshot),
+    state.metadataByKey,
+  );
 
   const finalStats = computeScanStats(
     sourceSnapshot.dependencies,
