@@ -232,6 +232,15 @@ describe('orvian compare: source and integrity gate (review N2)', () => {
     expect(strict.code).toBe(1);
   });
 
+  it('exits 1 for a sha3-512 hash appended to a valid sha512 (review follow-up B)', async () => {
+    const { code, err } = await compare(
+      lockfile({ foo: registry('foo', sha('A')) }),
+      lockfile({ foo: registry('foo', `${sha('A')} sha3-512-${'X'.repeat(86)}==`) }),
+    );
+    expect(err).toMatch(/Lockfile source findings: 1/);
+    expect(code).toBe(1);
+  });
+
   it('documents the new flags in --help', async () => {
     let out = '';
     await runCli(['--help'], { stdout: (t) => (out += t), stderr: () => {} });

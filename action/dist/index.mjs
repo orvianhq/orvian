@@ -222,6 +222,9 @@ function integrityChange(previous, current) {
   }
   return void 0;
 }
+function unsupportedIntegrityAlgorithms(value) {
+  return [...parseIntegrity(value).keys()].filter((algo) => !(algo in INTEGRITY_ALGORITHM_STRENGTH));
+}
 function addedStrongerAlgorithm(previous, current) {
   const before = parseIntegrity(previous ?? "");
   if (before.size === 0) return void 0;
@@ -1857,6 +1860,18 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     pathToKey.set(pkgPath, key);
     rawEntryByPath.set(pkgPath, entry);
     if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
+    const rawIntegrity = typeof entry.integrity === "string" ? entry.integrity : "";
+    const unsupported = unsupportedIntegrityAlgorithms(rawIntegrity);
+    if (unsupported.length > 0) {
+      issues.push({
+        kind: "unsupported_integrity_algorithm",
+        path: pkgPath,
+        packageKey: key,
+        claimed: rawIntegrity.slice(0, 120),
+        actual: unsupported.join(", ").slice(0, 120),
+        message: `${pkgPath}: integrity of ${actualName}@${resolvedVersion} uses a hash algorithm other than sha1, sha256, sha384 or sha512 (${unsupported.join(", ").slice(0, 120)}). Orvian cannot compare or verify such a hash, and a client that prefers that algorithm would check the tarball against it.`
+      });
+    }
     const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: claimedName, version: claimedVersion } : void 0;
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
     entries.push({

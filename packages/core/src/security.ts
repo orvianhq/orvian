@@ -297,6 +297,14 @@ export function integrityChange(
 }
 
 /**
+ * Algorithms in an SRI integrity string other than sha1, sha256, sha384 and sha512
+ * (lower-cased, in order of appearance). Orvian cannot compare or verify such hashes.
+ */
+export function unsupportedIntegrityAlgorithms(value: string): string[] {
+  return [...parseIntegrity(value).keys()].filter((algo) => !(algo in INTEGRITY_ALGORITHM_STRENGTH));
+}
+
+/**
  * The algorithm of a hash added at a strength above everything the previous entry listed
  * ("sha1-X" to "sha512-Y" or "sha1-X sha512-Y"), or undefined. npm verifies the tarball
  * against the strongest algorithm only, so this hash alone decides which content passes.

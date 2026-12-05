@@ -86,7 +86,8 @@ export type LockfileIssueKind =
   | 'tarball_version_mismatch'
   | 'tarball_name_mismatch'
   | 'unrecognized_registry_tarball'
-  | 'integrity_mismatch';
+  | 'integrity_mismatch'
+  | 'unsupported_integrity_algorithm';
 
 /** A lockfile entry that does not agree with what npm would actually install. */
 export interface LockfileIssue {

@@ -887,6 +887,20 @@ describe('Orvian Node 24 GitHub Action', () => {
       expect(code).toBe(0);
     });
 
+    for (const [label, extra] of [
+      ['sha3-512', `sha3-512-${'X'.repeat(86)}==`],
+      ['an unknown algorithm', `zz9-${'X'.repeat(20)}`],
+    ] as const) {
+      it(`fails (exit 1) when ${label} is appended to a valid sha512 (review follow-up B)`, async () => {
+        const { code, logs } = await runPr(
+          lock('registry.npmjs.org', sha('A')),
+          lock('registry.npmjs.org', `${sha('A')} ${extra}`),
+        );
+        expect(logs).toMatch(/::error::Orvian found 1 lockfile source finding/);
+        expect(code).toBe(1);
+      });
+    }
+
     it('still accepts a move between allowed hosts when the integrity is the same', async () => {
       const { code, logs } = await runPr(
         lock('npm-a.corp.example', sha('A')),
