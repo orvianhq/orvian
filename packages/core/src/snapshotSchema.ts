@@ -1,5 +1,6 @@
 // Validates snapshot files read from disk (for example `orvian compare baseline.json`).
 // Builds fresh objects from known, correctly typed fields only; unknown fields are dropped.
+import { stripUrlCredentials } from './security';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyEdge,
@@ -93,7 +94,8 @@ function dependency(v: unknown, p: string): DependencyRecord {
     extraneous: bool(d.extraneous, `${p}.extraneous`, false),
     aliasNames: strList(d.aliasNames, `${p}.aliasNames`),
     sourceType: oneOf(d.sourceType, SOURCE_TYPES, `${p}.sourceType`),
-    resolvedUrl: optStr(d.resolvedUrl, `${p}.resolvedUrl`),
+    // Snapshots written by older versions may hold credentials the parser now strips.
+    resolvedUrl: stripUrlCredentials(optStr(d.resolvedUrl, `${p}.resolvedUrl`)),
     integrity: optStr(d.integrity, `${p}.integrity`),
     paths: strList(d.paths, `${p}.paths`),
     introducedBy:
@@ -178,12 +180,15 @@ function vulnerability(v: unknown, p: string): VulnerabilityFinding {
 
 function issue(v: unknown, p: string): LockfileIssue {
   const i = obj(v, p);
+  const kind = oneOf(i.kind, ISSUE_KINDS, `${p}.kind`);
+  const actual = str(i.actual, `${p}.actual`);
   return {
-    kind: oneOf(i.kind, ISSUE_KINDS, `${p}.kind`),
+    kind,
     path: str(i.path, `${p}.path`),
     packageKey: str(i.packageKey, `${p}.packageKey`),
     claimed: str(i.claimed, `${p}.claimed`),
-    actual: str(i.actual, `${p}.actual`),
+    // For this kind, actual is the resolved URL.
+    actual: kind === 'unrecognized_registry_tarball' ? (stripUrlCredentials(actual) ?? '') : actual,
     message: str(i.message, `${p}.message`),
   };
 }
