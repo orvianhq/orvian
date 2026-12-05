@@ -33,6 +33,7 @@ const QUERY_STATUSES: readonly ScanSnapshot['vulnerabilityQueryStatus'][] = [
 const META_STATUSES: readonly PackageMetadata['status'][] = ['ok', 'unavailable', 'skipped'];
 const ISSUE_KINDS: readonly LockfileIssue['kind'][] = [
   'tarball_version_mismatch', 'tarball_name_mismatch', 'unrecognized_registry_tarball', 'integrity_mismatch',
+  'unsupported_integrity_algorithm',
 ];
 
 type Obj = Record<string, unknown>;

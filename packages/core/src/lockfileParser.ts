@@ -5,6 +5,7 @@ import {
   sanitizeText,
   parseRegistryTarballUrl,
   stripUrlCredentials,
+  unsupportedIntegrityAlgorithms,
 } from './security';
 import type {
   DependencyEdge,
@@ -396,6 +397,18 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     pathToKey.set(pkgPath, key);
     rawEntryByPath.set(pkgPath, entry);
     if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
+    const rawIntegrity = typeof entry.integrity === 'string' ? entry.integrity : '';
+    const unsupported = unsupportedIntegrityAlgorithms(rawIntegrity);
+    if (unsupported.length > 0) {
+      issues.push({
+        kind: 'unsupported_integrity_algorithm',
+        path: pkgPath,
+        packageKey: key,
+        claimed: rawIntegrity.slice(0, 120),
+        actual: unsupported.join(', ').slice(0, 120),
+        message: `${pkgPath}: integrity of ${actualName}@${resolvedVersion} uses a hash algorithm other than sha1, sha256, sha384 or sha512 (${unsupported.join(', ').slice(0, 120)}). Orvian cannot compare or verify such a hash, and a client that prefers that algorithm would check the tarball against it.`,
+      });
+    }
     const lockfileClaim =
       pendingIssue && pendingIssue.kind !== 'unrecognized_registry_tarball'
         ? { name: claimedName, version: claimedVersion }
