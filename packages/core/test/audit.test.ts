@@ -8,6 +8,8 @@ import { runLockfileScan } from '../src/scanner';
 import { countThresholdBreaches, formatDiffTable, formatScanTable } from '../src/formatters';
 import { dependencyScope } from '../src/stats';
 import { compareSnapshots, dependencySource } from '../src/diffEngine';
+import { validateSnapshot } from '../src/snapshotSchema';
+import { normalizeStoredSnapshot } from '../src/storage';
 import { exportSnapshotToMarkdown, exportSnapshotToSarif } from '../src/exporter';
 
 export function lockfile(
@@ -919,17 +921,29 @@ describe('dependencySource never echoes a value it cannot parse (review B3)', ()
       const label = dependencySource(dep(value));
       expect(label, value).not.toContain(value);
       expect(label, value).not.toMatch(/s3c|ret|vendor|mple/);
-      expect(label, value).toMatch(/^unparseable resolved value/);
+      expect(label, value).toBe('[redacted]');
     }
   });
 
-  it('gives different unparseable values different labels, so a change is still a source change', () => {
-    expect(dependencySource(dep('../vendor/a.tgz'))).not.toBe(dependencySource(dep('../vendor/b.tgz')));
-    expect(dependencySource(dep('../vendor/a.tgz'))).toBe(dependencySource(dep('../vendor/a.tgz')));
+  it('labels every unparseable value the same, so nothing derived from it is shown (follow-up C)', () => {
+    expect(dependencySource(dep('../vendor/a.tgz'))).toBe(dependencySource(dep('../vendor/b.tgz')));
   });
 
-  it('shows a redacted resolved value as it is, without fingerprinting it again', () => {
-    expect(dependencySource(dep('https://[redacted:0123abcd]'))).toBe('https://[redacted:0123abcd]');
+  it('still reports a change between two unparseable values as a source change', async () => {
+    const scanResolved = (resolved: string) =>
+      runLockfileScan(
+        lockfile({ '': { dependencies: { foo: '1' } }, 'node_modules/foo': { version: '1.0.0', resolved } }),
+        'package-lock.json',
+        { localOnly: true },
+      );
+    const diff = compareSnapshots(await scanResolved('../vendor/a.tgz'), await scanResolved('../vendor/b.tgz'));
+    expect(diff.dependencyChanges).toEqual([
+      expect.objectContaining({ kind: 'source_changed', previousValue: '[redacted]', currentValue: '[redacted]' }),
+    ]);
+  });
+
+  it('shows a redacted resolved value only as [redacted]', () => {
+    expect(dependencySource(dep('https://[redacted]'))).toBe('[redacted]');
   });
 
   it('labels an scp-style git value by its host only', () => {
@@ -1016,5 +1030,50 @@ describe('lockfile entries are recorded and compared per lockfile path (review f
     expect(snap.lockfileIssues).toEqual([
       expect.objectContaining({ kind: 'integrity_mismatch', path: 'node_modules/x/node_modules/foo' }),
     ]);
+  });
+});
+
+describe('redacted values: compared in memory, never by anything derived from them (review follow-up C)', () => {
+  const ambiguous = (password: string, file = 'foo-1.0.0.tgz') =>
+    `https://u:${password}/@registry.example.com/foo/-/${file}`;
+  const scanResolved = (resolved: string) =>
+    runLockfileScan(
+      lockfile({ '': { dependencies: { foo: '1' } }, 'node_modules/foo': { version: '1.0.0', resolved } }),
+      'package-lock.json',
+      { localOnly: true, allowUncheckedSources: true },
+    );
+  const fromFile = async (resolved: string) =>
+    normalizeStoredSnapshot(validateSnapshot(JSON.parse(JSON.stringify(await scanResolved(resolved)))));
+
+  it('stores only the redacted form', async () => {
+    const snap = await scanResolved(ambiguous('hunter2'));
+    expect(JSON.stringify(snap)).not.toMatch(/hunter/);
+    expect(snap.lockfileEntries?.[0]?.resolvedUrl).toBe('https://[redacted]');
+  });
+
+  it('within one run, reports a change of the redacted value and nothing when it is the same', async () => {
+    const changed = compareSnapshots(await scanResolved(ambiguous('hunter2')), await scanResolved(ambiguous('hunter3')));
+    expect(changed.dependencyChanges).toEqual([
+      expect.objectContaining({ kind: 'source_changed', previousValue: '[redacted]', currentValue: '[redacted]' }),
+    ]);
+    expect(JSON.stringify(changed)).not.toMatch(/hunter/);
+    const same = compareSnapshots(await scanResolved(ambiguous('hunter2')), await scanResolved(ambiguous('hunter2')));
+    expect(same.dependencyChanges).toEqual([]);
+    expect(same.unverifiableSourceComparisons).toEqual([]);
+  });
+
+  it('cannot compare two redacted values when one side was read from a snapshot file', async () => {
+    const diff = compareSnapshots(await fromFile(ambiguous('hunter2')), await scanResolved(ambiguous('hunter3')));
+    expect(diff.dependencyChanges).toEqual([]);
+    expect(diff.unverifiableSourceComparisons).toEqual(['foo']);
+  });
+
+  it('still reports a move from a redacted value to an ordinary one across snapshot files', async () => {
+    const diff = compareSnapshots(
+      await fromFile(ambiguous('hunter2')),
+      await scanResolved('https://registry.example.com/foo/-/foo-1.0.0.tgz'),
+    );
+    expect(diff.dependencyChanges.map((c) => c.kind)).toEqual(['source_changed']);
+    expect(diff.unverifiableSourceComparisons).toEqual([]);
   });
 });

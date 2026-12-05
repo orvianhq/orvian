@@ -1,11 +1,11 @@
 import {
   addedStrongerAlgorithm,
-  fingerprint,
   integrityChange,
   integrityHasAlgorithm,
   isRedactedResolvedValue,
+  REDACTED_LABEL,
 } from './security';
-import { groupEntriesByName, snapshotEntries } from './lockfileEntries';
+import { groupEntriesByName, rawResolvedOf, snapshotEntries } from './lockfileEntries';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
@@ -58,12 +58,12 @@ function formatScripts(scripts: PackageMetadata['installScripts']): string {
 const SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
 
 /**
- * A label for a resolved value the URL parser rejects. The value is never shown: it may
- * still hold a credential that could not be recognised. A fingerprint keeps a change from
- * one such value to another a source change.
+ * A label for a resolved value the URL parser rejects. The value is never shown, nor
+ * anything computed from it: it may still hold a credential that could not be recognised.
+ * Changes between such values are detected by sourceTokens instead.
  */
 function unparseableSource(value: string): string {
-  if (isRedactedResolvedValue(value)) return value;
+  if (isRedactedResolvedValue(value)) return REDACTED_LABEL;
   if (value.startsWith('//')) {
     try {
       return `//${new URL(`https:${value}`).host}`;
@@ -73,7 +73,7 @@ function unparseableSource(value: string): string {
   }
   const scp = SCP_LIKE_RE.exec(value);
   if (scp) return `${scp[1]!.toLowerCase()} (scp-style git)`;
-  return `unparseable resolved value (fingerprint ${fingerprint(value)})`;
+  return REDACTED_LABEL;
 }
 
 /**
@@ -129,6 +129,30 @@ function previousCopy(prevEntries: readonly LockfileEntry[], curr: LockfileEntry
   );
 }
 
+/**
+ * What the change check compares, kept in memory and never shown: the label, or for an
+ * entry labelled [redacted] its stored (stripped) value, or for a value redacted whole the
+ * raw value this run parsed. `unknown` when a redacted-whole value came from a snapshot
+ * file, so it cannot be compared.
+ */
+function sourceTokens(deps: readonly LockfileEntry[]): { tokens: string; unknown: boolean } {
+  let unknown = false;
+  const tokens = new Set<string>();
+  for (const dep of deps) {
+    const label = dependencySource(dep);
+    if (label !== REDACTED_LABEL) {
+      tokens.add(`label\u0000${label}`);
+    } else if (dep.resolvedUrl && isRedactedResolvedValue(dep.resolvedUrl)) {
+      const raw = rawResolvedOf(dep);
+      if (raw === undefined) unknown = true;
+      else tokens.add(`raw\u0000${raw}`);
+    } else {
+      tokens.add(`stored\u0000${dep.resolvedUrl ?? ''}`);
+    }
+  }
+  return { tokens: Array.from(tokens).sort().join('\u0001'), unknown };
+}
+
 function sourceSet(deps: readonly LockfileEntry[]): string {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(', ');
 }
@@ -162,6 +186,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
   let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
   const unverifiedIntegrityUpgrades: UnverifiedIntegrityUpgrade[] = [];
+  const unverifiableSourceComparisons: string[] = [];
 
   const observedAt = current.completedAt ?? current.createdAt;
 
@@ -234,7 +259,20 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     // Source host changes: npm will fetch this package from somewhere else.
     const prevSources = sourceSet(prevEntries);
     const currSources = sourceSet(currEntries);
-    if (prevSources !== currSources) {
+    let sourceChanged = prevSources !== currSources;
+    let redactedChange = false;
+    if (!sourceChanged && prevSources.includes(REDACTED_LABEL)) {
+      // Same labels, but a value shown as [redacted] may still have changed.
+      const prevTokens = sourceTokens(prevEntries);
+      const currTokens = sourceTokens(currEntries);
+      if (prevTokens.unknown || currTokens.unknown) {
+        unverifiableSourceComparisons.push(name);
+      } else if (prevTokens.tokens !== currTokens.tokens) {
+        sourceChanged = true;
+        redactedChange = true;
+      }
+    }
+    if (sourceChanged) {
       sourceChanges++;
       dependencyChanges.push({
         id: `dep-src:${name}:${prevSources}->${currSources}`,
@@ -247,6 +285,8 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         observedAt,
         source: 'lockfile',
         explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${
+          redactedChange ? ' A resolved value that may hold a credential changed; it is not shown.' : ''
+        }${
           currEntries.some((d) => dependencySource(d).startsWith('http://')) &&
           !prevEntries.some((d) => dependencySource(d).startsWith('http://'))
             ? ' The new source uses plain http, an insecure transport.'
@@ -494,6 +534,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     metadataChanges,
     unavailableMetadataComparisons,
     unverifiedIntegrityUpgrades,
+    unverifiableSourceComparisons,
     summary: {
       addedDependencies,
       removedDependencies,

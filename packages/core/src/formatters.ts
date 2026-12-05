@@ -227,6 +227,14 @@ export function formatDiffTable(diff: SnapshotDiff): string {
     );
   }
 
+  const uncompared = diff.unverifiableSourceComparisons ?? [];
+  if (uncompared.length > 0) {
+    totalPrinted += uncompared.length;
+    lines.push('');
+    lines.push(`Sources that could not be compared (${uncompared.length}):`);
+    for (const name of uncompared) lines.push(`  ${name}: resolved value redacted on both sides`);
+  }
+
   if (totalPrinted === 0) {
     lines.push('');
     lines.push('No differences detected between snapshots.');

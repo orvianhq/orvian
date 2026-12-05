@@ -278,7 +278,8 @@ export function exportSnapshotToMarkdown(
       ...diff.metadataChanges,
     ];
     const unverified = diff.unverifiedIntegrityUpgrades ?? [];
-    if (allChanges.length === 0 && unverified.length === 0) {
+    const uncompared = diff.unverifiableSourceComparisons ?? [];
+    if (allChanges.length === 0 && unverified.length === 0 && uncompared.length === 0) {
       lines.push('No differences detected between the two scans.');
     } else if (allChanges.length > 0) {
       lines.push('| Type | Package | Version | Previous | Current | Source | Explanation |');
@@ -302,6 +303,16 @@ export function exportSnapshotToMarkdown(
           `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`,
         );
       }
+      lines.push('');
+    }
+    if (uncompared.length > 0) {
+      lines.push('### Sources that could not be compared');
+      lines.push('');
+      lines.push(
+        'The resolved values of these packages are shown only as [redacted] because they may hold a credential. A value read from a snapshot file keeps nothing that could be compared, so a change cannot be ruled out.',
+      );
+      lines.push('');
+      for (const name of uncompared) lines.push(`- ${mdName(name)}`);
       lines.push('');
     }
   }

@@ -132,6 +132,7 @@ const ACTION_GATE_WORDING: SourceGateWording = {
   sourceOff: 'Set fail-on-source-change: false to only warn.',
   unverifiedOn: 'Set fail-on-unverified-integrity: true to fail on this.',
   unverifiedOff: 'Set fail-on-unverified-integrity: false to only warn.',
+  uncheckedOff: 'Set allow-unchecked-sources: true to accept this.',
 };
 
 type CommandKind = 'error' | 'warning' | 'notice';
@@ -357,11 +358,18 @@ async function runGitHubActionUnchecked(
     const gate = runSourceGate(
       diff,
       current,
-      { allowedSources, failOnIntegrityChange, failOnSourceChange, failOnUnverifiedIntegrity },
+      {
+        allowedSources,
+        failOnIntegrityChange,
+        failOnSourceChange,
+        failOnUnverifiedIntegrity,
+        allowUncheckedSources,
+      },
       ACTION_GATE_WORDING,
     );
     for (const message of gate.messages) command(message.level, message.text);
     if (gate.failed) return 1;
+    if (gate.unchecked) return 2;
   }
 
   if (baseUnreadableReason && needsBase) {

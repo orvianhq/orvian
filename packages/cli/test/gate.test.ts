@@ -241,6 +241,23 @@ describe('orvian compare: source and integrity gate (review N2)', () => {
     expect(code).toBe(1);
   });
 
+  it('exits 2 when two redacted values must be compared across a snapshot file (follow-up C)', async () => {
+    const redacted = (password: string): Entry => ({
+      resolved: `https://u:${password}/@registry.example.com/foo/-/foo-1.0.0.tgz`,
+      integrity: sha('A'),
+    });
+    const strict = await compare(lockfile({ foo: redacted('hunter2') }), lockfile({ foo: redacted('hunter3') }));
+    expect(strict.err).toMatch(/Warning: Cannot tell whether the source of these dependencies changed.*\bfoo\b/);
+    expect(strict.err).toMatch(/--allow-unchecked-sources/);
+    expect(strict.err + strict.out).not.toMatch(/hunter/);
+    expect(strict.code).toBe(2);
+    const allowed = await compare(lockfile({ foo: redacted('hunter2') }), lockfile({ foo: redacted('hunter3') }), [
+      '--allow-unchecked-sources',
+    ]);
+    expect(allowed.err).toMatch(/Warning: Cannot tell whether the source/);
+    expect(allowed.code).toBe(0);
+  });
+
   it('documents the new flags in --help', async () => {
     let out = '';
     await runCli(['--help'], { stdout: (t) => (out += t), stderr: () => {} });

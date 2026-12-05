@@ -64,15 +64,8 @@ var NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
 var SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
 var PLAIN_AUTHORITY_RE = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
 var NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
-var REDACTED_VALUE_RE = /^(?:[a-z][a-z0-9+.-]+:)?\/\/\[redacted:[0-9a-f]{8}\]$/;
-function fingerprint(value) {
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
+var REDACTED_VALUE_RE = /^((?:[a-z][a-z0-9+.-]+:)?)\/\/\[redacted(?::[0-9a-f]{8})?\]$/i;
+var REDACTED_LABEL = "[redacted]";
 function isRedactedResolvedValue(value) {
   return REDACTED_VALUE_RE.test(value);
 }
@@ -107,13 +100,15 @@ function stripUrlCredentials(rawUrl) {
   if (typeof rawUrl !== "string") return void 0;
   const trimmed = rawUrl.trim();
   if (!trimmed) return void 0;
+  const alreadyRedacted = REDACTED_VALUE_RE.exec(trimmed);
+  if (alreadyRedacted) return `${alreadyRedacted[1].toLowerCase()}//${REDACTED_LABEL}`;
   const authority = splitAuthority(trimmed);
   let withoutUserinfo = trimmed;
   if (authority) {
     const rest = removeUserinfo(authority.rest);
     if (rest === void 0) {
       const scheme = /^[a-z][a-z0-9+.-]+:/i.exec(authority.prefix)?.[0].toLowerCase() ?? "";
-      return `${scheme}//[redacted:${fingerprint(trimmed)}]`;
+      return `${scheme}//${REDACTED_LABEL}`;
     }
     withoutUserinfo = authority.prefix + rest;
   }
@@ -825,6 +820,13 @@ var RequestCache = class {
 var sharedRequestCache = new RequestCache();
 
 // packages/core/src/lockfileEntries.ts
+var rawResolvedByEntry = /* @__PURE__ */ new WeakMap();
+function rememberRawResolved(entry, raw) {
+  rawResolvedByEntry.set(entry, raw);
+}
+function rawResolvedOf(entry) {
+  return rawResolvedByEntry.get(entry);
+}
 function snapshotEntries(snapshot) {
   if (snapshot.lockfileEntries) return snapshot.lockfileEntries;
   return entriesFromRecords(snapshot.dependencies);
@@ -889,7 +891,7 @@ function formatScripts(scripts) {
 }
 var SCP_LIKE_RE = /^(?:[^@/\\\s]+@)?([A-Za-z0-9.-]+):(?![/\\])/;
 function unparseableSource(value) {
-  if (isRedactedResolvedValue(value)) return value;
+  if (isRedactedResolvedValue(value)) return REDACTED_LABEL;
   if (value.startsWith("//")) {
     try {
       return `//${new URL(`https:${value}`).host}`;
@@ -898,7 +900,7 @@ function unparseableSource(value) {
   }
   const scp = SCP_LIKE_RE.exec(value);
   if (scp) return `${scp[1].toLowerCase()} (scp-style git)`;
-  return `unparseable resolved value (fingerprint ${fingerprint(value)})`;
+  return REDACTED_LABEL;
 }
 function dependencySource(dep) {
   if (dep.sourceType === "local") return "local";
@@ -928,6 +930,23 @@ function previousCopy(prevEntries, curr) {
   const sameVersion = prevEntries.filter((e) => e.version === curr.version && e.integrity);
   return sameVersion.find((e) => !integrityChange(e.integrity, curr.integrity) && !addedStrongerAlgorithm(e.integrity, curr.integrity)) ?? sameVersion[0];
 }
+function sourceTokens(deps) {
+  let unknown = false;
+  const tokens = /* @__PURE__ */ new Set();
+  for (const dep of deps) {
+    const label = dependencySource(dep);
+    if (label !== REDACTED_LABEL) {
+      tokens.add(`label\0${label}`);
+    } else if (dep.resolvedUrl && isRedactedResolvedValue(dep.resolvedUrl)) {
+      const raw = rawResolvedOf(dep);
+      if (raw === void 0) unknown = true;
+      else tokens.add(`raw\0${raw}`);
+    } else {
+      tokens.add(`stored\0${dep.resolvedUrl ?? ""}`);
+    }
+  }
+  return { tokens: Array.from(tokens).sort().join(""), unknown };
+}
 function sourceSet(deps) {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(", ");
 }
@@ -955,6 +974,7 @@ function compareSnapshots(previous, current) {
   let sourceChanges = 0;
   let unavailableMetadataComparisons = 0;
   const unverifiedIntegrityUpgrades = [];
+  const unverifiableSourceComparisons = [];
   const observedAt = current.completedAt ?? current.createdAt;
   for (const name of allNames) {
     const prevDeps = prevByName.get(name);
@@ -1017,7 +1037,19 @@ function compareSnapshots(previous, current) {
     const currEntries = currEntriesByName.get(name) ?? [];
     const prevSources = sourceSet(prevEntries);
     const currSources = sourceSet(currEntries);
-    if (prevSources !== currSources) {
+    let sourceChanged = prevSources !== currSources;
+    let redactedChange = false;
+    if (!sourceChanged && prevSources.includes(REDACTED_LABEL)) {
+      const prevTokens = sourceTokens(prevEntries);
+      const currTokens = sourceTokens(currEntries);
+      if (prevTokens.unknown || currTokens.unknown) {
+        unverifiableSourceComparisons.push(name);
+      } else if (prevTokens.tokens !== currTokens.tokens) {
+        sourceChanged = true;
+        redactedChange = true;
+      }
+    }
+    if (sourceChanged) {
       sourceChanges++;
       dependencyChanges.push({
         id: `dep-src:${name}:${prevSources}->${currSources}`,
@@ -1029,7 +1061,7 @@ function compareSnapshots(previous, current) {
         currentValue: currSources,
         observedAt,
         source: "lockfile",
-        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${currEntries.some((d) => dependencySource(d).startsWith("http://")) && !prevEntries.some((d) => dependencySource(d).startsWith("http://")) ? " The new source uses plain http, an insecure transport." : ""} Check that the new source is expected.`
+        explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${redactedChange ? " A resolved value that may hold a credential changed; it is not shown." : ""}${currEntries.some((d) => dependencySource(d).startsWith("http://")) && !prevEntries.some((d) => dependencySource(d).startsWith("http://")) ? " The new source uses plain http, an insecure transport." : ""} Check that the new source is expected.`
       });
     }
     const reportedIntegrity = /* @__PURE__ */ new Set();
@@ -1209,6 +1241,7 @@ function compareSnapshots(previous, current) {
     metadataChanges,
     unavailableMetadataComparisons,
     unverifiedIntegrityUpgrades,
+    unverifiableSourceComparisons,
     summary: {
       addedDependencies,
       removedDependencies,
@@ -1416,7 +1449,8 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
       ...diff.metadataChanges
     ];
     const unverified = diff.unverifiedIntegrityUpgrades ?? [];
-    if (allChanges.length === 0 && unverified.length === 0) {
+    const uncompared = diff.unverifiableSourceComparisons ?? [];
+    if (allChanges.length === 0 && unverified.length === 0 && uncompared.length === 0) {
       lines.push("No differences detected between the two scans.");
     } else if (allChanges.length > 0) {
       lines.push("| Type | Package | Version | Previous | Current | Source | Explanation |");
@@ -1440,6 +1474,16 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
           `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`
         );
       }
+      lines.push("");
+    }
+    if (uncompared.length > 0) {
+      lines.push("### Sources that could not be compared");
+      lines.push("");
+      lines.push(
+        "The resolved values of these packages are shown only as [redacted] because they may hold a credential. A value read from a snapshot file keeps nothing that could be compared, so a change cannot be ruled out."
+      );
+      lines.push("");
+      for (const name of uncompared) lines.push(`- ${mdName(name)}`);
       lines.push("");
     }
   }
@@ -1614,7 +1658,17 @@ function runSourceGate(diff, current, options, wording) {
       )
     });
   }
-  return { failed, messages };
+  const unverifiable = diff.unverifiableSourceComparisons ?? [];
+  const unchecked = unverifiable.length > 0 && options.allowUncheckedSources !== true;
+  if (unverifiable.length > 0) {
+    messages.push({
+      level: "warning",
+      text: sanitizeText(
+        `Cannot tell whether the source of these dependencies changed, compared with ${wording.baseline}: ${listChanges(unverifiable)}. Their resolved values are shown only as [redacted] because they may hold a credential, and a value read from a snapshot file keeps nothing that could be compared.${unchecked ? wording.uncheckedOff ? ` ${wording.uncheckedOff}` : "" : " Accepted because unchecked sources are allowed."}`
+      )
+    });
+  }
+  return { failed, messages, ...unchecked ? { unchecked: true } : {} };
 }
 
 // packages/core/src/lockfileParser.ts
@@ -1874,7 +1928,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     }
     const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: claimedName, version: claimedVersion } : void 0;
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
-    entries.push({
+    const lockfileEntry = {
       path: pkgPath,
       key,
       name: actualName,
@@ -1882,7 +1936,11 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       sourceType,
       resolvedUrl: sanitizedResolved,
       integrity: typeof entry.integrity === "string" ? entry.integrity : void 0
-    });
+    };
+    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && typeof entry.resolved === "string") {
+      rememberRawResolved(lockfileEntry, entry.resolved.trim());
+    }
+    entries.push(lockfileEntry);
     const existing = byKey.get(key);
     if (existing) {
       if (!existing.paths.includes(pkgPath)) {
@@ -3199,7 +3257,8 @@ var ACTION_GATE_WORDING = {
   integrityOff: "Set fail-on-integrity-change: false to only warn.",
   sourceOff: "Set fail-on-source-change: false to only warn.",
   unverifiedOn: "Set fail-on-unverified-integrity: true to fail on this.",
-  unverifiedOff: "Set fail-on-unverified-integrity: false to only warn."
+  unverifiedOff: "Set fail-on-unverified-integrity: false to only warn.",
+  uncheckedOff: "Set allow-unchecked-sources: true to accept this."
 };
 async function runGitHubAction(options) {
   const log = options?.log ?? ((m) => process.stdout.write(`${m}
@@ -3386,11 +3445,18 @@ async function runGitHubActionUnchecked(options, log) {
     const gate = runSourceGate(
       diff,
       current,
-      { allowedSources, failOnIntegrityChange, failOnSourceChange, failOnUnverifiedIntegrity },
+      {
+        allowedSources,
+        failOnIntegrityChange,
+        failOnSourceChange,
+        failOnUnverifiedIntegrity,
+        allowUncheckedSources
+      },
       ACTION_GATE_WORDING
     );
     for (const message of gate.messages) command(message.level, message.text);
     if (gate.failed) return 1;
+    if (gate.unchecked) return 2;
   }
   if (baseUnreadableReason && needsBase) {
     if (failOnNewRaw !== "none") {

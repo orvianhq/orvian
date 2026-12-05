@@ -1,9 +1,11 @@
 import { BRAND } from './brand';
+import { rememberRawResolved } from './lockfileEntries';
 import {
   extractLicenseString,
   isPublicNpmRegistryUrl,
   sanitizeText,
   parseRegistryTarballUrl,
+  isRedactedResolvedValue,
   stripUrlCredentials,
   unsupportedIntegrityAlgorithms,
 } from './security';
@@ -415,7 +417,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
         : undefined;
 
     const sanitizedResolved = stripUrlCredentials(entry.resolved);
-    entries.push({
+    const lockfileEntry: LockfileEntry = {
       path: pkgPath,
       key,
       name: actualName,
@@ -423,7 +425,11 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
       sourceType,
       resolvedUrl: sanitizedResolved,
       integrity: typeof entry.integrity === 'string' ? entry.integrity : undefined,
-    });
+    };
+    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && typeof entry.resolved === 'string') {
+      rememberRawResolved(lockfileEntry, entry.resolved.trim());
+    }
+    entries.push(lockfileEntry);
 
     const existing = byKey.get(key);
     if (existing) {
