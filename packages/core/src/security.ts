@@ -57,6 +57,29 @@ const PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
 const NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
 // "@" that starts a path segment and names an npm scope ("/@babel/core", "/@corp%2fsdk").
 const SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
+// A plain authority: host name, IPv4 or bracketed IPv6, with an optional numeric port.
+const PLAIN_AUTHORITY_RE =
+  /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
+// A ":" that is not a numeric port right before a "/" (or "\\").
+const NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
+// The form stripUrlCredentials gives a value it cannot split safely.
+const REDACTED_VALUE_RE = /^(?:[a-z][a-z0-9+.-]+:)?\/\/\[redacted:[0-9a-f]{8}\]$/;
+
+/** FNV-1a (32-bit): tells two values apart without showing either of them. */
+export function fingerprint(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/** True for a value stripUrlCredentials redacted whole ("https://[redacted:1a2b3c4d]"). */
+export function isRedactedResolvedValue(value: string): boolean {
+  return REDACTED_VALUE_RE.test(value);
+}
+
 // "user:secret@" before the first slash (scp-like git remotes, bare host paths).
 // Requires a non-empty secret so values such as "npm:@scope/pkg" or "dir@1.0.0/x" are kept.
 const LEADING_USERINFO_RE = /^[^/@:]+:[^/@]+@/;
@@ -81,15 +104,30 @@ function splitAuthority(value: string): { prefix: string; rest: string } | undef
  * host. This works on the raw text, so a secret containing an unencoded "/", "?", "#" or "@"
  * is removed whole. An "@" that starts a scoped package path segment is part of the path.
  * The cost of failing safe: a path with "@" inside a segment loses the text before it.
+ *
+ * Returns undefined when the split is ambiguous: a scope-style "@" was kept as part of the
+ * path, but what comes before it is not a plain "host[:port]/..." (for example a password
+ * ending in "/", as in "u:abc/@host/pkg"). The caller then redacts the whole value.
  */
-function removeUserinfo(rest: string): string {
+function removeUserinfo(rest: string): string | undefined {
+  let userinfoEnd = -1;
+  let firstScopeAt = -1;
   for (let at = rest.lastIndexOf('@'); at >= 0; at = at > 0 ? rest.lastIndexOf('@', at - 1) : -1) {
     const prev = rest[at - 1];
     const startsSegment = prev === '/' || prev === '\\';
-    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) continue;
-    return rest.slice(at + 1);
+    if (startsSegment && SCOPE_SEGMENT_RE.test(rest.slice(at))) {
+      firstScopeAt = at;
+      continue;
+    }
+    userinfoEnd = at;
+    break;
   }
-  return rest;
+  if (firstScopeAt >= 0) {
+    const beforeScope = rest.slice(userinfoEnd + 1, firstScopeAt);
+    const authority = beforeScope.split(/[/\\]/, 1)[0]!;
+    if (NON_PORT_COLON_RE.test(beforeScope) || !PLAIN_AUTHORITY_RE.test(authority)) return undefined;
+  }
+  return rest.slice(userinfoEnd + 1);
 }
 
 /**
@@ -105,9 +143,16 @@ export function stripUrlCredentials(rawUrl: unknown): string | undefined {
   const trimmed = rawUrl.trim();
   if (!trimmed) return undefined;
   const authority = splitAuthority(trimmed);
-  const withoutUserinfo = authority
-    ? authority.prefix + removeUserinfo(authority.rest)
-    : trimmed;
+  let withoutUserinfo = trimmed;
+  if (authority) {
+    const rest = removeUserinfo(authority.rest);
+    if (rest === undefined) {
+      // Do not guess where a credential ends: keep only the scheme and a fingerprint.
+      const scheme = /^[a-z][a-z0-9+.-]+:/i.exec(authority.prefix)?.[0].toLowerCase() ?? '';
+      return `${scheme}//[redacted:${fingerprint(trimmed)}]`;
+    }
+    withoutUserinfo = authority.prefix + rest;
+  }
   if (NORMALIZED_SCHEME_RE.test(withoutUserinfo) || /^[a-z][a-z0-9+.-]+:\/\//i.test(withoutUserinfo)) {
     try {
       const parsed = new URL(withoutUserinfo);

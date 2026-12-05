@@ -928,6 +928,10 @@ describe('dependencySource never echoes a value it cannot parse (review B3)', ()
     expect(dependencySource(dep('../vendor/a.tgz'))).toBe(dependencySource(dep('../vendor/a.tgz')));
   });
 
+  it('shows a redacted resolved value as it is, without fingerprinting it again', () => {
+    expect(dependencySource(dep('https://[redacted:0123abcd]'))).toBe('https://[redacted:0123abcd]');
+  });
+
   it('labels an scp-style git value by its host only', () => {
     expect(dependencySource(dep('ghp_tokenonly@github.com:o/r.git'))).toBe('github.com (scp-style git)');
   });
