@@ -64,6 +64,24 @@ export interface DependencyRecord {
   lockfileClaim?: { name: string; version: string };
 }
 
+/**
+ * One entry of the lockfile's `packages` map, keyed by its path. Several entries can share
+ * a name@version (and so one DependencyRecord) while resolving from different sources or
+ * with different integrity; diffs and the source and integrity gate compare entries.
+ */
+export interface LockfileEntry {
+  /** The `packages` key, for example node_modules/a/node_modules/foo */
+  path: string;
+  /** Key of the DependencyRecord this entry belongs to */
+  key: string;
+  name: string;
+  version: string;
+  sourceType: DependencySourceType;
+  /** Sanitized resolved URL (credentials/tokens stripped) */
+  resolvedUrl?: string;
+  integrity?: string;
+}
+
 export type LockfileIssueKind =
   | 'tarball_version_mismatch'
   | 'tarball_name_mismatch'
@@ -198,6 +216,8 @@ export interface ScanSnapshot {
   completedAt?: string;
   status: ScanStatus;
   dependencies: DependencyRecord[];
+  /** Every lockfile entry by path; absent in snapshots from older versions */
+  lockfileEntries?: LockfileEntry[];
   dependencyEdges: DependencyEdge[];
   metadataByKey: Record<string, PackageMetadata>;
   vulnerabilities: VulnerabilityFinding[];

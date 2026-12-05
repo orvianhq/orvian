@@ -1,5 +1,6 @@
 // The source and integrity gate shared by the CLI (orvian compare) and the GitHub Action.
 import { dependencySource } from './diffEngine';
+import { snapshotEntries } from './lockfileEntries';
 import { sanitizeText } from './security';
 import type { ScanSnapshot, SnapshotDiff } from './types';
 
@@ -56,8 +57,9 @@ export function evaluateSourceGate(
     } else if (change.kind === 'source_changed' || change.kind === 'dependency_added') {
       const added = change.kind === 'dependency_added';
       // Workspace links point at code in the repository itself, not at a download source.
+      // Every lockfile entry of the package, so a copy at another path is not missed.
       const sources = new Set(
-        current.dependencies
+        snapshotEntries(current)
           .filter((d) => d.name === change.packageName && !(added && d.sourceType === 'local'))
           .map(dependencySource),
       );

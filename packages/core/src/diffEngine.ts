@@ -5,10 +5,12 @@ import {
   integrityHasAlgorithm,
   isRedactedResolvedValue,
 } from './security';
+import { groupEntriesByName, snapshotEntries } from './lockfileEntries';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
   type DiffChange,
+  type LockfileEntry,
   type PackageMetadata,
   type ScanSnapshot,
   type SnapshotDiff,
@@ -79,7 +81,7 @@ function unparseableSource(value: string): string {
  * move to insecure transport is a source change), or a short label for non-URL sources.
  * Never the full value, which is not shown anywhere.
  */
-export function dependencySource(dep: DependencyRecord): string {
+export function dependencySource(dep: Pick<DependencyRecord, 'sourceType' | 'resolvedUrl'>): string {
   if (dep.sourceType === 'local') return 'local';
   if (!dep.resolvedUrl) return 'no resolved URL';
   try {
@@ -98,7 +100,7 @@ export function dependencySource(dep: DependencyRecord): string {
  * hash differs, the scan already reports a lockfile source finding.)
  */
 function unverifiedReason(
-  dep: DependencyRecord,
+  dep: LockfileEntry,
   algorithm: string,
   current: ScanSnapshot,
 ): string | undefined {
@@ -112,7 +114,22 @@ function unverifiedReason(
   return undefined;
 }
 
-function sourceSet(deps: readonly DependencyRecord[]): string {
+/**
+ * The previous entry to compare a current entry's integrity with: the entry at the same
+ * path and version, otherwise a previous copy of the same version, preferring one whose
+ * integrity it matches.
+ */
+function previousCopy(prevEntries: readonly LockfileEntry[], curr: LockfileEntry): LockfileEntry | undefined {
+  const samePath = prevEntries.find((e) => e.path === curr.path && e.version === curr.version);
+  if (samePath) return samePath;
+  const sameVersion = prevEntries.filter((e) => e.version === curr.version && e.integrity);
+  return (
+    sameVersion.find((e) => !integrityChange(e.integrity, curr.integrity) && !addedStrongerAlgorithm(e.integrity, curr.integrity)) ??
+    sameVersion[0]
+  );
+}
+
+function sourceSet(deps: readonly LockfileEntry[]): string {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(', ');
 }
 
@@ -131,6 +148,10 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
 
   const prevByName = groupByPackageName(previous.dependencies);
   const currByName = groupByPackageName(current.dependencies);
+  // Sources and integrity are compared per lockfile path: copies that share a name@version
+  // can still resolve from different sources or carry different integrity.
+  const prevEntriesByName = groupEntriesByName(snapshotEntries(previous));
+  const currEntriesByName = groupEntriesByName(snapshotEntries(current));
   const allNames = Array.from(new Set([...prevByName.keys(), ...currByName.keys()])).sort((a, b) =>
     a.localeCompare(b),
   );
@@ -207,9 +228,12 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
       });
     }
 
+    const prevEntries = prevEntriesByName.get(name) ?? [];
+    const currEntries = currEntriesByName.get(name) ?? [];
+
     // Source host changes: npm will fetch this package from somewhere else.
-    const prevSources = sourceSet(prevDeps);
-    const currSources = sourceSet(currDeps);
+    const prevSources = sourceSet(prevEntries);
+    const currSources = sourceSet(currEntries);
     if (prevSources !== currSources) {
       sourceChanges++;
       dependencyChanges.push({
@@ -223,8 +247,8 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         observedAt,
         source: 'lockfile',
         explanation: `Resolved source of ${name} changed from ${prevSources} to ${currSources}.${
-          currDeps.some((d) => dependencySource(d).startsWith('http://')) &&
-          !prevDeps.some((d) => dependencySource(d).startsWith('http://'))
+          currEntries.some((d) => dependencySource(d).startsWith('http://')) &&
+          !prevEntries.some((d) => dependencySource(d).startsWith('http://'))
             ? ' The new source uses plain http, an insecure transport.'
             : ''
         } Check that the new source is expected.`,
@@ -232,9 +256,12 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     }
 
     // Same version but integrity changed, was removed or was weakened. Checked whether or not
-    // the source set also changed: a host move must not hide a different tarball.
-    for (const currDep of currDeps) {
-      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+    // the source set also changed: a host move must not hide a different tarball. Each entry
+    // is compared with the entry at the same path; a new path is compared with the previous
+    // copies of that version, and passes if it matches one of them.
+    const reportedIntegrity = new Set<string>();
+    for (const currDep of currEntries) {
+      const prevDep = previousCopy(prevEntries, currDep);
       if (!prevDep?.integrity) continue;
       const change = integrityChange(prevDep.integrity, currDep.integrity);
       if (!change) {
@@ -242,24 +269,29 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         // replaces the old pin. Listed when the registry cannot vouch for the new hash.
         const algorithm = addedStrongerAlgorithm(prevDep.integrity, currDep.integrity);
         const reason = algorithm && unverifiedReason(currDep, algorithm, current);
-        if (algorithm && reason) {
+        const seen = `${currDep.version}\u0000${algorithm}\u0000${reason}`;
+        if (algorithm && reason && !reportedIntegrity.has(seen)) {
+          reportedIntegrity.add(seen);
           unverifiedIntegrityUpgrades.push({
             packageName: name,
-            version: currDep.resolvedVersion,
+            version: currDep.version,
             algorithm,
             reason,
           });
         }
         continue;
       }
-      const id = `${name}@${currDep.resolvedVersion}`;
+      const id = `${name}@${currDep.version}`;
+      // One entry per name@version, even when several copies changed.
+      if (reportedIntegrity.has(id)) continue;
+      reportedIntegrity.add(id);
       sourceChanges++;
       dependencyChanges.push({
         id: `dep-int:${id}`,
         kind: 'integrity_changed',
         classification: 'security',
         packageName: name,
-        relevantVersion: currDep.resolvedVersion,
+        relevantVersion: currDep.version,
         previousValue: prevDep.integrity.slice(0, 80),
         currentValue: currDep.integrity?.slice(0, 80) || 'None',
         observedAt,
