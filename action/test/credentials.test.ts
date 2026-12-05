@@ -225,25 +225,28 @@ describe('nothing derived from an unstripped value reaches any output (review fo
         },
       });
 
-      await fs.writeFile(path.join(runnerTemp, 'base.json'), lockWith(basePassword));
-      await fs.writeFile(path.join(runnerTemp, 'head.json'), lockWith(headPassword));
+      // The CLI reads its input lockfiles from the repository folder and writes into the
+      // runner folder, so every file read back below is an output.
+      await fs.writeFile(path.join(repo, 'base.json'), lockWith(basePassword));
+      await fs.writeFile(path.join(repo, 'head.json'), lockWith(headPassword));
       let printed = '';
-      const io = { stdout: (t: string) => (printed += t), stderr: (t: string) => (printed += t), cwd: runnerTemp };
+      const io = { stdout: (t: string) => (printed += t), stderr: (t: string) => (printed += t), cwd: repo };
       const cli = (args: string[]) => runCli([...args, '--local-only', '--allow-unchecked-sources'], io);
       for (const format of ['table', 'json', 'markdown', 'sarif']) {
         await cli(['scan', '--lockfile', 'head.json', '--format', format]);
       }
-      await cli(['snapshot', '--lockfile', 'base.json', '--output', 'base.snap.json']);
-      await cli(['snapshot', '--lockfile', 'head.json', '--output', 'head.snap.json']);
+      await cli(['snapshot', '--lockfile', 'base.json', '--output', path.join(runnerTemp, 'base.snap.json')]);
+      await cli(['snapshot', '--lockfile', 'head.json', '--output', path.join(runnerTemp, 'head.snap.json')]);
       for (const format of ['table', 'json', 'markdown']) {
-        await cli(['compare', 'base.snap.json', '--lockfile', 'head.json', '--format', format]);
+        await cli(['compare', path.join(runnerTemp, 'base.snap.json'), '--lockfile', 'head.json', '--format', format]);
       }
       const text = [logs.join('\n'), printed, await readAllFiles(runnerTemp)]
         .join('\n')
         .replaceAll(repo, '<repo>')
         .replaceAll(runnerTemp, '<tmp>')
         .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z/g, '<time>')
-        .replace(/"(?:durationMs|elapsedMs)": \d+/g, '"<duration>"');
+        .replace(/"(?:durationMs|elapsedMs)": \d+/g, '"<duration>"')
+        .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>');
       return { actionCode, logs: logs.join('\n'), text };
     } finally {
       await fs.rm(repo, { recursive: true, force: true });
@@ -258,6 +261,7 @@ describe('nothing derived from an unstripped value reaches any output (review fo
     expect(one.logs).toMatch(/::error::Changed or newly added dependencies.*\bt \(\[redacted\] -> \[redacted\]\)/);
     expect(one.actionCode).toBe(1);
     expect(one.text).toMatch(/"resolvedUrl": "https:\/\/\[redacted\]"/);
+    expect(one.text).toMatch(/--- head\.snap\.json/);
     expect(one.text).toContain('npm.example.com:8443');
     for (const { text } of [one, two]) {
       expect(text).not.toMatch(/hunter/i);
