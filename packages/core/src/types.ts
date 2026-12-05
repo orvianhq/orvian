@@ -293,6 +293,12 @@ export interface SnapshotDiff {
   unavailableMetadataComparisons: number;
   /** Stronger-algorithm hashes added at the same version that could not be verified */
   unverifiedIntegrityUpgrades: UnverifiedIntegrityUpgrade[];
+  /**
+   * Packages whose sources cannot be compared: both sides show a resolved value redacted
+   * because it may hold a credential, and one side was read from a snapshot file, which
+   * keeps nothing of the original value.
+   */
+  unverifiableSourceComparisons?: string[];
   summary: {
     addedDependencies: number;
     removedDependencies: number;

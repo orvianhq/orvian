@@ -198,6 +198,7 @@ const CLI_GATE_WORDING: SourceGateWording = {
   sourceOff: 'Pass --no-fail-on-source-change to only warn.',
   unverifiedOn: 'Pass --fail-on-unverified-integrity to fail on this.',
   unverifiedOff: 'Omit --fail-on-unverified-integrity to only warn.',
+  uncheckedOff: 'Re-run with --allow-unchecked-sources to accept this.',
 };
 
 /**
@@ -459,6 +460,7 @@ export async function runCli(
         failOnIntegrityChange: readSwitch(parsed.flags, 'fail-on-integrity-change'),
         failOnSourceChange: readSwitch(parsed.flags, 'fail-on-source-change'),
         failOnUnverifiedIntegrity: readSwitch(parsed.flags, 'fail-on-unverified-integrity', false),
+        allowUncheckedSources,
       };
 
       const baseline = await readSnapshotFile(baselineArg, cwd);
@@ -505,6 +507,7 @@ export async function runCli(
         io.stderr(`${message.level === 'error' ? 'Error' : 'Warning'}: ${message.text}\n`);
       }
       if (gate.failed) return 1;
+      if (gate.unchecked) return 2;
 
       const compareIncomplete = incompleteMessage(current, allowPartial);
       if (compareIncomplete) {

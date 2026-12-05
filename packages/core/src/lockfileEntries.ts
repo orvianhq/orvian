@@ -1,5 +1,18 @@
 import type { DependencyRecord, LockfileEntry, ScanSnapshot } from './types';
 
+// The unstripped resolved value of entries whose stored value was redacted whole, kept in
+// memory only (never on the entry object, so it cannot be serialised) so a single run can
+// tell whether a redacted value changed. Entries read from a snapshot file have none.
+const rawResolvedByEntry = new WeakMap<LockfileEntry, string>();
+
+export function rememberRawResolved(entry: LockfileEntry, raw: string): void {
+  rawResolvedByEntry.set(entry, raw);
+}
+
+export function rawResolvedOf(entry: LockfileEntry): string | undefined {
+  return rawResolvedByEntry.get(entry);
+}
+
 /**
  * Per-path entries for a snapshot. Snapshots written before entries were recorded only
  * know one resolved URL and integrity per name@version, so every path of a record gets

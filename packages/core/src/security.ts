@@ -62,20 +62,15 @@ const PLAIN_AUTHORITY_RE =
   /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
 // A ":" that is not a numeric port right before a "/" (or "\\").
 const NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
-// The form stripUrlCredentials gives a value it cannot split safely.
-const REDACTED_VALUE_RE = /^(?:[a-z][a-z0-9+.-]+:)?\/\/\[redacted:[0-9a-f]{8}\]$/;
+// The form stripUrlCredentials gives a value it cannot split safely ("https://[redacted]").
+// Earlier builds appended a fingerprint of the raw value ("[redacted:1a2b3c4d]"); that form
+// is still recognised, and normalised so the fingerprint is dropped.
+const REDACTED_VALUE_RE = /^((?:[a-z][a-z0-9+.-]+:)?)\/\/\[redacted(?::[0-9a-f]{8})?\]$/i;
 
-/** FNV-1a (32-bit): tells two values apart without showing either of them. */
-export function fingerprint(value: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
+/** What Orvian shows in place of a value it does not print. */
+export const REDACTED_LABEL = '[redacted]';
 
-/** True for a value stripUrlCredentials redacted whole ("https://[redacted:1a2b3c4d]"). */
+/** True for a value stripUrlCredentials redacted whole ("https://[redacted]"). */
 export function isRedactedResolvedValue(value: string): boolean {
   return REDACTED_VALUE_RE.test(value);
 }
@@ -142,14 +137,17 @@ export function stripUrlCredentials(rawUrl: unknown): string | undefined {
   if (typeof rawUrl !== 'string') return undefined;
   const trimmed = rawUrl.trim();
   if (!trimmed) return undefined;
+  const alreadyRedacted = REDACTED_VALUE_RE.exec(trimmed);
+  if (alreadyRedacted) return `${alreadyRedacted[1]!.toLowerCase()}//${REDACTED_LABEL}`;
   const authority = splitAuthority(trimmed);
   let withoutUserinfo = trimmed;
   if (authority) {
     const rest = removeUserinfo(authority.rest);
     if (rest === undefined) {
-      // Do not guess where a credential ends: keep only the scheme and a fingerprint.
+      // Do not guess where a credential ends: keep only the scheme. Nothing computed from
+      // the value is kept either, since a hash of a weak password can be brute-forced.
       const scheme = /^[a-z][a-z0-9+.-]+:/i.exec(authority.prefix)?.[0].toLowerCase() ?? '';
-      return `${scheme}//[redacted:${fingerprint(trimmed)}]`;
+      return `${scheme}//${REDACTED_LABEL}`;
     }
     withoutUserinfo = authority.prefix + rest;
   }

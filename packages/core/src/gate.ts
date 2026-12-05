@@ -82,6 +82,8 @@ export interface SourceGateOptions {
   failOnSourceChange: boolean;
   /** Fail on a stronger hash that could not be verified (default: only warn) */
   failOnUnverifiedIntegrity?: boolean;
+  /** Accept source comparisons that cannot be made (default: exit 2) */
+  allowUncheckedSources?: boolean;
 }
 
 /** How the caller names its settings and baseline, so messages match its own interface. */
@@ -98,6 +100,8 @@ export interface SourceGateWording {
   unverifiedOn?: string;
   /** Sentence telling the user how to only warn about unverified hashes */
   unverifiedOff?: string;
+  /** Sentence telling the user how to accept source comparisons that cannot be made */
+  uncheckedOff?: string;
 }
 
 export interface SourceGateMessage {
@@ -108,6 +112,8 @@ export interface SourceGateMessage {
 export interface SourceGateOutcome {
   /** True when a check that is set to fail found something: exit 1 */
   failed: boolean;
+  /** Set when a source comparison could not be made and that is not accepted: exit 2 */
+  unchecked?: true;
   messages: SourceGateMessage[];
 }
 
@@ -162,5 +168,17 @@ export function runSourceGate(
       ),
     });
   }
-  return { failed, messages };
+  const unverifiable = diff.unverifiableSourceComparisons ?? [];
+  const unchecked = unverifiable.length > 0 && options.allowUncheckedSources !== true;
+  if (unverifiable.length > 0) {
+    messages.push({
+      level: 'warning',
+      text: sanitizeText(
+        `Cannot tell whether the source of these dependencies changed, compared with ${wording.baseline}: ${listChanges(unverifiable)}. Their resolved values are shown only as [redacted] because they may hold a credential, and a value read from a snapshot file keeps nothing that could be compared.${
+          unchecked ? (wording.uncheckedOff ? ` ${wording.uncheckedOff}` : '') : ' Accepted because unchecked sources are allowed.'
+        }`,
+      ),
+    });
+  }
+  return { failed, messages, ...(unchecked ? { unchecked: true as const } : {}) };
 }
