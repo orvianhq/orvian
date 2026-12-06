@@ -999,6 +999,25 @@ describe('lockfile entries are recorded and compared per lockfile path (review f
     });
   });
 
+  it('compares an existing path with the same path, even when another copy already had the new hash', async () => {
+    // Base: the top-level copy pins A, a nested copy of the same version pins B.
+    // Head: the top-level copy now pins B. Matching it against "any copy of 1.0.0" would
+    // find the nested B and report nothing; the top-level path itself changed from A to B.
+    const nestedB = {
+      'node_modules/x/node_modules/foo': { ...top, integrity: sha('B') },
+    };
+    const diff = compareSnapshots(
+      await scanPaths(nestedB),
+      await scanPaths({ ...nestedB, 'node_modules/foo': { ...top, integrity: sha('B') } }),
+    );
+    expect(diff.dependencyChanges.find((c) => c.kind === 'integrity_changed')).toMatchObject({
+      packageName: 'foo',
+      relevantVersion: '1.0.0',
+      previousValue: sha('A').slice(0, 80),
+      currentValue: sha('B').slice(0, 80),
+    });
+  });
+
   it('does not report a new nested copy that matches an existing copy of that version', async () => {
     const diff = compareSnapshots(
       await scanPaths({}),
