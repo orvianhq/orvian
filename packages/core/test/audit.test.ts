@@ -1096,3 +1096,72 @@ describe('redacted values: compared in memory, never by anything derived from th
     expect(diff.unverifiableSourceComparisons).toEqual([]);
   });
 });
+
+describe('snapshots stored by an older build are re-stripped when read back (review B3, browser storage)', () => {
+  // The web app keeps scan history in IndexedDB and reads it back through
+  // normalizeStoredSnapshot only (not validateSnapshot). A snapshot saved by an older build
+  // can hold a credential form that build did not recognise.
+  const SECRET = /zqsecret/i;
+  const legacyForms = {
+    a: 'https://u:zqsecret1/@registry.example.com/a/-/a-1.0.0.tgz',
+    b: 'zqsecret2@github.com:o/b.git',
+    c: 'https://zqsecret3/@registry.example.com/c/-/c-1.0.0.tgz',
+  };
+  const ordinary = 'https://npm.example.com:8443/@corp/d/-/d-1.0.0.tgz';
+
+  async function storedByOlderBuild() {
+    const snap = await runLockfileScan(
+      lockfile({
+        '': { dependencies: { a: '1.0.0', b: '1.0.0', c: '1.0.0', '@corp/d': '1.0.0' } },
+        'node_modules/a': { version: '1.0.0', resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz' },
+        'node_modules/b': { version: '1.0.0', resolved: 'https://registry.npmjs.org/b/-/b-1.0.0.tgz' },
+        'node_modules/c': { version: '1.0.0', resolved: 'https://registry.npmjs.org/c/-/c-1.0.0.tgz' },
+        'node_modules/@corp/d': { version: '1.0.0', resolved: ordinary },
+      }),
+      'package-lock.json',
+      { localOnly: true, allowUncheckedSources: true },
+    );
+    // What IndexedDB hands back: a structured clone, here with the older build's values.
+    const stored = JSON.parse(JSON.stringify(snap));
+    for (const dep of stored.dependencies) dep.resolvedUrl = legacyForms[dep.name as 'a'] ?? dep.resolvedUrl;
+    for (const entry of stored.lockfileEntries) entry.resolvedUrl = legacyForms[entry.name as 'a'] ?? entry.resolvedUrl;
+    stored.lockfileIssues = [
+      {
+        kind: 'unrecognized_registry_tarball',
+        path: 'node_modules/a',
+        packageKey: 'a@1.0.0',
+        claimed: 'a@1.0.0',
+        actual: legacyForms.a,
+        message: 'node_modules/a: resolved URL is on a public registry but is not a recognisable tarball path.',
+      },
+    ];
+    expect(JSON.stringify(stored)).toMatch(SECRET);
+    return stored;
+  }
+
+  it('normalizeStoredSnapshot strips records, per-path entries and finding URLs', async () => {
+    const normalized = normalizeStoredSnapshot(await storedByOlderBuild());
+    expect(JSON.stringify(normalized)).not.toMatch(SECRET);
+    expect(normalized.dependencies.find((d) => d.name === 'b')?.resolvedUrl).toBe('github.com:o/b.git');
+    expect(normalized.lockfileEntries?.find((e) => e.name === 'a')?.resolvedUrl).toBe('https://[redacted]');
+    expect(normalized.lockfileIssues?.[0]?.actual).toBe('https://[redacted]');
+    // Ordinary values are unchanged.
+    expect(normalized.dependencies.find((d) => d.name === '@corp/d')?.resolvedUrl).toBe(ordinary);
+    expect(normalized.lockfileEntries?.find((e) => e.name === '@corp/d')?.resolvedUrl).toBe(ordinary);
+  });
+
+  it('keeps a fresh scan comparable in memory: entries that need no change stay the same objects', async () => {
+    const ambiguous = (password: string) => `https://u:${password}/@registry.example.com/foo/-/foo-1.0.0.tgz`;
+    const scan = (resolved: string) =>
+      runLockfileScan(
+        lockfile({ '': { dependencies: { foo: '1' } }, 'node_modules/foo': { version: '1.0.0', resolved } }),
+        'package-lock.json',
+        { localOnly: true, allowUncheckedSources: true },
+      );
+    const before = normalizeStoredSnapshot(await scan(ambiguous('hunter2')));
+    const after = normalizeStoredSnapshot(await scan(ambiguous('hunter3')));
+    expect(compareSnapshots(before, after).dependencyChanges).toEqual([
+      expect.objectContaining({ kind: 'source_changed', previousValue: '[redacted]', currentValue: '[redacted]' }),
+    ]);
+  });
+});
