@@ -272,6 +272,19 @@ describe('Orvian Node 24 GitHub Action', () => {
     expect(logs).toMatch(/::error::.*source and integrity.*fetch-depth: 0/);
   });
 
+  it('fails closed (exit 2) on fail-on-new alone, with both gate checks off (audit #4)', async () => {
+    // The source and integrity checks are on by default and also need the base, so this
+    // switches them off to prove that fail-on-new by itself still fails closed.
+    const { code, logs } = await runWithoutBase({
+      'INPUT_FAIL-ON-NEW': 'critical',
+      'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false',
+      'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
+    });
+    expect(code).toBe(2);
+    expect(logs).toMatch(/::error::fail-on-new is set but the base branch lockfile could not be read/);
+    expect(logs).not.toMatch(/source and integrity checks/);
+  });
+
   it('fails closed when only one of the source and integrity checks is enabled', async () => {
     expect((await runWithoutBase({ 'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false' })).code).toBe(2);
     expect((await runWithoutBase({ 'INPUT_FAIL-ON-SOURCE-CHANGE': 'false' })).code).toBe(2);

@@ -162,14 +162,36 @@ describe('credentials never reach any output (review B3)', () => {
         await run(['compare', 'base.snap.json', 'head.snap.json', '--format', format]);
       }
 
-      // A baseline written before this fix can still hold a credential: it must not be echoed.
+      // A snapshot written before this fix can still hold a credential: it must not be echoed.
+      // The credential goes into every stored field that holds a resolved value: the
+      // per-name records, the per-path entries (which compare reads first) and the URL of an
+      // unrecognized-tarball finding.
       const legacy = JSON.parse(await fs.readFile(path.join(dir, 'head.snap.json'), 'utf8'));
       for (const dep of legacy.snapshot.dependencies) {
         dep.resolvedUrl = CREDENTIAL_RESOLVED[dep.name] ?? dep.resolvedUrl;
       }
+      expect(legacy.snapshot.lockfileEntries.length).toBeGreaterThan(0);
+      for (const entry of legacy.snapshot.lockfileEntries) {
+        entry.resolvedUrl = CREDENTIAL_RESOLVED[entry.name] ?? entry.resolvedUrl;
+      }
+      legacy.snapshot.lockfileIssues = [
+        ...(legacy.snapshot.lockfileIssues ?? []),
+        {
+          kind: 'unrecognized_registry_tarball',
+          path: 'node_modules/r',
+          packageKey: 'r@1.0.0',
+          claimed: 'r@1.0.0',
+          actual: CREDENTIAL_RESOLVED.r,
+          message: 'node_modules/r: resolved URL is on a public registry but is not a recognisable tarball path.',
+        },
+      ];
+      expect(JSON.stringify(legacy)).toMatch(SECRET_RE);
       await fs.writeFile(path.join(dir, 'legacy.snap.json'), JSON.stringify(legacy));
       for (const format of ['table', 'json', 'markdown']) {
+        // As the baseline, and as the current side, whose records, entries and findings the
+        // JSON report prints in full.
         await run(['compare', 'legacy.snap.json', '--lockfile', 'head.json', '--format', format]);
+        await run(['compare', 'base.snap.json', 'legacy.snap.json', '--format', format]);
       }
 
       expect(printed).toMatch(/source_changed|Source/i);
