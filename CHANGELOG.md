@@ -65,6 +65,7 @@ A review of #31–#34 (2026-12-04) found the following. Each fix has a regressio
 
   (#47)
 - **Documentation.** The stronger-algorithm limitation, credential handling, per-path comparison, the new CLI flags and the remaining limitations are documented. (#43)
+- **Browser scan history was not stripped again when read.** Snapshot files are re-stripped when loaded (#38), but the web app reads its saved history through `normalizeStoredSnapshot`, which did not strip. A scan saved by an older build could keep a credential form that build missed. Resolved values in records, per-path entries and unrecognized-tarball findings are now stripped again on read. Tests added for gaps found by removing each guard: `fail-on-new` on its own failing closed, credentials in a legacy snapshot's entries and findings, and per-path comparison of an existing path.
 
 ### Behaviour changes
 
