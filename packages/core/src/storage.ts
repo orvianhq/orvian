@@ -1,6 +1,7 @@
 import { BRAND } from './brand';
+import { stripUrlCredentials } from './security';
 import { computeScanStats } from './stats';
-import type { DependencyRecord, ScanSnapshot } from './types';
+import type { DependencyRecord, LockfileEntry, LockfileIssue, ScanSnapshot } from './types';
 
 const DB_VERSION = 1;
 const SCANS_STORE = 'scans';
@@ -62,12 +63,32 @@ function runTx<T>(
 }
 
 /**
+ * A stored entry with its resolved value stripped again. An entry that needs no change is
+ * returned as the same object: a fresh scan keeps the raw value of a redacted entry in
+ * memory, keyed by that object, so a same-run comparison still works.
+ */
+function restripEntry(entry: LockfileEntry): LockfileEntry {
+  const resolvedUrl = stripUrlCredentials(entry.resolvedUrl);
+  return resolvedUrl === entry.resolvedUrl ? entry : { ...entry, resolvedUrl };
+}
+
+function restripIssue(issue: LockfileIssue): LockfileIssue {
+  if (issue.kind !== 'unrecognized_registry_tarball') return issue;
+  const actual = stripUrlCredentials(issue.actual) ?? '';
+  return actual === issue.actual ? issue : { ...issue, actual };
+}
+
+/**
  * Normalizes legacy snapshots (e.g. from pre-Orvian Axiom storage) so newer fields
  * like introducedBy, dependsOnKeys, dependencyEdges and prod/dev stats are always present.
+ * Resolved values are stripped again: a snapshot saved by an older build may hold a
+ * credential form that build did not recognise. (Browser history is read back through this
+ * function only, not through validateSnapshot.)
  */
 export function normalizeStoredSnapshot(raw: ScanSnapshot): ScanSnapshot {
   const deps: DependencyRecord[] = (raw.dependencies ?? []).map((d) => ({
     ...d,
+    resolvedUrl: stripUrlCredentials(d.resolvedUrl),
     introducedBy: Array.isArray(d.introducedBy) ? d.introducedBy : [],
     dependsOnKeys: Array.isArray(d.dependsOnKeys) ? d.dependsOnKeys : [],
   }));
@@ -75,8 +96,9 @@ export function normalizeStoredSnapshot(raw: ScanSnapshot): ScanSnapshot {
   return {
     ...raw,
     dependencies: deps,
+    ...(Array.isArray(raw.lockfileEntries) ? { lockfileEntries: raw.lockfileEntries.map(restripEntry) } : {}),
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
-    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues : [],
+    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues.map(restripIssue) : [],
     stats: computeScanStats(
       deps,
       raw.metadataByKey ?? {},

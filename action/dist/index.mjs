@@ -653,17 +653,28 @@ function runTx(db, storeName, mode, action) {
     req.onerror = () => reject(req.error ?? new Error("IndexedDB transaction failed"));
   });
 }
+function restripEntry(entry) {
+  const resolvedUrl = stripUrlCredentials(entry.resolvedUrl);
+  return resolvedUrl === entry.resolvedUrl ? entry : { ...entry, resolvedUrl };
+}
+function restripIssue(issue) {
+  if (issue.kind !== "unrecognized_registry_tarball") return issue;
+  const actual = stripUrlCredentials(issue.actual) ?? "";
+  return actual === issue.actual ? issue : { ...issue, actual };
+}
 function normalizeStoredSnapshot(raw) {
   const deps = (raw.dependencies ?? []).map((d) => ({
     ...d,
+    resolvedUrl: stripUrlCredentials(d.resolvedUrl),
     introducedBy: Array.isArray(d.introducedBy) ? d.introducedBy : [],
     dependsOnKeys: Array.isArray(d.dependsOnKeys) ? d.dependsOnKeys : []
   }));
   return {
     ...raw,
     dependencies: deps,
+    ...Array.isArray(raw.lockfileEntries) ? { lockfileEntries: raw.lockfileEntries.map(restripEntry) } : {},
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
-    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues : [],
+    lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues.map(restripIssue) : [],
     stats: computeScanStats(
       deps,
       raw.metadataByKey ?? {},
