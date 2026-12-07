@@ -10,6 +10,7 @@ First release: `@orvianlabs/cli` 0.1.0 on npm, published with npm provenance fro
 
 - **Install:** `npm install --global @orvianlabs/cli` or `npx @orvianlabs/cli scan`. Requires Node.js 22 or newer.
 - **Action:** pin `orvianhq/orvian` to the full commit SHA of the `v0.1.0` tag, with `actions/checkout` `fetch-depth: 0`.
+- **Packaging:** `bin` is `dist/orvian.mjs` (npm's publish step removed the earlier `./dist/orvian.mjs` value, which would have shipped the CLI without the `orvian` command). CI and the release workflow now fail if npm would correct `package.json`, if the packed package lacks `bin.orvian`, or if the CLI does not run from the packed tarball.
 - **Not supported:** lockfile v1, Yarn, pnpm and Bun lockfiles. The Action writes a job summary; it does not post pull request comments.
 
 ### Correctness and coverage before v0.1.0 (2026-12-07)
