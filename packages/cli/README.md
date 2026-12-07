@@ -59,7 +59,11 @@ Run `orvian --help` for the full option list.
 
 ## Packages that are not checked
 
-Packages from registry mirrors, private registries, git, local tarballs or without a `resolved` URL are not sent anywhere and are listed as `Not checked`. If any exist the scan is `partial` and exits `2`, unless you pass `--allow-unchecked-sources` (they remain listed as not checked).
+Only packages whose lockfile entry proves they come from the public npm registry are looked up: those resolved from `registry.npmjs.org`, and copies bundled inside such a package (checked against OSV by name and version). Packages from registry mirrors, private registries, git, local tarballs, without a `resolved` URL, npm aliases without one, and packages bundled by the project itself are not sent anywhere and are listed as `Not checked`, by reason. Every output format includes a `Coverage:` line with these counts. If any exist the scan is `partial` and exits `2`, unless you pass `--allow-unchecked-sources` (they remain listed as not checked).
+
+`--assume-public-unresolved` checks entries that record no source as `registry.npmjs.org` packages. Their names and versions are sent to OSV and npm, and results are labelled `assumed public`. Use it only if every such package is public.
+
+In `orvian compare`, an advisory of the baseline that the current scan could not look up (the package moved to a mirror, git or another unchecked source, was excluded, or the OSV lookup was incomplete) is reported as `advisory_unchecked`, never as resolved, and exits `1`. `--allow-unchecked-sources` does not waive this; `--no-fail-on-unchecked-advisory` turns it into a warning.
 
 ## Network access
 
@@ -68,7 +72,7 @@ Without `--local-only`, package names and versions are sent to `api.osv.dev` and
 ## Exit codes
 
 - `0`: completed without exceeding configured thresholds
-- `1`: `--fail-on` or `--fail-on-new` threshold exceeded, lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball), or `orvian compare` found an integrity change at the same version or a changed or new dependency from a source not in `--allowed-sources` (unless `--no-fail-on-integrity-change` / `--no-fail-on-source-change`), or an unverified stronger integrity hash with `--fail-on-unverified-integrity`
+- `1`: `--fail-on` or `--fail-on-new` threshold exceeded, lockfile source findings (an entry's version, name or integrity disagrees with its resolved tarball), or `orvian compare` found an integrity change at the same version or a changed or new dependency from a source not in `--allowed-sources` (unless `--no-fail-on-integrity-change` / `--no-fail-on-source-change`), or an unverified stronger integrity hash with `--fail-on-unverified-integrity`, or a baseline advisory that is no longer checked (unless `--no-fail-on-unchecked-advisory`)
 - `2`: invalid usage (including an invalid `--allowed-sources` value or conflicting switches), missing or unsupported lockfile, incomplete upstream data without `--allow-partial`, or redacted sources that cannot be compared with the baseline snapshot without `--allow-unchecked-sources`
 
 ## Safety

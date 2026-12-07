@@ -39,6 +39,14 @@ inputs:
     description: 'Accept packages that cannot be checked against OSV/npm (registry mirrors, git, file, no resolved URL). They are still reported as not checked. Without this the action exits 2 when such packages exist.'
     required: false
     default: 'false'
+  assume-public-unresolved:
+    description: 'Check lockfile entries that record no source (no resolved URL, for example with npm omit-lockfile-registry-resolved) as registry.npmjs.org packages. Their names and versions are sent to OSV and npm, and results are labelled assumed public. Only enable it if every such package is public. Packages bundled inside a public registry package are checked without this.'
+    required: false
+    default: 'false'
+  fail-on-unchecked-advisory:
+    description: 'On pull_request events, exit 1 when an advisory found on the base branch could not be looked up again, for example because its package moved to a registry mirror, git or a source that is not checked. Such an advisory is reported as no longer checked, never as resolved. Not waived by allow-unchecked-sources. Set to false to only warn.'
+    required: false
+    default: 'true'
   fail-on-integrity-change:
     description: 'On pull_request events, exit 1 if a package keeps its version but its lockfile integrity changes (including a second hash added for an algorithm it already had), is removed, or is downgraded to a weaker hash algorithm only (e.g. sha512 to sha1), compared with the base branch. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
     required: false

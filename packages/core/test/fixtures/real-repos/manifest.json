@@ -1,0 +1,54 @@
+{
+  "retrieved": "2026-12-07",
+  "note": "Unmodified package-lock.json files from public repositories, pinned by commit. Read only as data: never installed or executed.",
+  "fixtures": [
+    {
+      "repo": "npm/cli",
+      "commit": "8322186965ad59ccc5758f6a6f8c8d284050aa61",
+      "file": "npm__cli.package-lock.json",
+      "source": "https://raw.githubusercontent.com/npm/cli/8322186965ad59ccc5758f6a6f8c8d284050aa61/package-lock.json",
+      "sha256": "a6939d16fbbfd2705a4885cfccbf509f4853b57876d0dd2399fac52124d1646d",
+      "bytes": 437638
+    },
+    {
+      "repo": "microsoft/vscode-test",
+      "commit": "f4ed7c4632aa466d86250499c922c8abe1effe0c",
+      "file": "microsoft__vscode-test.package-lock.json",
+      "source": "https://raw.githubusercontent.com/microsoft/vscode-test/f4ed7c4632aa466d86250499c922c8abe1effe0c/package-lock.json",
+      "sha256": "791ee98dd781c058cc9b8a212cce05c4192c95cd59a842336ee8a38d4a106d64",
+      "bytes": 98386
+    },
+    {
+      "repo": "docker/docs",
+      "commit": "183a94a67c3f632ac8c7ab28efbcd03cccd68c55",
+      "file": "docker__docs.package-lock.json",
+      "source": "https://raw.githubusercontent.com/docker/docs/183a94a67c3f632ac8c7ab28efbcd03cccd68c55/package-lock.json",
+      "sha256": "97e264ebfebb7d5341d0b29047d46363f2478d8b2b8d165c6deb1eaf21a63f4d",
+      "bytes": 117348
+    },
+    {
+      "repo": "microsoft/vscode-vsce",
+      "commit": "92a7e532a2750971ba513fb6c828999b08e0546f",
+      "file": "microsoft__vscode-vsce.package-lock.json",
+      "source": "https://raw.githubusercontent.com/microsoft/vscode-vsce/92a7e532a2750971ba513fb6c828999b08e0546f/package-lock.json",
+      "sha256": "ff81691acac363b127eea0cbfff9ded22b0c23a95f8dc0d07cff0edffdb10baa",
+      "bytes": 118584
+    },
+    {
+      "repo": "axios/axios",
+      "commit": "1ac7a189c416c7ce37a3d876e3c04c20dcc79627",
+      "file": "axios__axios.package-lock.json",
+      "source": "https://raw.githubusercontent.com/axios/axios/1ac7a189c416c7ce37a3d876e3c04c20dcc79627/package-lock.json",
+      "sha256": "d3942f5682df142dee8db3d5a5e74a4e8652e55f0629088f4ff9d10c9be4afa7",
+      "bytes": 355041
+    },
+    {
+      "repo": "expressjs/expressjs.com",
+      "commit": "32c51f69dd10525e60d606dd0504682a820fd3f2",
+      "file": "expressjs__expressjs.com.package-lock.json",
+      "source": "https://raw.githubusercontent.com/expressjs/expressjs.com/32c51f69dd10525e60d606dd0504682a820fd3f2/package-lock.json",
+      "sha256": "9beec128266fa062176dddb0a2ba5c0d56c0fa0b8ad274c4621ee6147424c194",
+      "bytes": 493038
+    }
+  ]
+}

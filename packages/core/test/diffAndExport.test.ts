@@ -186,6 +186,7 @@ describe('diffEngine and exporter', () => {
       versionChanges: 1,
       newAdvisories: 1,
       resolvedAdvisories: 1,
+      advisoriesNoLongerChecked: 0,
       metadataChanges: 3,
       sourceChanges: 0,
     });

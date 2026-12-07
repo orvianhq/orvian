@@ -521,7 +521,7 @@ describe('audit #3: diffs report source host and integrity changes', () => {
     expect(diff.dependencyChanges[0]).toMatchObject({
       kind: 'integrity_changed',
       previousValue: 'sha512-AAA',
-      currentValue: 'None',
+      currentValue: '(removed)',
     });
     expect(diff.dependencyChanges[0]!.explanation).toMatch(/removed/);
     expect(diff.summary.sourceChanges).toBe(1);

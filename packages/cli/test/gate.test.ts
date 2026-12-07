@@ -274,3 +274,55 @@ describe('orvian compare: source and integrity gate (review N2)', () => {
     }
   });
 });
+
+describe('orvian compare: advisories that are no longer checked', () => {
+  const advisory = 'GHSA-aaaa-bbbb-cccc';
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === 'https://api.osv.dev/v1/querybatch') {
+      const body = JSON.parse(String(init?.body)) as { queries: Array<{ package: { name: string } }> };
+      return new Response(
+        JSON.stringify({ results: body.queries.map((q) => (q.package.name === 'foo' ? { vulns: [{ id: advisory }] } : {})) }),
+      );
+    }
+    if (url.startsWith('https://api.osv.dev/v1/vulns/')) {
+      return new Response(JSON.stringify({ id: advisory, summary: 'test', database_specific: { severity: 'HIGH' }, affected: [] }));
+    }
+    return new Response(JSON.stringify({ maintainers: [], dist: {} }));
+  }) as typeof fetch;
+
+  async function compareOnline(flags: string[]) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-unchecked-'));
+    try {
+      await fs.writeFile(path.join(dir, 'base.json'), lockfile({ foo: registry('foo') }));
+      await fs.writeFile(path.join(dir, 'head.json'), lockfile({ foo: mirror('npm.example.com', 'foo/-/foo-1.0.0.tgz') }));
+      const io = { stdout: () => {}, stderr: () => {}, cwd: dir, fetchImpl };
+      expect(await runCli(['snapshot', '--lockfile', 'base.json', '--output', 'base.snap.json'], io)).toBe(0);
+      let out = '';
+      let err = '';
+      const code = await runCli(['compare', 'base.snap.json', '--lockfile', 'head.json', ...mirrors, ...flags], {
+        ...io,
+        stdout: (t) => (out += t),
+        stderr: (t) => (err += t),
+      });
+      return { code, out, err };
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('exits 1 when an advisory disappears because its package moved to a mirror, never calling it resolved', async () => {
+    const { code, out, err } = await compareOnline([]);
+    expect(out).toMatch(/-0 resolved advisories, 1 advisories no longer checked/);
+    expect(out).toMatch(/\[advisory_unchecked\] foo \(1\.0\.0\): GHSA-aaaa-bbbb-cccc on 1\.0\.0 -> No longer checked/);
+    expect(out).not.toMatch(/advisory_resolved/);
+    expect(err).toMatch(/Error: Advisories no longer checked.*--no-fail-on-unchecked-advisory/);
+    expect(code).toBe(1);
+  });
+
+  it('only warns with --no-fail-on-unchecked-advisory', async () => {
+    const { code, err } = await compareOnline(['--no-fail-on-unchecked-advisory']);
+    expect(err).toMatch(/Warning: Advisories no longer checked/);
+    expect(code).toBe(0);
+  });
+});

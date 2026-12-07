@@ -62,7 +62,37 @@ export interface DependencyRecord {
   licenseFromLockfile?: string;
   /** Name/version written in the lockfile entry when it disagrees with the resolved tarball */
   lockfileClaim?: { name: string; version: string };
+  /**
+   * Set when the lockfile records no source for this package (no "resolved" value): why.
+   * Decides whether it can be checked; see checkBasis in coverage.ts.
+   */
+  unresolvedKind?: UnresolvedKind;
 }
+
+/**
+ * Why a lockfile entry without a "resolved" value has none, ordered from the most to the
+ * least provable source (a record with several paths takes its least provable one):
+ * - bundled-public: inside the published tarball of a public npm registry package
+ * - alias: installed under another name (npm:name@version), registry not recorded
+ * - no-resolved: a plain entry with no source recorded (for example npm's
+ *   omit-lockfile-registry-resolved option, or node_modules committed to the repository)
+ * - bundled-unknown: bundled by the project itself or by a package with no recorded source
+ * - bundled-nonpublic: inside a package from a private registry, git, a file or another host
+ */
+export type UnresolvedKind =
+  | 'bundled-public'
+  | 'alias'
+  | 'no-resolved'
+  | 'bundled-unknown'
+  | 'bundled-nonpublic';
+
+/**
+ * Why a package was checked against OSV:
+ * - registry: its resolved URL is a public npm registry tarball
+ * - bundled: it ships inside the tarball of such a package (matched by name and version)
+ * - assumed-public: no source is recorded, and the user chose to assume the public registry
+ */
+export type CheckBasis = 'registry' | 'bundled' | 'assumed-public';
 
 /**
  * One entry of the lockfile's `packages` map, keyed by its path. Several entries can share
@@ -166,9 +196,15 @@ export interface ScanStats {
   privateRegistryDependencies: number;
   nonRegistryDependencies: number;
   duplicateVersionPackages: number;
+  /** Findings: one per advisory per affected package version */
   totalVulnerabilities: number;
+  /** Distinct advisory IDs among the findings */
+  uniqueAdvisories?: number;
   vulnerablePackages: number;
+  /** Findings by severity (one per advisory per affected package version) */
   severityCounts: Record<SeverityLevel, number>;
+  /** Distinct advisory IDs by severity */
+  uniqueAdvisorySeverityCounts?: Record<SeverityLevel, number>;
   deprecatedCount: number;
   installScriptCount: number;
   metadataChecked: number;
@@ -182,11 +218,17 @@ export type UncheckedReason =
   | 'git'
   | 'file'
   | 'no-resolved-url'
+  | 'alias'
+  | 'bundled'
   | 'unrecognized-source';
 
 export interface CoverageSummary {
-  /** Public registry packages sent to OSV and npm */
+  /** Packages sent to OSV (and, except bundled ones, to npm), including the two below */
   checked: number;
+  /** Of checked: bundled inside a public registry package's tarball */
+  checkedBundled?: number;
+  /** Of checked: no source recorded, checked only because the user assumed the public registry */
+  assumedPublic?: number;
   /** Third-party packages that could not be checked (coverage gap) */
   notChecked: number;
   notCheckedByReason: Partial<Record<UncheckedReason, number>>;
@@ -232,6 +274,8 @@ export interface ScanSnapshot {
   incompleteReasons?: IncompleteReason[];
   /** The user accepted unchecked sources (--allow-unchecked-sources) */
   allowUncheckedSources?: boolean;
+  /** Entries with no recorded source were checked as public registry packages (--assume-public-unresolved) */
+  assumePublicUnresolved?: boolean;
   warnings: string[];
   stats: ScanStats;
 }
@@ -246,6 +290,7 @@ export interface ScanProgress {
 export type DiffChangeKind =
   | 'advisory_added'
   | 'advisory_resolved'
+  | 'advisory_unchecked'
   | 'dependency_added'
   | 'dependency_removed'
   | 'version_changed'
@@ -287,7 +332,14 @@ export interface SnapshotDiff {
   previousScanCreatedAt: string;
   currentScanId: string;
   currentScanCreatedAt: string;
+  /** Confirmed advisory changes: added, or no longer matched by a lookup that was made */
   advisoryChanges: DiffChange[];
+  /**
+   * Advisories of the baseline that the current scan could not look up again (the package
+   * moved to a source that is not checked, was excluded, or the lookup was incomplete).
+   * They are not known to be fixed. Kind advisory_unchecked.
+   */
+  advisoriesNoLongerChecked?: DiffChange[];
   dependencyChanges: DiffChange[];
   metadataChanges: DiffChange[];
   unavailableMetadataComparisons: number;
@@ -305,6 +357,8 @@ export interface SnapshotDiff {
     versionChanges: number;
     newAdvisories: number;
     resolvedAdvisories: number;
+    /** Baseline advisories that could not be looked up again */
+    advisoriesNoLongerChecked?: number;
     metadataChanges: number;
     /** Packages whose resolved source host or integrity changed */
     sourceChanges: number;
