@@ -1,0 +1,84 @@
+name: Release to npm
+
+# Publishes @orvianlabs/cli with npm trusted publishing.
+#
+# Trusted publishing: npm is told (once, on npmjs.com) to trust this repository and this
+# workflow file. At publish time GitHub gives the job a short-lived OIDC identity token
+# (that is what `id-token: write` allows), npm checks it against that configuration and
+# accepts the upload. No npm token is stored in this repository.
+#
+# Provenance: npm then publishes a signed statement, recorded in the public Sigstore
+# transparency log, that this exact tarball was built by this workflow from this commit.
+# npmjs.com shows it on the package page, and `npm audit signatures` verifies it.
+#
+# The job waits for a reviewer to approve the "npm-release" environment before it runs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish; must equal packages/cli/package.json (e.g. 0.1.0)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check versions
+        env:
+          REQUESTED: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p "require('./packages/cli/package.json').version")"
+          if [ "$PKG_VERSION" != "$REQUESTED" ]; then
+            echo "::error::packages/cli/package.json is $PKG_VERSION, not $REQUESTED"
+            exit 1
+          fi
+          # Trusted publishing needs npm 11.5.1 or later.
+          NPM_VERSION="$(npm --version)"
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$NPM_VERSION" \
+            || { echo "::error::npm $NPM_VERSION is older than 11.5.1"; exit 1; }
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Show package contents
+        working-directory: packages/cli
+        run: npm pack --dry-run
+
+      - name: Publish with provenance
+        working-directory: packages/cli
+        run: npm publish --provenance --access public
