@@ -384,6 +384,10 @@ function computeCoverage(dependencies, excludedNamespaces, options = {}) {
     excludedByScope: 0,
     local: 0
   };
+  if (!options.assumePublicUnresolved) {
+    const assumable = assumableUnresolved(dependencies, excludedNamespaces);
+    if (assumable > 0) summary.assumableUnresolved = assumable;
+  }
   for (const dep of dependencies) {
     if (matchesExcludedNamespace(dep.name, excludedNamespaces)) {
       summary.excludedByScope++;
@@ -441,13 +445,61 @@ function dependencyCheckStatus(dep, snapshot) {
   if (basis && isOsvCheckable(dep, void 0, options)) return { checked: true, basis };
   return { checked: false, reason: basis ? "unrecognized-source" : uncheckedReason(dep, options) ?? "unrecognized-source" };
 }
-function hasUnresolvedNotChecked(coverage) {
-  const r = coverage?.notCheckedByReason ?? {};
-  return (r["no-resolved-url"] ?? 0) + (r.alias ?? 0) + (r.bundled ?? 0) > 0;
+function assumableUnresolved(dependencies, excludedNamespaces) {
+  let n = 0;
+  for (const dep of dependencies) {
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) continue;
+    if (checkBasis(dep) !== void 0) continue;
+    if (checkBasis(dep, { assumePublicUnresolved: true }) === "assumed-public" && isOsvCheckable(dep, void 0, { assumePublicUnresolved: true })) n++;
+  }
+  return n;
+}
+var ACTION_GUIDANCE = {
+  assumePublic: "set the input assume-public-unresolved: true",
+  allowUnchecked: "set the input allow-unchecked-sources: true"
+};
+var REPORT_GUIDANCE = {
+  assumePublic: "re-run with --assume-public-unresolved (Action input assume-public-unresolved: true)",
+  allowUnchecked: "use --allow-unchecked-sources (Action input allow-unchecked-sources: true)"
+};
+function uncheckedGuidance(coverage, state, syntax) {
+  if (!coverage || coverage.notChecked === 0) return [];
+  const out = [];
+  const assumable = state.assumePublicUnresolved ? 0 : Math.min(coverage.assumableUnresolved ?? 0, coverage.notChecked);
+  const r = coverage.notCheckedByReason;
+  const hosted = r["private-registry"] ?? 0;
+  const other = coverage.notChecked - assumable - hosted;
+  if (assumable > 0) {
+    out.push(
+      `${assumable} of them ${assumable === 1 ? "records" : "record"} no source. If they come from the public npm registry (registry.npmjs.org), ${syntax.assumePublic} to check them; their names and versions are then sent to OSV and npm, and results are labelled assumed public.`
+    );
+  }
+  if (hosted > 0) {
+    out.push(
+      `${hosted} ${hosted === 1 ? "resolves" : "resolve"} from a private registry, mirror or other host, which Orvian does not query. Review them where they are hosted.`
+    );
+  }
+  if (other > 0) {
+    out.push(
+      `${other} ${other === 1 ? "comes" : "come"} from git, a file path, a bundle inside a non-public package or an unrecognised source, which cannot be looked up. Review them by hand.`
+    );
+  }
+  if (!state.allowUncheckedSources) {
+    out.push(
+      `Once the rest is expected, ${syntax.allowUnchecked} to accept it; the packages stay listed as not checked.`
+    );
+  }
+  return out;
+}
+function notCheckedMessage(coverage, state, syntax) {
+  return [
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}.`,
+    `${NOT_CHECKED_EXPLANATION}.`,
+    ...uncheckedGuidance(coverage, state, syntax)
+  ].join(" ");
 }
 var NOT_CHECKED_PREFIX = "Not checked:";
 var NOT_CHECKED_EXPLANATION = "Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities";
-var ASSUME_PUBLIC_HINT = "If every package without a resolved URL comes from registry.npmjs.org, --assume-public-unresolved checks them; results are labelled assumed public.";
 var ASSUMED_PUBLIC_NOTE = "Entries without a resolved URL were assumed to come from registry.npmjs.org (--assume-public-unresolved). Their names and versions were sent to OSV and npm, and their results are only as reliable as that assumption.";
 var INCOMPLETE_REASON_LABELS = {
   upstream: "some lookups failed",
@@ -461,8 +513,10 @@ function describeStatus(snapshot) {
 function notCheckedLine(snapshot) {
   const coverage = snapshot.coverage;
   if (!coverage || coverage.notChecked === 0) return void 0;
-  const guidance = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.${hasUnresolvedNotChecked(coverage) && !snapshot.assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ""}`;
-  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
+  if (snapshot.allowUncheckedSources) {
+    return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}; accepted with --allow-unchecked-sources`;
+  }
+  return notCheckedMessage(coverage, snapshot, REPORT_GUIDANCE);
 }
 
 // packages/core/src/stats.ts
@@ -3221,9 +3275,7 @@ function coverageWarning(coverage, assumePublicUnresolved) {
   const warnings = [];
   if (coverage?.assumedPublic) warnings.push(ASSUMED_PUBLIC_NOTE);
   if (!coverage || coverage.notChecked === 0) return warnings;
-  warnings.push(
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.${hasUnresolvedNotChecked(coverage) && !assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ""}`
-  );
+  warnings.push(notCheckedMessage(coverage, { assumePublicUnresolved }, REPORT_GUIDANCE));
   return warnings;
 }
 async function runLockfileScan(rawText, fileName, options = {}) {
@@ -3738,7 +3790,7 @@ async function runGitHubActionUnchecked(options, log) {
   if (reasons.includes("unchecked-sources") && current.coverage) {
     command(
       "error",
-      `Not checked: ${describeNotChecked(current.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), set allow-unchecked-sources: true; the packages will still be listed as not checked.`
+      notCheckedMessage(current.coverage, current, ACTION_GUIDANCE)
     );
     return 2;
   }

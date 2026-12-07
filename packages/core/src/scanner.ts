@@ -7,14 +7,11 @@ import {
   normalizeExcludedNamespaces,
 } from './security';
 import {
-  ASSUME_PUBLIC_HINT,
   ASSUMED_PUBLIC_NOTE,
   computeCoverage,
-  describeNotChecked,
-  hasUnresolvedNotChecked,
   isNpmMetadataCheckable,
-  NOT_CHECKED_EXPLANATION,
-  NOT_CHECKED_PREFIX,
+  notCheckedMessage,
+  REPORT_GUIDANCE,
 } from './coverage';
 import { snapshotEntries } from './lockfileEntries';
 import { computeScanStats } from './stats';
@@ -150,11 +147,7 @@ function coverageWarning(coverage: CoverageSummary | undefined, assumePublicUnre
   const warnings: string[] = [];
   if (coverage?.assumedPublic) warnings.push(ASSUMED_PUBLIC_NOTE);
   if (!coverage || coverage.notChecked === 0) return warnings;
-  warnings.push(
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.${
-      hasUnresolvedNotChecked(coverage) && !assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ''
-    }`,
-  );
+  warnings.push(notCheckedMessage(coverage, { assumePublicUnresolved }, REPORT_GUIDANCE));
   return warnings;
 }
 

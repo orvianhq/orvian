@@ -15,7 +15,7 @@ import { runLockfileScan } from '@orvianlabs/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
 import { normalizeStoredSnapshot } from '@orvianlabs/core/storage';
 import { validateSnapshot } from '@orvianlabs/core/snapshotSchema';
-import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvianlabs/core/coverage';
+import { CLI_GUIDANCE, notCheckedMessage } from '@orvianlabs/core/coverage';
 import {
   DEFAULT_ALLOWED_SOURCES,
   parseAllowedSources,
@@ -133,7 +133,8 @@ function incompleteMessage(snapshot: ScanSnapshot, allowPartial: boolean): strin
   if (snapshot.status !== 'partial') return undefined;
   const reasons = snapshot.incompleteReasons ?? ['upstream'];
   if (reasons.includes('unchecked-sources') && snapshot.coverage) {
-    return `Not checked: ${describeNotChecked(snapshot.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, you install through a company npm mirror or use git dependencies), re-run with --allow-unchecked-sources; the packages will still be listed as not checked.\n`;
+    return `${notCheckedMessage(snapshot.coverage, snapshot, CLI_GUIDANCE)}
+`;
   }
   if (reasons.includes('upstream') && !allowPartial) {
     return 'Scan completed with partial or unavailable upstream data. Re-run with --allow-partial to ignore.\n';

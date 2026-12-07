@@ -110,6 +110,10 @@ export function computeCoverage(
     excludedByScope: 0,
     local: 0,
   };
+  if (!options.assumePublicUnresolved) {
+    const assumable = assumableUnresolved(dependencies, excludedNamespaces);
+    if (assumable > 0) summary.assumableUnresolved = assumable;
+  }
   for (const dep of dependencies) {
     if (matchesExcludedNamespace(dep.name, excludedNamespaces)) {
       summary.excludedByScope++;
@@ -200,10 +204,106 @@ export function dependencyCheckStatus(
   return { checked: false, reason: basis ? 'unrecognized-source' : (uncheckedReason(dep, options) ?? 'unrecognized-source') };
 }
 
+/**
+ * How many not-checked packages --assume-public-unresolved would check: entries with no
+ * recorded source (no resolved URL, npm aliases, bundled copies of unknown origin). Copies
+ * bundled inside a private, git or file package are never checked, so they are not counted.
+ */
+export function assumableUnresolved(
+  dependencies: readonly DependencyRecord[],
+  excludedNamespaces: readonly string[] | undefined,
+): number {
+  let n = 0;
+  for (const dep of dependencies) {
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) continue;
+    if (checkBasis(dep) !== undefined) continue;
+    if (checkBasis(dep, { assumePublicUnresolved: true }) === 'assumed-public' &&
+        isOsvCheckable(dep, undefined, { assumePublicUnresolved: true })) n++;
+  }
+  return n;
+}
+
 /** Whether --assume-public-unresolved would check more packages in this scan. */
 export function hasUnresolvedNotChecked(coverage: CoverageSummary | undefined): boolean {
-  const r = coverage?.notCheckedByReason ?? {};
-  return (r['no-resolved-url'] ?? 0) + (r.alias ?? 0) + (r.bundled ?? 0) > 0;
+  return (coverage?.assumableUnresolved ?? 0) > 0;
+}
+
+/** How a fix is spelled on each surface. */
+export interface GuidanceSyntax {
+  assumePublic: string;
+  allowUnchecked: string;
+}
+
+export const CLI_GUIDANCE: GuidanceSyntax = {
+  assumePublic: 're-run with --assume-public-unresolved',
+  allowUnchecked: 're-run with --allow-unchecked-sources',
+};
+
+export const ACTION_GUIDANCE: GuidanceSyntax = {
+  assumePublic: 'set the input assume-public-unresolved: true',
+  allowUnchecked: 'set the input allow-unchecked-sources: true',
+};
+
+/** For reports that both the CLI and the Action write (table, Markdown, SARIF, JSON). */
+export const REPORT_GUIDANCE: GuidanceSyntax = {
+  assumePublic: 're-run with --assume-public-unresolved (Action input assume-public-unresolved: true)',
+  allowUnchecked: 'use --allow-unchecked-sources (Action input allow-unchecked-sources: true)',
+};
+
+/**
+ * What to do about packages that were not checked, one sentence per kind of fix:
+ * entries with no recorded source can be checked if the user knows they are public;
+ * mirror, git, file and other sources can only be reviewed where they live, then accepted.
+ */
+export function uncheckedGuidance(
+  coverage: CoverageSummary | undefined,
+  state: { allowUncheckedSources?: boolean; assumePublicUnresolved?: boolean },
+  syntax: GuidanceSyntax,
+): string[] {
+  if (!coverage || coverage.notChecked === 0) return [];
+  const out: string[] = [];
+  const assumable = state.assumePublicUnresolved ? 0 : Math.min(coverage.assumableUnresolved ?? 0, coverage.notChecked);
+  const r = coverage.notCheckedByReason;
+  const hosted = r['private-registry'] ?? 0;
+  const other = coverage.notChecked - assumable - hosted;
+  if (assumable > 0) {
+    out.push(
+      `${assumable} of them ${assumable === 1 ? 'records' : 'record'} no source. If they come from the public npm registry (registry.npmjs.org), ${syntax.assumePublic} to check them; their names and versions are then sent to OSV and npm, and results are labelled assumed public.`,
+    );
+  }
+  if (hosted > 0) {
+    out.push(
+      `${hosted} ${hosted === 1 ? 'resolves' : 'resolve'} from a private registry, mirror or other host, which Orvian does not query. Review them where they are hosted.`,
+    );
+  }
+  if (other > 0) {
+    out.push(
+      `${other} ${other === 1 ? 'comes' : 'come'} from git, a file path, a bundle inside a non-public package or an unrecognised source, which cannot be looked up. Review them by hand.`,
+    );
+  }
+  if (!state.allowUncheckedSources) {
+    const accept =
+      assumable === 0
+        ? `When that is expected, ${syntax.allowUnchecked} to accept them`
+        : hosted + other === 0
+          ? `Otherwise, ${syntax.allowUnchecked} to accept them unchecked`
+          : `Once the rest is expected, ${syntax.allowUnchecked} to accept it`;
+    out.push(`${accept}; the packages stay listed as not checked.`);
+  }
+  return out;
+}
+
+/** "Not checked: N packages (reasons). Explanation. What to do." */
+export function notCheckedMessage(
+  coverage: CoverageSummary,
+  state: { allowUncheckedSources?: boolean; assumePublicUnresolved?: boolean },
+  syntax: GuidanceSyntax,
+): string {
+  return [
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}.`,
+    `${NOT_CHECKED_EXPLANATION}.`,
+    ...uncheckedGuidance(coverage, state, syntax),
+  ].join(' ');
 }
 
 export const NOT_CHECKED_PREFIX = 'Not checked:';
@@ -236,10 +336,8 @@ export function describeStatus(snapshot: ScanSnapshot): string {
 export function notCheckedLine(snapshot: ScanSnapshot): string | undefined {
   const coverage = snapshot.coverage;
   if (!coverage || coverage.notChecked === 0) return undefined;
-  const guidance = snapshot.allowUncheckedSources
-    ? '; accepted with --allow-unchecked-sources'
-    : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.${
-        hasUnresolvedNotChecked(coverage) && !snapshot.assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ''
-      }`;
-  return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
+  if (snapshot.allowUncheckedSources) {
+    return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}; accepted with --allow-unchecked-sources`;
+  }
+  return notCheckedMessage(coverage, snapshot, REPORT_GUIDANCE);
 }

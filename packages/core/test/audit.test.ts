@@ -678,7 +678,7 @@ describe('plain-language guidance for packages that are not checked', () => {
     const table = formatScanTable(snap, false);
     expect(table).toMatch(/Status: partial \(some packages not checked\)/);
     expect(table).not.toMatch(/unchecked-sources\)/);
-    expect(table).toMatch(/Not checked: .*If this is expected.*--allow-unchecked-sources/);
+    expect(table).toMatch(/Not checked: .*When that is expected, use --allow-unchecked-sources/);
   });
 });
 
