@@ -75,7 +75,14 @@ jobs:
         run: npm test
 
       - name: Build
-        run: npm run build
+        # `orvian init github` in the published CLI pins the Action to this commit.
+        # Tag this commit as the release (the job summary below names it).
+        env:
+          ORVIAN_ACTION_SHA: ${{ github.sha }}
+        run: |
+          npm run build
+          grep -Fq "$ORVIAN_ACTION_SHA" packages/cli/dist/orvian.mjs \
+            || { echo "::error::The built CLI does not pin $ORVIAN_ACTION_SHA"; exit 1; }
 
       - name: Check the package as npm will publish it
         # Fails if npm would auto-correct package.json, if the packed package.json lacks
@@ -99,3 +106,11 @@ jobs:
         # npm exchanges the GitHub OIDC token for a short-lived publish credential, because
         # this repository, workflow file and environment are registered on npmjs.com.
         run: npm publish --provenance --access public --ignore-scripts
+
+      - name: Release commit
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          echo "Published @orvianlabs/cli $VERSION. \`orvian init github\` pins orvianhq/orvian@$SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo "Create the GitHub release v$VERSION at commit $SHA." >> "$GITHUB_STEP_SUMMARY"

@@ -8,13 +8,16 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvianlabs/core/exporter';
+import { InitAgentsError, parseAgentList } from './initAgents';
 import {
-  InitAgentsError,
-  formatPlanDiff,
-  parseAgentList,
-  planAgentFiles,
-  writePlans,
-} from './initAgents';
+  describeProject,
+  detectProject,
+  planAgents,
+  planClaudeHook,
+  planWorkflow,
+  writeChanges,
+  type PlannedChange,
+} from './initProject';
 import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
 
 const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
@@ -64,18 +67,25 @@ Usage:
   orvian scan [options]
   orvian snapshot [options]
   orvian compare <baseline.json> [current.json | --lockfile <path>] [options]
-  orvian init agents [--agent <list>] [--yes]
+  orvian init [--dry-run] [--yes]
+  orvian init github | agents [--dry-run] [--yes]
   orvian --help | --version
 
 Commands:
   scan       Parse a lockfile, match OSV advisories and inspect npm metadata
   snapshot   Capture a full JSON snapshot file for deterministic comparison
   compare    Compare a baseline snapshot against a newer snapshot or lockfile
+  init       Set up a project in one step: a GitHub workflow running the Orvian
+             Action, instructions for AI coding agents, and (for Claude Code) a
+             hook that scans when package-lock.json changes. Shows one combined
+             diff and asks once; changes nothing that is already set up
+  init github
+             Only the workflow: .github/workflows/orvian.yml, pinned to a release
+             commit, with read-only permissions
   init agents
-             Write or update instructions for AI coding agents (CLAUDE.md for
-             Claude Code, AGENTS.md for Codex, .agents/rules/orvian.md for
-             Antigravity) telling them to run the scan after dependency changes.
-             Only the Orvian section is changed; shows a diff and asks first
+             Only the agent instructions (CLAUDE.md for Claude Code, AGENTS.md for
+             Codex, .agents/rules/orvian.md for Antigravity). Only the Orvian
+             section is changed
 
 Options:
   --lockfile <path>          Path to package-lock.json (default: ./package-lock.json)
@@ -98,9 +108,15 @@ Options:
   -h, --help                 Show this help text
   -v, --version              Show CLI version
 
-Init agents options:
-  --agent <list>             Comma-separated: claude, codex, antigravity (default: all)
+Init options:
+  --dry-run                  Show the changes and write nothing
   --yes                      Write without asking (required when not run in a terminal)
+  --agent <list>             Comma-separated: claude, codex, antigravity (init agents
+                             default: all; init default: the agent files that exist,
+                             or all if none do)
+  --claude-hook              Add the Claude Code hook to .claude/settings.json (init;
+                             default when CLAUDE.md or .claude/ exists)
+  --no-claude-hook           Do not add it
 
 Compare options (source and integrity checks, as in the GitHub Action):
   --allowed-sources <hosts>  Comma-separated hosts that changed or newly added dependencies
@@ -389,7 +405,7 @@ export async function runCli(
     typeof parsed.flags.lockfile === 'string' ? parsed.flags.lockfile : undefined;
 
   if (parsed.command === 'init') {
-    return runInitAgents(parsed, cwd, io);
+    return runInit(parsed, cwd, io);
   }
 
   try {
@@ -601,15 +617,25 @@ export async function runCli(
   }
 }
 
-async function runInitAgents(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<number> {
-  if (parsed.positionals[0] !== 'agents' || parsed.positionals.length > 1) {
-    io.stderr('Error: Usage: orvian init agents [--agent claude,codex,antigravity] [--yes]\n');
+const INIT_USAGE =
+  'Usage: orvian init [github | agents] [--agent claude,codex,antigravity] [--claude-hook | --no-claude-hook] [--dry-run] [--yes]';
+
+async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<number> {
+  const part = parsed.positionals[0];
+  if (parsed.positionals.length > 1 || (part !== undefined && part !== 'agents' && part !== 'github')) {
+    io.stderr(`Error: ${INIT_USAGE}\n`);
     return 2;
   }
-  const known = new Set(['agent', 'yes']);
+  const commandName = part ? `orvian init ${part}` : 'orvian init';
+  const known = new Set(['yes', 'dry-run']);
+  if (part !== 'github') known.add('agent');
+  if (part === undefined) {
+    known.add('claude-hook');
+    known.add('no-claude-hook');
+  }
   const unknown = Object.keys(parsed.flags).filter((k) => !known.has(k));
   if (unknown.length > 0) {
-    io.stderr(`Error: Unknown option --${unknown[0]} for "orvian init agents".\n`);
+    io.stderr(`Error: Unknown option --${unknown[0]} for "${commandName}".\n`);
     return 2;
   }
   const agentFlag = parsed.flags.agent;
@@ -617,31 +643,74 @@ async function runInitAgents(parsed: ParsedArgs, cwd: string, io: CliIo): Promis
     io.stderr('Error: Option --agent requires a value.\n');
     return 2;
   }
+  for (const name of ['yes', 'dry-run']) {
+    if (parsed.flags[name] !== undefined && parsed.flags[name] !== true) {
+      io.stderr(`Error: --${name} takes no value.\n`);
+      return 2;
+    }
+  }
   const yes = parsed.flags.yes === true;
+  const dryRun = parsed.flags['dry-run'] === true;
 
   try {
-    const targets = parseAgentList(typeof agentFlag === 'string' ? agentFlag : undefined);
-    const plans = await planAgentFiles(cwd, targets);
-    io.stdout(plans.map(formatPlanDiff).join('\n'));
+    const info = await detectProject(cwd);
+    const changes: PlannedChange[] = [];
 
-    const changes = plans.filter((p) => p.action !== 'unchanged');
-    if (changes.length === 0) {
-      io.stdout('\nAll agent instructions are up to date. Nothing written.\n');
+    if (part === 'agents') {
+      changes.push(...(await planAgents(info, parseAgentList(typeof agentFlag === 'string' ? agentFlag : undefined))));
+    } else {
+      if (!info.hasLockfile) {
+        io.stderr(
+          'Error: No package-lock.json in this folder. Orvian checks npm lockfiles (v2 and v3); run this in the folder that has one.\n',
+        );
+        return 2;
+      }
+      if (part === undefined) io.stdout(describeProject(info));
+      changes.push(await planWorkflow(info));
+      if (part === undefined) {
+        const agents =
+          typeof agentFlag === 'string'
+            ? parseAgentList(agentFlag)
+            : info.agentFiles.length > 0
+              ? info.agentFiles
+              : parseAgentList(undefined);
+        changes.push(...(await planAgents(info, agents)));
+        const hook = readSwitch(parsed.flags, 'claude-hook', info.usesClaudeCode);
+        if (hook) {
+          if (info.gitRoot === null) {
+            io.stdout('Claude Code hook: not offered, because it needs git to see lockfile changes.\n');
+          } else {
+            changes.push(await planClaudeHook(info));
+          }
+        } else if (!info.usesClaudeCode) {
+          io.stdout('Claude Code hook: not offered (no CLAUDE.md or .claude/ here). Add --claude-hook to include it.\n');
+        }
+      }
+    }
+
+    io.stdout(`\n${changes.map((c) => c.diff).join('\n')}`);
+    const toWrite = changes.filter((c) => c.action !== 'unchanged' && c.action !== 'skip');
+    if (toWrite.length === 0) {
+      io.stdout('\nNothing to change. Nothing written.\n');
+      return 0;
+    }
+    if (dryRun) {
+      io.stdout(`\nDry run: ${toWrite.length === 1 ? '1 change' : `${toWrite.length} changes`} shown, nothing written.\n`);
       return 0;
     }
     if (!yes) {
       if (!io.confirm) {
-        io.stderr('\nNot written: no terminal to confirm in. Re-run with --yes to write these changes.\n');
+        io.stderr('\nNot written: no terminal to confirm in. Re-run with --yes to write these changes, or --dry-run to only show them.\n');
         return 2;
       }
-      const ok = await io.confirm(`\nWrite ${changes.length === 1 ? 'this change' : `these ${changes.length} changes`}? [y/N] `);
+      const ok = await io.confirm(`\nWrite ${toWrite.length === 1 ? 'this change' : `these ${toWrite.length} changes`}? [y/N] `);
       if (!ok) {
         io.stdout('Nothing written.\n');
         return 0;
       }
     }
-    await writePlans(changes);
-    io.stdout(`\nWrote ${changes.map((p) => p.target.file).join(', ')}.\n`);
+    const written = await writeChanges(changes);
+    io.stdout(`\nWrote ${written.join(', ')}.\n`);
     return 0;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

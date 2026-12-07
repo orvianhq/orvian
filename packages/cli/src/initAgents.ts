@@ -45,6 +45,9 @@ removing, updating or reinstalling a package), run:
 
     npx @orvianlabs/cli scan --fail-on high
 
+Run it exactly like this and read its exit code. Never pipe it through
+\`head\`, \`tail\`, \`grep\` or another command: the pipe hides the exit code.
+
 Exit codes: 0 = pass, 1 = advisory at or above the threshold or a lockfile
 source problem, 2 = the scan could not be completed or some packages could not
 be checked. The output is a short summary plus one line per advisory with its
@@ -55,12 +58,14 @@ If the scan fails:
   Update that direct dependency (or the package itself, if it is direct) to a
   release that resolves to the FIXED version or later, then run \`npm install\`
   and scan again.
+- Before you pick a version, check that it exists with
+  \`npm view <package> versions\`; do not choose versions from memory.
 - If no fixed version exists, stop and report the advisory to the user instead
   of working around it.
 - For lockfile issues or exit code 2, report what the scan says; do not edit
   package-lock.json by hand.
-- Only if you need more detail, use JSON through a filter, never the whole
-  report (it can be over a megabyte):
+- Only if you need more detail after that run, use JSON through a filter,
+  never the whole report (it can be over a megabyte):
   \`npx @orvianlabs/cli scan --format json | jq -c '.vulnerabilities[] | {id, severity, packageName, packageVersion, fixedVersions}'\`
 
 Never make the check pass by bypassing it:

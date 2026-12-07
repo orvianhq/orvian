@@ -4,6 +4,16 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-07
+
+- **`orvian init`** sets a project up in one step. It looks for `package-lock.json`, the git repository, `.github/` and existing agent files, shows one combined diff and asks once (`--yes` to skip, required outside a terminal; `--dry-run` to only show the changes). It offers:
+  - `.github/workflows/orvian.yml` (also alone as **`orvian init github`**): runs the Action on pull requests, pinned to the full commit SHA of the release the CLI was published from, with `fetch-depth: 0`, `persist-credentials: false`, `permissions: contents: read` and `fail-on-new: high`. For a lockfile in a subfolder, the workflow goes to the repository root with the right `lockfile` path. It is not added when another workflow already uses `orvianhq/orvian`. A hand-edited `orvian.yml` is not changed; one that differs only in its pin is moved to the new release.
+  - Agent instructions, as `orvian init agents`, for the agent files that exist (all three if none do).
+  - A Claude Code `Stop` hook in `.claude/settings.json`, offered when the project uses Claude Code (`--claude-hook` / `--no-claude-hook`). When `package-lock.json` has uncommitted changes it runs `npx --yes @orvianlabs/cli@0.1.2 scan --fail-on high`; a failing scan exits 2 so Claude keeps working with the output. It does not block a second time in a row (`stop_hook_active`). Other settings are kept byte for byte; a settings file Orvian cannot rewrite that way is left alone and the hook is printed to add by hand.
+  - Running it again changes nothing. It refuses symbolic links (files and folders), and checks every file again before writing any.
+- **Agent instructions:** run the scan as shown and never pipe it through `head`, `tail` or `grep` (the pipe hides the exit code); check that a version exists with `npm view <package> versions` instead of choosing one from memory. Both come from a test with Claude Code. Run `orvian init agents` again to update existing files.
+- **Release build:** the release workflow builds the CLI with the commit it publishes from, which `orvian init github` pins; the GitHub release is tagged at that commit. No change to scans, comparisons or the Action's behaviour.
+
 ## [0.1.1] - 2026-12-07
 
 - **`orvian init agents`** writes or updates instructions for AI coding agents: `CLAUDE.md` (Claude Code), `AGENTS.md` (Codex) and `.agents/rules/orvian.md` (Antigravity, with `trigger: always_on` frontmatter). The instructions say to run `npx @orvianlabs/cli scan --fail-on high` after dependency changes, to fix failures by updating to a fixed version along the introduction path, and never to bypass the check. Only the section between Orvian's markers is changed; the command shows a diff and asks first (`--yes` to skip, required outside a terminal; `--agent` to pick files), is idempotent, and refuses symbolic links, damaged markers and an Antigravity rule file it did not write.
