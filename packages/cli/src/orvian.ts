@@ -76,9 +76,9 @@ Commands:
   snapshot   Capture a full JSON snapshot file for deterministic comparison
   compare    Compare a baseline snapshot against a newer snapshot or lockfile
   init       Set up a project in one step: a GitHub workflow running the Orvian
-             Action, instructions for AI coding agents, and (for Claude Code) a
-             hook that scans when package-lock.json changes. Shows one combined
-             diff and asks once; changes nothing that is already set up
+             Action and instructions for AI coding agents; with --hook, also a
+             Claude Code hook that scans when package-lock.json changes. Shows
+             one combined diff and asks once; changes nothing already set up
   init github
              Only the workflow: .github/workflows/orvian.yml, pinned to a release
              commit, with read-only permissions
@@ -114,9 +114,8 @@ Init options:
   --agent <list>             Comma-separated: claude, codex, antigravity (init agents
                              default: all; init default: the agent files that exist,
                              or all if none do)
-  --claude-hook              Add the Claude Code hook to .claude/settings.json (init;
-                             default when CLAUDE.md or .claude/ exists)
-  --no-claude-hook           Do not add it
+  --hook                     Also add the Claude Code hook to .claude/settings.json (init
+                             only; never added without this flag, also not with --yes)
 
 Compare options (source and integrity checks, as in the GitHub Action):
   --allowed-sources <hosts>  Comma-separated hosts that changed or newly added dependencies
@@ -618,7 +617,7 @@ export async function runCli(
 }
 
 const INIT_USAGE =
-  'Usage: orvian init [github | agents] [--agent claude,codex,antigravity] [--claude-hook | --no-claude-hook] [--dry-run] [--yes]';
+  'Usage: orvian init [github | agents] [--agent claude,codex,antigravity] [--hook] [--dry-run] [--yes]';
 
 async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<number> {
   const part = parsed.positionals[0];
@@ -630,8 +629,7 @@ async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<numb
   const known = new Set(['yes', 'dry-run']);
   if (part !== 'github') known.add('agent');
   if (part === undefined) {
-    known.add('claude-hook');
-    known.add('no-claude-hook');
+    known.add('hook');
   }
   const unknown = Object.keys(parsed.flags).filter((k) => !known.has(k));
   if (unknown.length > 0) {
@@ -643,7 +641,7 @@ async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<numb
     io.stderr('Error: Option --agent requires a value.\n');
     return 2;
   }
-  for (const name of ['yes', 'dry-run']) {
+  for (const name of ['yes', 'dry-run', 'hook']) {
     if (parsed.flags[name] !== undefined && parsed.flags[name] !== true) {
       io.stderr(`Error: --${name} takes no value.\n`);
       return 2;
@@ -675,15 +673,18 @@ async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<numb
               ? info.agentFiles
               : parseAgentList(undefined);
         changes.push(...(await planAgents(info, agents)));
-        const hook = readSwitch(parsed.flags, 'claude-hook', info.usesClaudeCode);
-        if (hook) {
+        // The hook keeps Claude from finishing while the scan fails, so it is only ever
+        // added on request: never by default, and never because of --yes alone.
+        if (parsed.flags.hook === true) {
           if (info.gitRoot === null) {
-            io.stdout('Claude Code hook: not offered, because it needs git to see lockfile changes.\n');
+            io.stdout('Claude Code hook: not added, because it needs git to see lockfile changes.\n');
           } else {
             changes.push(await planClaudeHook(info));
           }
-        } else if (!info.usesClaudeCode) {
-          io.stdout('Claude Code hook: not offered (no CLAUDE.md or .claude/ here). Add --claude-hook to include it.\n');
+        } else if (info.usesClaudeCode) {
+          io.stdout(
+            'Claude Code hook: not added. It keeps Claude from finishing while the scan fails, so add it only on purpose, with --hook.\n',
+          );
         }
       }
     }

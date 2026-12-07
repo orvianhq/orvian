@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runCli, type CliIo } from '../src/orvian';
-import { AGENT_INSTRUCTIONS } from '../src/initAgents';
-import { HOOK_ID, RELEASED_ACTION_PIN, hookCommand, hookHandler, workflowYaml } from '../src/initProject';
+import { AGENT_INSTRUCTIONS, BLOCK_END, BLOCK_START } from '../src/initAgents';
+import { RELEASED_ACTION_PIN, hookCommand, hookHandler, workflowYaml } from '../src/initProject';
 import { BRAND } from '@orvianlabs/core/brand';
 
 const LOCKFILE = JSON.stringify({ name: 'demo', lockfileVersion: 3, requires: true, packages: { '': { name: 'demo' } } }, null, 2);
@@ -60,7 +60,7 @@ describe('orvian init', () => {
     expect(first.code).toBe(0);
     expect(questions).toEqual(['\nWrite these 4 changes? [y/N] ']);
     expect(first.out).toMatch(/^Found: package-lock.json, git repository\nNot found: \.github\//);
-    expect(first.out).toContain('Claude Code hook: not offered');
+    expect(first.out).not.toContain('Claude Code hook');
     expect(await read(WORKFLOW)).toBe(workflowYaml(RELEASED_ACTION_PIN, 'package-lock.json'));
     for (const f of AGENT_FILES) expect(await read(f)).toContain(AGENT_INSTRUCTIONS);
     await expect(read(SETTINGS)).rejects.toThrow();
@@ -177,24 +177,29 @@ describe('orvian init', () => {
   });
 
   describe('Claude Code hook', () => {
-    it('is offered when the project uses Claude Code, and is idempotent', async () => {
+    it('is never added by --yes alone, even in a Claude Code project', async () => {
       await write('CLAUDE.md', '# Mine\n');
-      const { code } = await run(['--yes']);
+      await write('.claude/settings.local.json', '{}\n');
+      for (const args of [['--yes'], []]) {
+        const { code, out } = await run(args, { confirm: async () => true });
+        expect(code).toBe(0);
+        expect(out).toContain('Claude Code hook: not added');
+        expect(out).toContain('--hook');
+        expect(out).not.toContain(SETTINGS);
+      }
+      await expect(read(SETTINGS)).rejects.toThrow();
+    });
+
+    it('is added with --hook, and is idempotent', async () => {
+      const { code } = await run(['--yes', '--hook']);
       expect(code).toBe(0);
       const settings = JSON.parse(await read(SETTINGS));
       expect(settings).toEqual({ hooks: { Stop: [{ hooks: [hookHandler(BRAND.version)] }] } });
       const before = await snapshotTree();
+      expect((await run(['--yes', '--hook'])).out).toContain('Nothing to change.');
+      // Without --hook a later run leaves the existing hook as it is.
       expect((await run(['--yes'])).out).toContain('Nothing to change.');
       expect(await snapshotTree()).toEqual(before);
-    });
-
-    it('--no-claude-hook skips it and --claude-hook adds it without CLAUDE.md', async () => {
-      await write('CLAUDE.md', '# Mine\n');
-      await run(['--yes', '--no-claude-hook']);
-      await expect(read(SETTINGS)).rejects.toThrow();
-      await fs.rm(p('CLAUDE.md'));
-      await run(['--yes', '--claude-hook', '--agent', 'codex']);
-      expect(await read(SETTINGS)).toContain(HOOK_ID);
     });
 
     it.each([
@@ -210,19 +215,19 @@ describe('orvian init', () => {
         },
       };
       await write(SETTINGS, `${JSON.stringify(mine, null, indent as number)}\n`);
-      expect((await run(['--yes', '--claude-hook'])).code).toBe(0);
+      expect((await run(['--yes', '--hook'])).code).toBe(0);
       const text = await read(SETTINGS);
       const expected = structuredClone(mine) as typeof mine & { hooks: { Stop: unknown[] } };
       expected.hooks.Stop.push({ hooks: [hookHandler(BRAND.version)] });
       expect(text).toBe(`${JSON.stringify(expected, null, indent as number)}\n`);
-      await run(['--yes', '--claude-hook']);
+      await run(['--yes', '--hook']);
       expect(await read(SETTINGS)).toBe(text);
     });
 
     it('replaces an older Orvian hook in place', async () => {
       const old = { ...hookHandler('0.1.1'), command: hookCommand('0.0.9') };
       await write(SETTINGS, `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo a' }, old] }] } }, null, 2)}\n`);
-      const { out } = await run(['--yes', '--claude-hook']);
+      const { out } = await run(['--yes', '--hook']);
       expect(out).toContain("replace Orvian's hook");
       expect(JSON.parse(await read(SETTINGS))).toEqual({
         hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo a' }, hookHandler(BRAND.version)] }] },
@@ -235,7 +240,7 @@ describe('orvian init', () => {
       ['an unexpected Stop value', '{\n  "hooks": {\n    "Stop": {}\n  }\n}\n'],
     ])('leaves settings that are %s alone and prints the hook to add by hand', async (_label, text) => {
       await write(SETTINGS, text);
-      const { code, out } = await run(['--yes', '--claude-hook']);
+      const { code, out } = await run(['--yes', '--hook']);
       expect(code).toBe(0);
       expect(out).toMatch(/\.claude\/settings\.json \(Claude Code hook\): .*not changed\. Add this to "hooks"\."Stop"/);
       expect(await read(SETTINGS)).toBe(text);
@@ -246,7 +251,7 @@ describe('orvian init', () => {
       await fs.writeFile(outside, '{}\n');
       await fs.mkdir(p('.claude'));
       await fs.symlink(outside, p(SETTINGS));
-      const { code, err } = await run(['--yes']);
+      const { code, err } = await run(['--yes', '--hook']);
       expect(code).toBe(2);
       expect(err).toMatch(/symbolic link/);
       expect(await fs.readFile(outside, 'utf8')).toBe('{}\n');
@@ -256,9 +261,10 @@ describe('orvian init', () => {
 
   it.each([
     [['github', '--agent', 'claude'], /Unknown option --agent for "orvian init github"/],
-    [['agents', '--claude-hook'], /Unknown option --claude-hook for "orvian init agents"/],
+    [['agents', '--hook'], /Unknown option --hook for "orvian init agents"/],
+    [['github', '--hook'], /Unknown option --hook for "orvian init github"/],
     [['--dry-run=no'], /--dry-run takes no value/],
-    [['--claude-hook', '--no-claude-hook'], /cannot be used together/],
+    [['--hook=yes'], /--hook takes no value/],
   ])('rejects bad usage %j', async (args, message) => {
     const { code, err } = await run(args);
     expect(code).toBe(2);
@@ -324,5 +330,72 @@ describe('Claude Code hook command', () => {
     await fs.writeFile(p('package-lock.json'), `${LOCKFILE}\n`);
     expect(runHook(bin, '{"hook_event_name":"Stop","stop_hook_active": true}').status).toBe(0);
     expect(await called(bin)).toBeNull();
+  });
+});
+
+// An existing project that already uses Claude Code and GitHub Actions, committed to git, so
+// the result can be checked as `git diff` against what the user had.
+describe('orvian init --yes on an existing Claude Code project', () => {
+  const hasGit = spawnSync('git', ['--version']).status === 0;
+  const fixture = path.join(__dirname, 'fixtures/existing-claude-project');
+  const FILES = ['package.json', 'package-lock.json', 'CLAUDE.md', '.claude/settings.json', '.github/workflows/ci.yml'];
+
+  async function setup() {
+    await fs.rm(p('.git'), { recursive: true });
+    for (const f of FILES) await write(f, await fs.readFile(path.join(fixture, f), 'utf8'));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+    git('init', '-q');
+    git('add', '-A');
+    git('-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'existing project');
+    return git;
+  }
+  const original = (f: string) => fs.readFile(path.join(fixture, f), 'utf8');
+
+  it.skipIf(!hasGit)('adds the workflow and the CLAUDE.md section, touches nothing else, and is idempotent', async () => {
+    const git = await setup();
+    const first = await run(['--yes']);
+    expect(first.code).toBe(0);
+    expect(first.out).toContain('Found: package-lock.json, git repository, .github/, CLAUDE.md');
+    expect(first.out).toContain('Claude Code hook: not added');
+
+    // Exactly two changes: CLAUDE.md gains Orvian's section, and a new workflow.
+    expect(git('status', '--porcelain', '--untracked-files=all').split('\n').filter(Boolean).sort()).toEqual([
+      ' M CLAUDE.md',
+      '?? .github/workflows/orvian.yml',
+    ]);
+    // CLAUDE.md: only added lines, after the user's text, which is unchanged.
+    const claudeDiff = git('diff', '--unified=0', '--', 'CLAUDE.md');
+    expect(claudeDiff.split('\n').filter((l) => l.startsWith('-') && !l.startsWith('---'))).toEqual([]);
+    expect(await read('CLAUDE.md')).toBe(`${await original('CLAUDE.md')}\n${BLOCK_START}\n${AGENT_INSTRUCTIONS}${BLOCK_END}\n`);
+    // The existing workflow and Claude Code settings are byte for byte as they were.
+    expect(await read('.github/workflows/ci.yml')).toBe(await original('.github/workflows/ci.yml'));
+    expect(await read('.claude/settings.json')).toBe(await original('.claude/settings.json'));
+    await expect(read('AGENTS.md')).rejects.toThrow();
+
+    const afterFirst = await snapshotTree();
+    const second = await run(['--yes']);
+    expect(second.code).toBe(0);
+    expect(second.out).toContain('Nothing to change. Nothing written.');
+    expect(await snapshotTree()).toEqual(afterFirst);
+  });
+
+  it.skipIf(!hasGit)('with --hook, appends one Stop hook and keeps permissions and the other hooks', async () => {
+    const git = await setup();
+    expect((await run(['--yes', '--hook'])).code).toBe(0);
+    const settings = JSON.parse(await read('.claude/settings.json'));
+    const before = JSON.parse(await original('.claude/settings.json'));
+    expect(settings.permissions).toEqual(before.permissions);
+    expect(settings.hooks.PostToolUse).toEqual(before.hooks.PostToolUse);
+    expect(settings.hooks.Stop).toEqual([...before.hooks.Stop, { hooks: [hookHandler(BRAND.version)] }]);
+    // git sees only added lines.
+    const removed = git('diff', '--unified=0', '--', '.claude/settings.json')
+      .split('\n')
+      .filter((l) => l.startsWith('-') && !l.startsWith('---'));
+    expect(removed).toEqual([]);
+
+    const afterFirst = await snapshotTree();
+    expect((await run(['--yes', '--hook'])).out).toContain('Nothing to change. Nothing written.');
+    expect((await run(['--yes'])).out).toContain('Nothing to change. Nothing written.');
+    expect(await snapshotTree()).toEqual(afterFirst);
   });
 });
