@@ -1,11 +1,10 @@
 import { RequestCache, sharedRequestCache } from './cache';
+import { checkBasis, isNpmMetadataCheckable } from './coverage';
 import { fetchJsonWithRetry, HttpError, runWithConcurrency } from './http';
 import {
   encodeNpmPackageForRegistry,
   extractInstallScripts,
   extractLicenseString,
-  isValidNpmPackageName,
-  isValidPackageVersion,
   matchesExcludedNamespace,
   sanitizeExternalUrl,
 } from './security';
@@ -44,6 +43,8 @@ export interface FetchNpmMetadataOptions {
   cache?: RequestCache;
   fetchImpl?: typeof fetch;
   excludeNamespaces?: readonly string[];
+  /** Also fetch entries with no recorded source (--assume-public-unresolved) */
+  assumePublicUnresolved?: boolean;
   now?: () => string;
   onProgress?: (completed: number, total: number, batch: PackageMetadata[]) => void;
 }
@@ -97,6 +98,9 @@ function skipReasonFor(dep: DependencyRecord, excludedByNamespace: boolean): str
   if (dep.sourceType === 'git') {
     return 'Git dependency (not queried against public npm registry).';
   }
+  if (checkBasis(dep) === 'bundled') {
+    return 'Bundled inside a public npm registry package: checked against OSV by name and version, but registry metadata describes a separate download, so it is not used.';
+  }
   if (dep.sourceType === 'unknown' && !dep.resolvedUrl) {
     return NO_RESOLVED_URL_REASON;
   }
@@ -112,6 +116,7 @@ export async function fetchNpmPackageMetadata(
     cache = sharedRequestCache,
     fetchImpl,
     excludeNamespaces,
+    assumePublicUnresolved,
     now = () => new Date().toISOString(),
     onProgress,
   } = options;
@@ -124,9 +129,7 @@ export async function fetchNpmPackageMetadata(
     const excludedByNamespace = matchesExcludedNamespace(dep.name, excludeNamespaces);
     if (
       excludedByNamespace ||
-      dep.sourceType !== 'registry' ||
-      !isValidNpmPackageName(dep.name) ||
-      !isValidPackageVersion(dep.resolvedVersion)
+      !isNpmMetadataCheckable(dep, excludeNamespaces, { assumePublicUnresolved })
     ) {
       const meta: PackageMetadata = {
         key: dep.key,

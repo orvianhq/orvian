@@ -1,5 +1,6 @@
 import { BRAND } from './brand';
-import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import { ASSUMED_PUBLIC_NOTE, coverageLine, describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import { advisoryCountText } from './exporter';
 import { SEVERITY_RANK } from './cvss';
 import { sanitizeText } from './security';
 import { dependencyScope } from './stats';
@@ -106,8 +107,10 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
     lines.push(`Workspaces:   ${stats.localPackages} workspace or local packages (project code, not counted above)`);
   }
   lines.push(
-    `Advisories:   ${stats.totalVulnerabilities} total (critical: ${stats.severityCounts.critical}, high: ${stats.severityCounts.high}, medium: ${stats.severityCounts.medium}, low: ${stats.severityCounts.low})`,
+    `Advisories:   ${advisoryCountText(stats)}`,
   );
+  lines.push(coverageLine(snapshot).replace('Coverage: ', 'Coverage:     '));
+  if (snapshot.coverage?.assumedPublic) lines.push(`Assumed:      ${ASSUMED_PUBLIC_NOTE}`);
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) {
     lines.push(notChecked.replace(NOT_CHECKED_PREFIX, `${NOT_CHECKED_PREFIX} `));
@@ -126,7 +129,10 @@ export function formatScanTable(snapshot: ScanSnapshot, prodOnly: boolean): stri
   }
 
   const otherWarnings = snapshot.warnings.filter(
-    (w) => !lockfileIssues.some((i) => i.message === w) && !w.startsWith(NOT_CHECKED_PREFIX),
+    (w) =>
+      !lockfileIssues.some((i) => i.message === w) &&
+      !w.startsWith(NOT_CHECKED_PREFIX) &&
+      w !== ASSUMED_PUBLIC_NOTE,
   );
   if (otherWarnings.length > 0) {
     lines.push('');
@@ -185,7 +191,7 @@ export function formatDiffTable(diff: SnapshotDiff): string {
   lines.push(`Baseline: ${diff.previousScanCreatedAt}`);
   lines.push(`Current:  ${diff.currentScanCreatedAt}`);
   lines.push(
-    `Summary:  +${diff.summary.addedDependencies} added, -${diff.summary.removedDependencies} removed, ${diff.summary.versionChanges} updated, +${diff.summary.newAdvisories} new advisories, -${diff.summary.resolvedAdvisories} resolved advisories, ${diff.summary.metadataChanges} metadata changes, ${diff.summary.sourceChanges ?? 0} source or integrity changes`,
+    `Summary:  +${diff.summary.addedDependencies} added, -${diff.summary.removedDependencies} removed, ${diff.summary.versionChanges} updated, +${diff.summary.newAdvisories} new advisories, -${diff.summary.resolvedAdvisories} resolved advisories, ${diff.summary.advisoriesNoLongerChecked ?? 0} advisories no longer checked, ${diff.summary.metadataChanges} metadata changes, ${diff.summary.sourceChanges ?? 0} source or integrity changes`,
   );
 
   if (diff.unavailableMetadataComparisons > 0) {
@@ -196,6 +202,10 @@ export function formatDiffTable(diff: SnapshotDiff): string {
 
   const sections: Array<{ title: string; items: typeof diff.advisoryChanges }> = [
     { title: 'Confirmed Security Advisory Changes', items: diff.advisoryChanges },
+    {
+      title: 'Advisories No Longer Checked (not known to be fixed)',
+      items: diff.advisoriesNoLongerChecked ?? [],
+    },
     { title: 'Dependency Tree Changes', items: diff.dependencyChanges },
     { title: 'Informational Metadata Changes', items: diff.metadataChanges },
   ];

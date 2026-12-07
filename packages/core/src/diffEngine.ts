@@ -5,7 +5,9 @@ import {
   isRedactedResolvedValue,
   REDACTED_LABEL,
 } from './security';
+import { isOsvCheckable, uncheckedReason, UNCHECKED_REASON_LABELS } from './coverage';
 import { groupEntriesByName, rawResolvedOf, snapshotEntries } from './lockfileEntries';
+import { matchesExcludedNamespace } from './security';
 import {
   INSTALL_LIFECYCLE_SCRIPTS,
   type DependencyRecord,
@@ -46,6 +48,9 @@ function selectRepresentativeMetadata(
   const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1]!;
   return { dep: preferred, meta: metadataByKey[preferred.key] };
 }
+
+/** Shown as the current value when a lockfile entry's integrity was removed. */
+export const INTEGRITY_REMOVED_LABEL = '(removed)';
 
 function formatScripts(scripts: PackageMetadata['installScripts']): string {
   const entries = INSTALL_LIFECYCLE_SCRIPTS.filter((k) => Boolean(scripts[k])).map(
@@ -165,8 +170,56 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+/**
+ * Why the current scan could not have matched an advisory on this package name, or
+ * undefined if every current copy was looked up. A baseline advisory that disappears for
+ * one of these reasons is not known to be fixed: the lookup that would find it was not made.
+ */
+function notLookedUpReason(name: string, current: ScanSnapshot, currDeps: readonly DependencyRecord[]): string | undefined {
+  if (current.vulnerabilityQueryStatus === 'partial') {
+    return 'the OSV lookup in the current scan was incomplete';
+  }
+  if (current.vulnerabilityQueryStatus === 'skipped') {
+    return 'the current scan made no OSV lookups (local-only mode)';
+  }
+  if (current.vulnerabilityQueryStatus !== 'ok') {
+    return 'the OSV lookup in the current scan failed';
+  }
+  const options = { assumePublicUnresolved: current.assumePublicUnresolved === true };
+  for (const dep of currDeps) {
+    if (isOsvCheckable(dep, current.excludedNamespaces, options)) continue;
+    const label = `${dep.name}@${dep.resolvedVersion}`;
+    if (matchesExcludedNamespace(name, current.excludedNamespaces)) return `${label} is excluded by scope`;
+    if (dep.sourceType === 'local') return `${label} is now a workspace or local package`;
+    const reason = uncheckedReason(dep, options);
+    return `${label} is not checked (${reason ? UNCHECKED_REASON_LABELS[reason] : 'not a valid npm name and version'})`;
+  }
+  return undefined;
+}
+
+function noLongerChecked(
+  vuln: ScanSnapshot['vulnerabilities'][number],
+  currVersions: string,
+  reason: string,
+  observedAt: string,
+): DiffChange {
+  return {
+    id: `adv-unchecked:${vuln.packageName}::${vuln.id}:${vuln.packageVersion}`,
+    kind: 'advisory_unchecked',
+    classification: 'advisory',
+    packageName: vuln.packageName,
+    relevantVersion: currVersions,
+    previousValue: `${vuln.id} on ${vuln.packageVersion}`,
+    currentValue: 'No longer checked',
+    observedAt,
+    source: 'OSV',
+    explanation: `Advisory ${vuln.id} (${vuln.severity.toUpperCase()}) matched ${vuln.packageName}@${vuln.packageVersion} in the baseline, but the current scan could not look it up: ${reason}. It is not known to be fixed.`,
+  };
+}
+
 export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot): SnapshotDiff {
   const advisoryChanges: DiffChange[] = [];
+  const advisoriesNoLongerChecked: DiffChange[] = [];
   const dependencyChanges: DiffChange[] = [];
   const metadataChanges: DiffChange[] = [];
 
@@ -333,7 +386,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
         packageName: name,
         relevantVersion: currDep.version,
         previousValue: prevDep.integrity.slice(0, 80),
-        currentValue: currDep.integrity?.slice(0, 80) || 'None',
+        currentValue: currDep.integrity?.slice(0, 80) || INTEGRITY_REMOVED_LABEL,
         observedAt,
         source: 'lockfile',
         explanation:
@@ -463,6 +516,19 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
   const currOsvUsable =
     current.vulnerabilityQueryStatus === 'ok' || current.vulnerabilityQueryStatus === 'partial';
 
+  if (prevOsvUsable && !currOsvUsable) {
+    // Nothing was looked up: no baseline advisory can be called resolved.
+    const seen = new Set<string>();
+    for (const vuln of previous.vulnerabilities) {
+      const currDeps = currByName.get(vuln.packageName);
+      const key = `${vuln.packageName}::${vuln.id}`;
+      if (!currDeps || seen.has(key)) continue;
+      seen.add(key);
+      const reason = notLookedUpReason(vuln.packageName, current, currDeps)!;
+      advisoriesNoLongerChecked.push(noLongerChecked(vuln, formatVersions(currDeps), reason, observedAt));
+    }
+  }
+
   if (prevOsvUsable && currOsvUsable) {
     const prevVulns = new Map<string, (typeof previous.vulnerabilities)[number]>();
     for (const v of previous.vulnerabilities) {
@@ -500,6 +566,12 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
       if (!currVulns.has(key)) {
         const currStillHasPackage = currByName.get(vuln.packageName);
         const currVersions = currStillHasPackage ? formatVersions(currStillHasPackage) : 'Removed';
+        const notLookedUp =
+          currStillHasPackage && notLookedUpReason(vuln.packageName, current, currStillHasPackage);
+        if (notLookedUp) {
+          advisoriesNoLongerChecked.push(noLongerChecked(vuln, currVersions, notLookedUp, observedAt));
+          continue;
+        }
         advisoryChanges.push({
           id: `adv-rem:${key}:${vuln.packageVersion}`,
           kind: 'advisory_resolved',
@@ -521,6 +593,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
   }
 
   advisoryChanges.sort((a, b) => a.id.localeCompare(b.id));
+  advisoriesNoLongerChecked.sort((a, b) => a.id.localeCompare(b.id));
   dependencyChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
   metadataChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
 
@@ -530,6 +603,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     currentScanId: current.id,
     currentScanCreatedAt: current.createdAt,
     advisoryChanges,
+    advisoriesNoLongerChecked,
     dependencyChanges,
     metadataChanges,
     unavailableMetadataComparisons,
@@ -541,6 +615,7 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
       versionChanges,
       newAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_added').length,
       resolvedAdvisories: advisoryChanges.filter((c) => c.kind === 'advisory_resolved').length,
+      advisoriesNoLongerChecked: advisoriesNoLongerChecked.length,
       metadataChanges: metadataChanges.length,
       sourceChanges,
     },

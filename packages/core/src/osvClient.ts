@@ -5,14 +5,10 @@ import {
   SEVERITY_RANK,
   severityFromCvssScore,
 } from './cvss';
+import { isOsvCheckable } from './coverage';
 import { fetchJsonWithRetry, runWithConcurrency } from './http';
 import { compareSemver, parseSemver, type ParsedSemver } from './semver';
-import {
-  isValidNpmPackageName,
-  isValidPackageVersion,
-  matchesExcludedNamespace,
-  sanitizeExternalUrl,
-} from './security';
+import { sanitizeExternalUrl } from './security';
 import type { DependencyRecord, SeverityLevel, VulnerabilityFinding, VulnerabilityReference } from './types';
 
 const OSV_ALLOWED_ORIGINS = new Set(['https://api.osv.dev']);
@@ -68,6 +64,8 @@ export interface QueryOsvOptions {
   cache?: RequestCache;
   fetchImpl?: typeof fetch;
   excludeNamespaces?: readonly string[];
+  /** Also check entries with no recorded source (--assume-public-unresolved) */
+  assumePublicUnresolved?: boolean;
   now?: () => string;
 }
 
@@ -202,15 +200,12 @@ export async function queryOsvVulnerabilities(
     cache = sharedRequestCache,
     fetchImpl,
     excludeNamespaces,
+    assumePublicUnresolved,
     now = () => new Date().toISOString(),
   } = options;
 
-  const queryable = dependencies.filter(
-    (d) =>
-      d.sourceType === 'registry' &&
-      !matchesExcludedNamespace(d.name, excludeNamespaces) &&
-      isValidNpmPackageName(d.name) &&
-      isValidPackageVersion(d.resolvedVersion),
+  const queryable = dependencies.filter((d) =>
+    isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved }),
   );
 
   if (queryable.length === 0) {

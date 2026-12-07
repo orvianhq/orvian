@@ -1,5 +1,6 @@
-import { matchesExcludedNamespace } from './security';
+import { isValidNpmPackageName, isValidPackageVersion, matchesExcludedNamespace } from './security';
 import type {
+  CheckBasis,
   CoverageSummary,
   DependencyRecord,
   IncompleteReason,
@@ -8,19 +9,68 @@ import type {
 } from './types';
 
 export const UNCHECKED_REASON_LABELS: Record<UncheckedReason, string> = {
-  'private-registry': 'private registry or mirror',
+  'private-registry': 'private registry, mirror or other host',
   git: 'git',
   file: 'file or tarball path',
-  'no-resolved-url': 'no resolved URL',
+  'no-resolved-url': 'no resolved URL, registry not recorded',
+  alias: 'npm alias without resolved URL',
+  bundled: 'bundled, origin not proven',
   'unrecognized-source': 'unrecognised source',
 };
 
+export interface CheckOptions {
+  /** --assume-public-unresolved: check entries with no recorded source as public registry packages */
+  assumePublicUnresolved?: boolean;
+}
+
+/**
+ * Why a dependency's name and version may be looked up in OSV, or undefined if it may not.
+ * Only a provable public npm origin qualifies on its own: a public registry tarball, or a
+ * copy bundled inside one. An entry with no recorded source is checked only when the user
+ * opts in, and is then labelled assumed-public. A copy bundled inside a package from a
+ * private registry, git, a file or another host is never checked: its name may be private.
+ */
+export function checkBasis(dep: DependencyRecord, options: CheckOptions = {}): CheckBasis | undefined {
+  if (dep.sourceType === 'registry') return 'registry';
+  if (dep.sourceType !== 'unknown' || dep.resolvedUrl) return undefined;
+  const kind = dep.unresolvedKind ?? 'no-resolved';
+  if (kind === 'bundled-public') return 'bundled';
+  if (kind === 'bundled-nonpublic') return undefined;
+  return options.assumePublicUnresolved ? 'assumed-public' : undefined;
+}
+
+/** Whether OSV is asked about this dependency: a check basis, a valid name and version, not excluded. */
+export function isOsvCheckable(
+  dep: DependencyRecord,
+  excludedNamespaces: readonly string[] | undefined,
+  options: CheckOptions = {},
+): boolean {
+  return (
+    checkBasis(dep, options) !== undefined &&
+    !matchesExcludedNamespace(dep.name, excludedNamespaces) &&
+    isValidNpmPackageName(dep.name) &&
+    isValidPackageVersion(dep.resolvedVersion)
+  );
+}
+
+/**
+ * Whether npm registry metadata is fetched. Not for bundled copies: they come from inside
+ * another package's tarball, so the registry's record of that name@version (its integrity,
+ * install scripts, maintainers) describes a different download.
+ */
+export function isNpmMetadataCheckable(
+  dep: DependencyRecord,
+  excludedNamespaces: readonly string[] | undefined,
+  options: CheckOptions = {},
+): boolean {
+  const basis = checkBasis(dep, options);
+  return (basis === 'registry' || basis === 'assumed-public') && isOsvCheckable(dep, excludedNamespaces, options);
+}
+
 /** Why a dependency cannot be checked against OSV and npm, or undefined if it can be. */
-export function uncheckedReason(dep: DependencyRecord): UncheckedReason | undefined {
+export function uncheckedReason(dep: DependencyRecord, options: CheckOptions = {}): UncheckedReason | undefined {
+  if (dep.sourceType === 'local' || checkBasis(dep, options)) return undefined;
   switch (dep.sourceType) {
-    case 'registry':
-    case 'local':
-      return undefined;
     case 'private-registry':
       return 'private-registry';
     case 'git':
@@ -28,7 +78,17 @@ export function uncheckedReason(dep: DependencyRecord): UncheckedReason | undefi
     case 'file':
       return 'file';
     default:
-      return dep.resolvedUrl ? 'unrecognized-source' : 'no-resolved-url';
+      break;
+  }
+  if (dep.resolvedUrl) return 'unrecognized-source';
+  switch (dep.unresolvedKind) {
+    case 'alias':
+      return 'alias';
+    case 'bundled-unknown':
+    case 'bundled-nonpublic':
+      return 'bundled';
+    default:
+      return 'no-resolved-url';
   }
 }
 
@@ -39,9 +99,12 @@ export function uncheckedReason(dep: DependencyRecord): UncheckedReason | undefi
 export function computeCoverage(
   dependencies: readonly DependencyRecord[],
   excludedNamespaces: readonly string[] | undefined,
+  options: CheckOptions = {},
 ): CoverageSummary {
   const summary: CoverageSummary = {
     checked: 0,
+    checkedBundled: 0,
+    assumedPublic: 0,
     notChecked: 0,
     notCheckedByReason: {},
     excludedByScope: 0,
@@ -56,12 +119,20 @@ export function computeCoverage(
       summary.local++;
       continue;
     }
-    const reason = uncheckedReason(dep);
+    const basis = checkBasis(dep, options);
+    // A basis is not enough: OSV is only asked about valid npm names and versions.
+    const reason: UncheckedReason | undefined = basis
+      ? isOsvCheckable(dep, undefined, options)
+        ? undefined
+        : 'unrecognized-source'
+      : uncheckedReason(dep, options);
     if (reason) {
       summary.notChecked++;
       summary.notCheckedByReason[reason] = (summary.notCheckedByReason[reason] ?? 0) + 1;
     } else {
       summary.checked++;
+      if (basis === 'bundled') summary.checkedBundled!++;
+      if (basis === 'assumed-public') summary.assumedPublic!++;
     }
   }
   return summary;
@@ -69,11 +140,70 @@ export function computeCoverage(
 
 /** e.g. "3 packages (private registry or mirror: 1, git: 1, no resolved URL: 1)" */
 export function describeNotChecked(coverage: CoverageSummary): string {
-  const parts = (Object.keys(UNCHECKED_REASON_LABELS) as UncheckedReason[])
-    .filter((r) => (coverage.notCheckedByReason[r] ?? 0) > 0)
-    .map((r) => `${UNCHECKED_REASON_LABELS[r]}: ${coverage.notCheckedByReason[r]}`);
   const noun = coverage.notChecked === 1 ? 'package' : 'packages';
-  return `${coverage.notChecked} ${noun} (${parts.join(', ')})`;
+  return `${coverage.notChecked} ${noun} (${notCheckedReasons(coverage)})`;
+}
+
+/** e.g. "git: 1, no resolved URL, registry not recorded: 2" */
+function notCheckedReasons(coverage: CoverageSummary): string {
+  return (Object.keys(UNCHECKED_REASON_LABELS) as UncheckedReason[])
+    .filter((r) => (coverage.notCheckedByReason[r] ?? 0) > 0)
+    .map((r) => `${UNCHECKED_REASON_LABELS[r]}: ${coverage.notCheckedByReason[r]}`)
+    .join(', ');
+}
+
+/**
+ * One line for every output format: what was checked, why, and what was not. For example
+ * "Coverage: 462 of 993 third-party packages checked (122 bundled in public registry
+ * packages); 531 not checked (no resolved URL, registry not recorded: 531); 22 workspace or
+ * link entries (project code)".
+ */
+export function coverageLine(snapshot: Pick<ScanSnapshot, 'coverage' | 'localOnly'>): string {
+  const c = snapshot.coverage;
+  if (!c) {
+    return snapshot.localOnly
+      ? 'Coverage: local-only mode, no package was checked against OSV or npm'
+      : 'Coverage: not recorded';
+  }
+  const total = c.checked + c.notChecked;
+  const checkedParts: string[] = [];
+  if (c.checkedBundled) checkedParts.push(`${c.checkedBundled} bundled in public registry packages`);
+  if (c.assumedPublic) checkedParts.push(`${c.assumedPublic} assumed public (no resolved URL)`);
+  const parts = [
+    `${c.checked} of ${total} third-party ${total === 1 ? 'package' : 'packages'} checked${
+      checkedParts.length ? ` (${checkedParts.join('; ')})` : ''
+    }`,
+  ];
+  if (c.notChecked > 0) parts.push(`${c.notChecked} not checked (${notCheckedReasons(c)})`);
+  if (c.excludedByScope > 0) parts.push(`${c.excludedByScope} excluded by scope`);
+  if (c.local > 0) parts.push(`${c.local} workspace or link ${c.local === 1 ? 'entry' : 'entries'} (project code)`);
+  return `Coverage: ${parts.join('; ')}`;
+}
+
+export type DependencyCheckStatus =
+  | { checked: true; basis: CheckBasis }
+  | { checked: false; reason: UncheckedReason | 'excluded-by-scope' | 'workspace-or-link' | 'local-only' };
+
+/** Per-package answer to "was this looked up, and if not, why", as reported in JSON output. */
+export function dependencyCheckStatus(
+  dep: DependencyRecord,
+  snapshot: Pick<ScanSnapshot, 'localOnly' | 'excludedNamespaces' | 'assumePublicUnresolved'>,
+): DependencyCheckStatus {
+  if (dep.sourceType === 'local') return { checked: false, reason: 'workspace-or-link' };
+  if (snapshot.localOnly) return { checked: false, reason: 'local-only' };
+  if (matchesExcludedNamespace(dep.name, snapshot.excludedNamespaces)) {
+    return { checked: false, reason: 'excluded-by-scope' };
+  }
+  const options = { assumePublicUnresolved: snapshot.assumePublicUnresolved === true };
+  const basis = checkBasis(dep, options);
+  if (basis && isOsvCheckable(dep, undefined, options)) return { checked: true, basis };
+  return { checked: false, reason: basis ? 'unrecognized-source' : (uncheckedReason(dep, options) ?? 'unrecognized-source') };
+}
+
+/** Whether --assume-public-unresolved would check more packages in this scan. */
+export function hasUnresolvedNotChecked(coverage: CoverageSummary | undefined): boolean {
+  const r = coverage?.notCheckedByReason ?? {};
+  return (r['no-resolved-url'] ?? 0) + (r.alias ?? 0) + (r.bundled ?? 0) > 0;
 }
 
 export const NOT_CHECKED_PREFIX = 'Not checked:';
@@ -82,6 +212,14 @@ export const NOT_CHECKED_PREFIX = 'Not checked:';
 export const NOT_CHECKED_EXPLANATION =
   'Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities';
 
+
+/** Shown when entries with no recorded source were left unchecked. */
+export const ASSUME_PUBLIC_HINT =
+  'If every package without a resolved URL comes from registry.npmjs.org, --assume-public-unresolved checks them; results are labelled assumed public.';
+
+/** Shown on every result of a scan that assumed unresolved entries are public. */
+export const ASSUMED_PUBLIC_NOTE =
+  'Entries without a resolved URL were assumed to come from registry.npmjs.org (--assume-public-unresolved). Their names and versions were sent to OSV and npm, and their results are only as reliable as that assumption.';
 
 const INCOMPLETE_REASON_LABELS: Record<IncompleteReason, string> = {
   upstream: 'some lookups failed',
@@ -100,6 +238,8 @@ export function notCheckedLine(snapshot: ScanSnapshot): string | undefined {
   if (!coverage || coverage.notChecked === 0) return undefined;
   const guidance = snapshot.allowUncheckedSources
     ? '; accepted with --allow-unchecked-sources'
-    : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.`;
+    : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.${
+        hasUnresolvedNotChecked(coverage) && !snapshot.assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ''
+      }`;
   return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
 }

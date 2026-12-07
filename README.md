@@ -85,11 +85,13 @@ orvian compare baseline.json --lockfile ./package-lock.json \
 | `--fail-on-integrity-change`, `--no-fail-on-integrity-change` | on | `fail-on-integrity-change` |
 | `--fail-on-source-change`, `--no-fail-on-source-change` | on | `fail-on-source-change` |
 | `--fail-on-unverified-integrity` | off (warn only) | `fail-on-unverified-integrity` |
+| `--fail-on-unchecked-advisory`, `--no-fail-on-unchecked-advisory` | on | `fail-on-unchecked-advisory` |
 | `--allow-unchecked-sources` | off | `allow-unchecked-sources` |
+| `--assume-public-unresolved` | off | `assume-public-unresolved` |
 
 The switches also accept `=true` / `=false`. A check that is turned off still prints what it finds, as a warning.
 
-Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` threshold was exceeded, the lockfile does not match what npm would install (see below), or `orvian compare` found an enabled source or integrity problem, `2` invalid usage (including an invalid `--allowed-sources` value or conflicting switches), unreadable or unsupported lockfile, or incomplete upstream data without `--allow-partial`.
+Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` threshold was exceeded, the lockfile does not match what npm would install (see below), or `orvian compare` found an enabled source or integrity problem or a baseline advisory that is no longer checked, `2` invalid usage (including an invalid `--allowed-sources` value or conflicting switches), unreadable or unsupported lockfile, or incomplete upstream data without `--allow-partial`.
 
 See [`packages/cli/README.md`](packages/cli/README.md) for all options.
 
@@ -116,7 +118,7 @@ jobs:
           fail-on-new: high
 ```
 
-**`fetch-depth: 0` is required for pull request comparisons.** With the default shallow checkout the base branch is not available. If the base lockfile cannot be read, the action fails closed with exit code `2` instead of passing whenever a check needs it: `fail-on-new`, or the source and integrity checks below, which are on by default. With `fail-on-new: none`, `fail-on-integrity-change` and `fail-on-source-change` set to `'false'`, and `fail-on-unverified-integrity` left at `'false'`, it only warns. `compare-base: 'false'` skips the comparison and these checks. If the base branch exists but has no lockfile yet, every dependency counts as new.
+**`fetch-depth: 0` is required for pull request comparisons.** With the default shallow checkout the base branch is not available. If the base lockfile cannot be read, the action fails closed with exit code `2` instead of passing whenever a check needs it: `fail-on-new`, or the source and integrity checks below, which are on by default. With `fail-on-new: none`, `fail-on-integrity-change`, `fail-on-source-change` and `fail-on-unchecked-advisory` set to `'false'`, and `fail-on-unverified-integrity` left at `'false'`, it only warns. `compare-base: 'false'` skips the comparison and these checks. If the base branch exists but has no lockfile yet, every dependency counts as new.
 
 **Source and integrity changes fail pull requests by default.** When the base branch is compared, the action exits `1` if:
 
@@ -129,6 +131,8 @@ If you install through a registry mirror, add its host, for example `allowed-sou
 **A stronger hash algorithm that cannot be verified only warns, by default.** npm verifies a tarball against the strongest algorithm in `integrity` only. So when a package keeps its version and its integrity gains a stronger algorithm (`sha1-X` to `sha512-Y`, or to `sha1-X sha512-Y`), the new hash alone decides which content is accepted. Two lockfiles cannot show whether that is a genuine upgrade.
 - For packages resolved from `registry.npmjs.org` in a non-local scan, the new hash is compared with the registry's published `dist.integrity`, and a mismatch is a lockfile source finding (exit `1`).
 - Otherwise the action prints an `Unverified integrity hash` warning, and the job summary lists each package with the reason. This applies with `local-only`, to packages on a registry mirror or other non-public host in every mode, and when the registry publishes no hash of that algorithm. Set `fail-on-unverified-integrity: 'true'` to fail on it.
+
+**An advisory that can no longer be checked fails, by default.** If an advisory matched a package on the base branch and the pull request moves that package somewhere Orvian does not check (a registry mirror, git, a `file:` path, an entry with no `resolved` URL, an excluded scope), or the OSV lookup is incomplete or skipped, the advisory is reported as `advisory_unchecked` ("no longer checked"), never as resolved. The action exits `1`, also with `allow-unchecked-sources: 'true'` and with the mirror in `allowed-sources`: accepting unchecked packages must not hide an advisory that is already known. Set `fail-on-unchecked-advisory: 'false'` to only warn.
 
 These checks only run when the pull request is compared with its base branch. They say nothing about whether the content at an allowed host is safe.
 
@@ -147,9 +151,30 @@ If you change anything under `packages/core/src` or `action/src`, run `npm run b
 
 ## Coverage: packages that are not checked
 
-Only packages resolved from the public npm registry are checked against OSV and npm. Packages from registry mirrors or private registries (Artifactory, Nexus, Verdaccio, GitHub Packages), git, local tarballs, or entries with no `resolved` URL are **not checked**: their names are never sent, so their advisories are unknown.
+Orvian looks a package up only when its lockfile entry proves it comes from the public npm registry:
 
-Every report lists them as `Not checked`, by reason. If any exist, the scan status is `partial` and the CLI and Action exit `2`. To accept this explicitly, pass `--allow-unchecked-sources` (Action input `allow-unchecked-sources: true`); the packages are still listed as not checked. `--allow-partial` only covers upstream API failures. Packages excluded with `--exclude-scope` are an explicit choice and do not count as a gap.
+- **Resolved from `registry.npmjs.org`:** checked against OSV and npm.
+- **Bundled inside such a package** (`inBundle`, with no `resolved` URL of its own): checked against OSV by name and version, because its name and version are part of a public tarball. npm registry metadata is not used for it, since it describes a separate download.
+
+Everything else is **not checked**: its name is never sent, so its advisories are unknown. Each is counted under one reason:
+
+| Reason | Example |
+| --- | --- |
+| private registry, mirror or other host | Artifactory, Nexus, Verdaccio, GitHub Packages, a tarball URL on another host |
+| git | `git+ssh://…` |
+| file or tarball path | `file:../pkg` |
+| no resolved URL, registry not recorded | npm's `omit-lockfile-registry-resolved`, or entries npm wrote without a source |
+| npm alias without resolved URL | `"my-alias": "npm:real@1.0.0"` with no `resolved` |
+| bundled, origin not proven | bundled by the project itself, or inside a package that is not from the public registry |
+| unrecognised source | a `registry.npmjs.org` URL that is not a tarball path |
+
+Workspace folders and links are project code and are counted separately, not as a gap.
+
+**`--assume-public-unresolved`** (Action input `assume-public-unresolved: true`) checks entries that record no source at all (no resolved URL, aliases without one, and packages bundled by the project) as if they came from `registry.npmjs.org`. Their names and versions are then sent to OSV and npm, and every report labels them `assumed public`. Use it only if you know all such packages are public. It never applies to packages bundled inside a private, git or file package.
+
+Every report (table, JSON, Markdown, SARIF and the Action job summary) has a `Coverage:` line: how many third-party packages were checked, how many of those are bundled or assumed public, and how many were not checked, by reason. JSON also gives each dependency a `check` field (`{ "checked": true, "basis": "registry" | "bundled" | "assumed-public" }` or `{ "checked": false, "reason": … }`).
+
+Every report lists packages that are not checked as `Not checked`, by reason. If any exist, the scan status is `partial` and the CLI and Action exit `2`. To accept this explicitly, pass `--allow-unchecked-sources` (Action input `allow-unchecked-sources: true`); the packages are still listed as not checked. `--allow-partial` only covers upstream API failures. Packages excluded with `--exclude-scope` are an explicit choice and do not count as a gap.
 
 ## Lockfile source checks
 

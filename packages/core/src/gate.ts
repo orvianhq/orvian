@@ -84,6 +84,11 @@ export interface SourceGateOptions {
   failOnUnverifiedIntegrity?: boolean;
   /** Accept source comparisons that cannot be made (default: exit 2) */
   allowUncheckedSources?: boolean;
+  /**
+   * Fail when a baseline advisory could not be looked up again (default: on). Not waived by
+   * allowUncheckedSources: accepting unchecked packages must not hide a known advisory.
+   */
+  failOnUncheckedAdvisory?: boolean;
 }
 
 /** How the caller names its settings and baseline, so messages match its own interface. */
@@ -102,6 +107,8 @@ export interface SourceGateWording {
   unverifiedOff?: string;
   /** Sentence telling the user how to accept source comparisons that cannot be made */
   uncheckedOff?: string;
+  /** Sentence telling the user how to only warn about advisories that are no longer checked */
+  uncheckedAdvisoryOff?: string;
 }
 
 export interface SourceGateMessage {
@@ -165,6 +172,21 @@ export function runSourceGate(
         `Unverified integrity hash, compared with ${wording.baseline}: ${listChanges(
           unverified.map((u) => `${u.packageName}@${u.version} (new ${u.algorithm} hash; ${u.reason})`),
         )}. The package keeps its version, but its integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted.${hint ? ` ${hint}` : ''}`,
+      ),
+    });
+  }
+  const noLongerChecked = diff.advisoriesNoLongerChecked ?? [];
+  if (noLongerChecked.length > 0) {
+    const failOn = options.failOnUncheckedAdvisory !== false;
+    failed ||= failOn;
+    messages.push({
+      level: failOn ? 'error' : 'warning',
+      text: sanitizeText(
+        `Advisories no longer checked, compared with ${wording.baseline}: ${listChanges(
+          noLongerChecked.map((c) => `${c.previousValue} (${c.packageName} now ${c.relevantVersion})`),
+        )}. The current scan could not look these packages up (see the report for why), so these advisories are not known to be fixed. Confirm each package is safe before merging.${
+          failOn && wording.uncheckedAdvisoryOff ? ` ${wording.uncheckedAdvisoryOff}` : ''
+        }`,
       ),
     });
   }

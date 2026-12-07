@@ -100,10 +100,24 @@ export function computeScanStats(
     unknown: 0,
   };
 
+  // One advisory can match several package versions (lodash@4.17.20 and lodash@4.17.19):
+  // each match is a finding, but it is still one advisory.
+  const uniqueAdvisorySeverityCounts: Record<SeverityLevel, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    unknown: 0,
+  };
+  const advisoryIds = new Set<string>();
   const vulnerableKeys = new Set<string>();
   for (const vuln of vulnerabilities) {
     severityCounts[vuln.severity]++;
     vulnerableKeys.add(vuln.packageKey);
+    if (!advisoryIds.has(vuln.id)) {
+      advisoryIds.add(vuln.id);
+      uniqueAdvisorySeverityCounts[vuln.severity]++;
+    }
   }
 
   return {
@@ -119,8 +133,10 @@ export function computeScanStats(
     nonRegistryDependencies,
     duplicateVersionPackages: duplicateNames.size,
     totalVulnerabilities: vulnerabilities.length,
+    uniqueAdvisories: advisoryIds.size,
     vulnerablePackages: vulnerableKeys.size,
     severityCounts,
+    uniqueAdvisorySeverityCounts,
     deprecatedCount,
     installScriptCount,
     metadataChecked,

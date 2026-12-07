@@ -1,5 +1,13 @@
 import { BRAND } from './brand';
-import { describeStatus, NOT_CHECKED_PREFIX, notCheckedLine } from './coverage';
+import {
+  ASSUMED_PUBLIC_NOTE,
+  coverageLine,
+  dependencyCheckStatus,
+  describeStatus,
+  NOT_CHECKED_PREFIX,
+  notCheckedLine,
+  type DependencyCheckStatus,
+} from './coverage';
 import { sanitizeText } from './security';
 import { dependencyScope } from './stats';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
@@ -25,6 +33,9 @@ export interface ExportedJsonReport {
     withdrawnAdvisoriesFiltered: number;
     lockfileIssues: NonNullable<ScanSnapshot['lockfileIssues']>;
     coverage?: ScanSnapshot['coverage'];
+    /** Human-readable coverage line, the same as in the table and Markdown output */
+    coverageSummary: string;
+    assumePublicUnresolved?: boolean;
     incompleteReasons?: ScanSnapshot['incompleteReasons'];
     allowUncheckedSources?: boolean;
     warnings: string[];
@@ -37,6 +48,10 @@ export interface ExportedJsonReport {
     direct: boolean;
     dev: boolean;
     sourceType: string;
+    /** Why no source is recorded, when none is */
+    unresolvedKind?: DependencyRecord['unresolvedKind'];
+    /** Whether OSV was asked about this package, and on what basis or why not */
+    check: DependencyCheckStatus;
     aliasNames: string[];
     paths: string[];
     introducedBy: string[][];
@@ -74,6 +89,8 @@ export function exportSnapshotToJson(
       withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
       lockfileIssues: snapshot.lockfileIssues ?? [],
       coverage: snapshot.coverage,
+      coverageSummary: coverageLine(snapshot),
+      assumePublicUnresolved: snapshot.assumePublicUnresolved,
       incompleteReasons: snapshot.incompleteReasons,
       allowUncheckedSources: snapshot.allowUncheckedSources,
       warnings: snapshot.warnings,
@@ -86,6 +103,8 @@ export function exportSnapshotToJson(
       direct: dep.direct,
       dev: dep.dev,
       sourceType: dep.sourceType,
+      ...(dep.unresolvedKind ? { unresolvedKind: dep.unresolvedKind } : {}),
+      check: dependencyCheckStatus(dep, snapshot),
       aliasNames: dep.aliasNames,
       paths: dep.paths,
       introducedBy: dep.introducedBy,
@@ -151,8 +170,10 @@ export function exportSnapshotToMarkdown(
   lines.push(
     `- Status: ${describeStatus(snapshot)}`,
   );
+  lines.push(`- ${coverageLine(snapshot)}`);
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) lines.push(`- ${notChecked}`);
+  if (snapshot.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);
   lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
   lines.push('');
   lines.push(`> ${REPORT_DISCLAIMER}`);
@@ -185,7 +206,7 @@ export function exportSnapshotToMarkdown(
     lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
   }
   lines.push(
-    `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`,
+    `- Known vulnerabilities: ${advisoryCountText(stats)}`,
   );
   lines.push(`- Deprecated packages: ${stats.deprecatedCount}`);
   lines.push(`- Packages with install scripts: ${stats.installScriptCount}`);
@@ -194,7 +215,9 @@ export function exportSnapshotToMarkdown(
   );
   lines.push('');
 
-  const mdWarnings = snapshot.warnings.filter((w) => !w.startsWith(NOT_CHECKED_PREFIX));
+  const mdWarnings = snapshot.warnings.filter(
+    (w) => !w.startsWith(NOT_CHECKED_PREFIX) && w !== ASSUMED_PUBLIC_NOTE,
+  );
   if (mdWarnings.length > 0) {
     lines.push('## Warnings');
     lines.push('');
@@ -268,12 +291,13 @@ export function exportSnapshotToMarkdown(
     lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
     lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
     lines.push(
-      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`,
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Advisories no longer checked: ${diff.summary.advisoriesNoLongerChecked ?? 0}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`,
     );
     lines.push('');
 
     const allChanges = [
       ...diff.advisoryChanges,
+      ...(diff.advisoriesNoLongerChecked ?? []),
       ...diff.dependencyChanges,
       ...diff.metadataChanges,
     ];
@@ -318,6 +342,17 @@ export function exportSnapshotToMarkdown(
   }
 
   return lines.join('\n');
+}
+
+/** e.g. "58 advisories, matched 60 times across package versions (critical: 1, ...)" */
+export function advisoryCountText(stats: ScanSnapshot['stats']): string {
+  const unique = stats.uniqueAdvisories ?? stats.totalVulnerabilities;
+  const counts = stats.uniqueAdvisorySeverityCounts ?? stats.severityCounts;
+  const matches =
+    unique !== stats.totalVulnerabilities
+      ? `, matched ${stats.totalVulnerabilities} times across package versions`
+      : '';
+  return `${unique} ${unique === 1 ? 'advisory' : 'advisories'}${matches} (critical: ${counts.critical}, high: ${counts.high}, medium: ${counts.medium}, low: ${counts.low})`;
 }
 
 function sarifLevel(severity: SeverityLevel): 'error' | 'warning' | 'note' {
@@ -416,6 +451,22 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
           },
         },
         results,
+        // Which packages were looked up: an empty result list is only as complete as this.
+        invocations: [
+          {
+            executionSuccessful: true,
+            toolExecutionNotifications: [
+              { level: 'note', message: { text: coverageLine(snapshot) } },
+              ...(notCheckedLine(snapshot)
+                ? [{ level: 'warning', message: { text: notCheckedLine(snapshot)! } }]
+                : []),
+              ...(snapshot.coverage?.assumedPublic
+                ? [{ level: 'warning', message: { text: ASSUMED_PUBLIC_NOTE } }]
+                : []),
+            ],
+          },
+        ],
+        properties: { coverage: snapshot.coverage ?? null, assumePublicUnresolved: snapshot.assumePublicUnresolved === true },
       },
     ],
   };

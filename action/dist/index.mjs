@@ -328,17 +328,32 @@ function extractLicenseString(rawLicense) {
 
 // packages/core/src/coverage.ts
 var UNCHECKED_REASON_LABELS = {
-  "private-registry": "private registry or mirror",
+  "private-registry": "private registry, mirror or other host",
   git: "git",
   file: "file or tarball path",
-  "no-resolved-url": "no resolved URL",
+  "no-resolved-url": "no resolved URL, registry not recorded",
+  alias: "npm alias without resolved URL",
+  bundled: "bundled, origin not proven",
   "unrecognized-source": "unrecognised source"
 };
-function uncheckedReason(dep) {
+function checkBasis(dep, options = {}) {
+  if (dep.sourceType === "registry") return "registry";
+  if (dep.sourceType !== "unknown" || dep.resolvedUrl) return void 0;
+  const kind = dep.unresolvedKind ?? "no-resolved";
+  if (kind === "bundled-public") return "bundled";
+  if (kind === "bundled-nonpublic") return void 0;
+  return options.assumePublicUnresolved ? "assumed-public" : void 0;
+}
+function isOsvCheckable(dep, excludedNamespaces, options = {}) {
+  return checkBasis(dep, options) !== void 0 && !matchesExcludedNamespace(dep.name, excludedNamespaces) && isValidNpmPackageName(dep.name) && isValidPackageVersion(dep.resolvedVersion);
+}
+function isNpmMetadataCheckable(dep, excludedNamespaces, options = {}) {
+  const basis = checkBasis(dep, options);
+  return (basis === "registry" || basis === "assumed-public") && isOsvCheckable(dep, excludedNamespaces, options);
+}
+function uncheckedReason(dep, options = {}) {
+  if (dep.sourceType === "local" || checkBasis(dep, options)) return void 0;
   switch (dep.sourceType) {
-    case "registry":
-    case "local":
-      return void 0;
     case "private-registry":
       return "private-registry";
     case "git":
@@ -346,12 +361,24 @@ function uncheckedReason(dep) {
     case "file":
       return "file";
     default:
-      return dep.resolvedUrl ? "unrecognized-source" : "no-resolved-url";
+      break;
+  }
+  if (dep.resolvedUrl) return "unrecognized-source";
+  switch (dep.unresolvedKind) {
+    case "alias":
+      return "alias";
+    case "bundled-unknown":
+    case "bundled-nonpublic":
+      return "bundled";
+    default:
+      return "no-resolved-url";
   }
 }
-function computeCoverage(dependencies, excludedNamespaces) {
+function computeCoverage(dependencies, excludedNamespaces, options = {}) {
   const summary = {
     checked: 0,
+    checkedBundled: 0,
+    assumedPublic: 0,
     notChecked: 0,
     notCheckedByReason: {},
     excludedByScope: 0,
@@ -366,23 +393,62 @@ function computeCoverage(dependencies, excludedNamespaces) {
       summary.local++;
       continue;
     }
-    const reason = uncheckedReason(dep);
+    const basis = checkBasis(dep, options);
+    const reason = basis ? isOsvCheckable(dep, void 0, options) ? void 0 : "unrecognized-source" : uncheckedReason(dep, options);
     if (reason) {
       summary.notChecked++;
       summary.notCheckedByReason[reason] = (summary.notCheckedByReason[reason] ?? 0) + 1;
     } else {
       summary.checked++;
+      if (basis === "bundled") summary.checkedBundled++;
+      if (basis === "assumed-public") summary.assumedPublic++;
     }
   }
   return summary;
 }
 function describeNotChecked(coverage) {
-  const parts = Object.keys(UNCHECKED_REASON_LABELS).filter((r) => (coverage.notCheckedByReason[r] ?? 0) > 0).map((r) => `${UNCHECKED_REASON_LABELS[r]}: ${coverage.notCheckedByReason[r]}`);
   const noun = coverage.notChecked === 1 ? "package" : "packages";
-  return `${coverage.notChecked} ${noun} (${parts.join(", ")})`;
+  return `${coverage.notChecked} ${noun} (${notCheckedReasons(coverage)})`;
+}
+function notCheckedReasons(coverage) {
+  return Object.keys(UNCHECKED_REASON_LABELS).filter((r) => (coverage.notCheckedByReason[r] ?? 0) > 0).map((r) => `${UNCHECKED_REASON_LABELS[r]}: ${coverage.notCheckedByReason[r]}`).join(", ");
+}
+function coverageLine(snapshot) {
+  const c = snapshot.coverage;
+  if (!c) {
+    return snapshot.localOnly ? "Coverage: local-only mode, no package was checked against OSV or npm" : "Coverage: not recorded";
+  }
+  const total = c.checked + c.notChecked;
+  const checkedParts = [];
+  if (c.checkedBundled) checkedParts.push(`${c.checkedBundled} bundled in public registry packages`);
+  if (c.assumedPublic) checkedParts.push(`${c.assumedPublic} assumed public (no resolved URL)`);
+  const parts = [
+    `${c.checked} of ${total} third-party ${total === 1 ? "package" : "packages"} checked${checkedParts.length ? ` (${checkedParts.join("; ")})` : ""}`
+  ];
+  if (c.notChecked > 0) parts.push(`${c.notChecked} not checked (${notCheckedReasons(c)})`);
+  if (c.excludedByScope > 0) parts.push(`${c.excludedByScope} excluded by scope`);
+  if (c.local > 0) parts.push(`${c.local} workspace or link ${c.local === 1 ? "entry" : "entries"} (project code)`);
+  return `Coverage: ${parts.join("; ")}`;
+}
+function dependencyCheckStatus(dep, snapshot) {
+  if (dep.sourceType === "local") return { checked: false, reason: "workspace-or-link" };
+  if (snapshot.localOnly) return { checked: false, reason: "local-only" };
+  if (matchesExcludedNamespace(dep.name, snapshot.excludedNamespaces)) {
+    return { checked: false, reason: "excluded-by-scope" };
+  }
+  const options = { assumePublicUnresolved: snapshot.assumePublicUnresolved === true };
+  const basis = checkBasis(dep, options);
+  if (basis && isOsvCheckable(dep, void 0, options)) return { checked: true, basis };
+  return { checked: false, reason: basis ? "unrecognized-source" : uncheckedReason(dep, options) ?? "unrecognized-source" };
+}
+function hasUnresolvedNotChecked(coverage) {
+  const r = coverage?.notCheckedByReason ?? {};
+  return (r["no-resolved-url"] ?? 0) + (r.alias ?? 0) + (r.bundled ?? 0) > 0;
 }
 var NOT_CHECKED_PREFIX = "Not checked:";
 var NOT_CHECKED_EXPLANATION = "Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities";
+var ASSUME_PUBLIC_HINT = "If every package without a resolved URL comes from registry.npmjs.org, --assume-public-unresolved checks them; results are labelled assumed public.";
+var ASSUMED_PUBLIC_NOTE = "Entries without a resolved URL were assumed to come from registry.npmjs.org (--assume-public-unresolved). Their names and versions were sent to OSV and npm, and their results are only as reliable as that assumption.";
 var INCOMPLETE_REASON_LABELS = {
   upstream: "some lookups failed",
   "unchecked-sources": "some packages not checked"
@@ -395,79 +461,9 @@ function describeStatus(snapshot) {
 function notCheckedLine(snapshot) {
   const coverage = snapshot.coverage;
   if (!coverage || coverage.notChecked === 0) return void 0;
-  const guidance = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.`;
+  const guidance = snapshot.allowUncheckedSources ? "; accepted with --allow-unchecked-sources" : `. ${NOT_CHECKED_EXPLANATION}. If this is expected (for example, you install through a company npm mirror), use --allow-unchecked-sources.${hasUnresolvedNotChecked(coverage) && !snapshot.assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ""}`;
   return `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}${guidance}`;
 }
-
-// packages/core/src/cvss.ts
-var AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
-var AC = { L: 0.77, H: 0.44 };
-var PR_UNCHANGED = { N: 0.85, L: 0.62, H: 0.27 };
-var PR_CHANGED = { N: 0.85, L: 0.68, H: 0.5 };
-var UI = { N: 0.85, R: 0.62 };
-var CIA = { N: 0, L: 0.22, H: 0.56 };
-function roundUp1Decimal(value) {
-  const intInput = Math.round(value * 1e5);
-  if (intInput % 1e4 === 0) {
-    return intInput / 1e5;
-  }
-  return (Math.floor(intInput / 1e4) + 1) / 10;
-}
-function computeCvssV3BaseScore(vector) {
-  if (!vector || !vector.startsWith("CVSS:3.1/") && !vector.startsWith("CVSS:3.0/")) {
-    return void 0;
-  }
-  const metrics = {};
-  for (const part of vector.split("/").slice(1)) {
-    const [k, v] = part.split(":");
-    if (k && v) {
-      metrics[k] = v;
-    }
-  }
-  const av = AV[metrics.AV ?? ""];
-  const ac = AC[metrics.AC ?? ""];
-  const scope = metrics.S;
-  const prMap = scope === "C" ? PR_CHANGED : scope === "U" ? PR_UNCHANGED : void 0;
-  const pr = prMap?.[metrics.PR ?? ""];
-  const ui = UI[metrics.UI ?? ""];
-  const c = CIA[metrics.C ?? ""];
-  const i = CIA[metrics.I ?? ""];
-  const a = CIA[metrics.A ?? ""];
-  if (av === void 0 || ac === void 0 || pr === void 0 || ui === void 0 || c === void 0 || i === void 0 || a === void 0 || scope !== "U" && scope !== "C") {
-    return void 0;
-  }
-  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
-  const impact = scope === "U" ? 6.42 * iss : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
-  if (impact <= 0) {
-    return 0;
-  }
-  const exploitability = 8.22 * av * ac * pr * ui;
-  const rawScore = scope === "U" ? Math.min(impact + exploitability, 10) : Math.min(1.08 * (impact + exploitability), 10);
-  return roundUp1Decimal(rawScore);
-}
-function severityFromCvssScore(score) {
-  if (score >= 9) return "critical";
-  if (score >= 7) return "high";
-  if (score >= 4) return "medium";
-  if (score > 0) return "low";
-  return "unknown";
-}
-function normalizeSeverityLabel(raw) {
-  if (typeof raw !== "string") return void 0;
-  const lower = raw.trim().toLowerCase();
-  if (lower === "critical") return "critical";
-  if (lower === "high") return "high";
-  if (lower === "moderate" || lower === "medium") return "medium";
-  if (lower === "low") return "low";
-  return void 0;
-}
-var SEVERITY_RANK = {
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-  unknown: 0
-};
 
 // packages/core/src/stats.ts
 function dependencyScope(dep) {
@@ -542,10 +538,22 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     low: 0,
     unknown: 0
   };
+  const uniqueAdvisorySeverityCounts = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    unknown: 0
+  };
+  const advisoryIds = /* @__PURE__ */ new Set();
   const vulnerableKeys = /* @__PURE__ */ new Set();
   for (const vuln of vulnerabilities) {
     severityCounts[vuln.severity]++;
     vulnerableKeys.add(vuln.packageKey);
+    if (!advisoryIds.has(vuln.id)) {
+      advisoryIds.add(vuln.id);
+      uniqueAdvisorySeverityCounts[vuln.severity]++;
+    }
   }
   return {
     totalDependencies: dependencies.length - localPackages,
@@ -560,8 +568,10 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     nonRegistryDependencies,
     duplicateVersionPackages: duplicateNames.size,
     totalVulnerabilities: vulnerabilities.length,
+    uniqueAdvisories: advisoryIds.size,
     vulnerablePackages: vulnerableKeys.size,
     severityCounts,
+    uniqueAdvisorySeverityCounts,
     deprecatedCount,
     installScriptCount,
     metadataChecked,
@@ -570,6 +580,427 @@ function computeScanStats(dependencies, metadataByKey, vulnerabilities, withdraw
     withdrawnAdvisoriesFiltered
   };
 }
+
+// packages/core/src/exporter.ts
+var REPORT_DISCLAIMER = "Results reflect OSV advisories and npm registry metadata observed at scan time. Advisory severity reflects the published vulnerability record and does not confirm exploitability in your project. An absence of findings does not prove software is safe. Informational metadata changes are not proof of compromise or malicious behavior.";
+function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  const payload = {
+    tool: BRAND.name,
+    toolVersion: BRAND.version,
+    exportedAt,
+    disclaimer: REPORT_DISCLAIMER,
+    scan: {
+      id: snapshot.id,
+      projectName: snapshot.projectName,
+      projectVersion: snapshot.projectVersion,
+      fileName: snapshot.fileName,
+      sourceLabel: snapshot.sourceLabel,
+      localOnly: snapshot.localOnly,
+      excludedNamespaces: snapshot.excludedNamespaces,
+      lockfileVersion: snapshot.lockfileVersion,
+      createdAt: snapshot.createdAt,
+      completedAt: snapshot.completedAt,
+      status: snapshot.status,
+      vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
+      withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
+      lockfileIssues: snapshot.lockfileIssues ?? [],
+      coverage: snapshot.coverage,
+      coverageSummary: coverageLine(snapshot),
+      assumePublicUnresolved: snapshot.assumePublicUnresolved,
+      incompleteReasons: snapshot.incompleteReasons,
+      allowUncheckedSources: snapshot.allowUncheckedSources,
+      warnings: snapshot.warnings,
+      stats: snapshot.stats
+    },
+    vulnerabilities: snapshot.vulnerabilities,
+    dependencies: snapshot.dependencies.map((dep) => ({
+      name: dep.name,
+      resolvedVersion: dep.resolvedVersion,
+      direct: dep.direct,
+      dev: dep.dev,
+      sourceType: dep.sourceType,
+      ...dep.unresolvedKind ? { unresolvedKind: dep.unresolvedKind } : {},
+      check: dependencyCheckStatus(dep, snapshot),
+      aliasNames: dep.aliasNames,
+      paths: dep.paths,
+      introducedBy: dep.introducedBy,
+      metadata: snapshot.metadataByKey[dep.key] ?? null
+    }))
+  };
+  if (diff) {
+    payload.comparison = diff;
+  }
+  return JSON.stringify(payload, null, 2);
+}
+function mdText(value) {
+  return sanitizeText(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_{}[\]()#+!|~]/g, (ch) => `\\${ch}`);
+}
+var PLAIN_IDENTIFIER_RE = /^[A-Za-z0-9@/._~+:=^ -]*$/;
+function mdName(value) {
+  const text = sanitizeText(value);
+  return PLAIN_IDENTIFIER_RE.test(text) && text.length > 0 ? `\`${text}\`` : mdText(text);
+}
+function formatIntroPath(dep) {
+  if (!dep) return "Unknown";
+  if (dep.direct) return "Direct";
+  const chain = dep.introducedBy?.[0];
+  if (!chain || chain.length === 0) return "Transitive";
+  return chain.join(" -> ");
+}
+function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  const lines = [];
+  const { stats } = snapshot;
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(snapshot.projectName)}`);
+  lines.push("");
+  lines.push(`- File: ${mdName(snapshot.fileName)} (lockfileVersion ${snapshot.lockfileVersion})`);
+  if (snapshot.sourceLabel) {
+    lines.push(`- Origin: ${mdText(snapshot.sourceLabel)}`);
+  }
+  if (snapshot.localOnly) {
+    lines.push("- Mode: Local-only inventory (no external API queries performed)");
+  }
+  lines.push(`- Scanned: ${snapshot.createdAt}`);
+  lines.push(`- Exported: ${exportedAt}`);
+  lines.push(
+    `- Status: ${describeStatus(snapshot)}`
+  );
+  lines.push(`- ${coverageLine(snapshot)}`);
+  const notChecked = notCheckedLine(snapshot);
+  if (notChecked) lines.push(`- ${notChecked}`);
+  if (snapshot.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);
+  lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
+  lines.push("");
+  lines.push(`> ${REPORT_DISCLAIMER}`);
+  lines.push("");
+  const lockfileIssues = snapshot.lockfileIssues ?? [];
+  if (lockfileIssues.length > 0) {
+    lines.push("## Lockfile Source Findings");
+    lines.push("");
+    lines.push(
+      "These lockfile entries do not agree with what npm would install. Review them before merging."
+    );
+    lines.push("");
+    lines.push("| Finding | Lockfile path | Lockfile says | Resolved / registry |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const issue of lockfileIssues) {
+      lines.push(
+        `| ${issue.kind} | ${mdName(issue.path)} | ${mdName(issue.claimed)} | ${mdName(issue.actual)} |`
+      );
+    }
+    lines.push("");
+  }
+  lines.push("## Summary");
+  lines.push("");
+  lines.push(
+    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`
+  );
+  if (stats.localPackages) {
+    lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
+  }
+  lines.push(
+    `- Known vulnerabilities: ${advisoryCountText(stats)}`
+  );
+  lines.push(`- Deprecated packages: ${stats.deprecatedCount}`);
+  lines.push(`- Packages with install scripts: ${stats.installScriptCount}`);
+  lines.push(
+    `- Registry metadata checked: ${stats.metadataChecked} (Unavailable: ${stats.metadataUnavailable}, Skipped: ${stats.metadataSkipped})`
+  );
+  lines.push("");
+  const mdWarnings = snapshot.warnings.filter(
+    (w) => !w.startsWith(NOT_CHECKED_PREFIX) && w !== ASSUMED_PUBLIC_NOTE
+  );
+  if (mdWarnings.length > 0) {
+    lines.push("## Warnings");
+    lines.push("");
+    for (const w of mdWarnings) {
+      lines.push(`- ${mdText(w)}`);
+    }
+    lines.push("");
+  }
+  lines.push("## Known Vulnerabilities");
+  lines.push("");
+  if (snapshot.vulnerabilityQueryStatus === "skipped") {
+    lines.push("Vulnerability queries were skipped (local-only inventory mode).");
+  } else if (snapshot.vulnerabilityQueryStatus === "unavailable") {
+    lines.push("Vulnerability data was unavailable due to an upstream OSV API failure.");
+  } else if (snapshot.vulnerabilities.length === 0) {
+    lines.push("No known vulnerabilities found for checked public registry packages.");
+  } else {
+    lines.push(
+      "| Severity | Scope | Advisory | Package | Version | Path | Fixed In | Summary |"
+    );
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const v of snapshot.vulnerabilities) {
+      const dep = depByKey.get(v.packageKey);
+      const scope = dep ? { production: "Prod", optional: "Optional", development: "Dev" }[dependencyScope(dep)] : "Unknown";
+      const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(", ") : "None listed";
+      lines.push(
+        `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`
+      );
+    }
+  }
+  lines.push("");
+  const deprecatedDeps = snapshot.dependencies.filter(
+    (d) => snapshot.metadataByKey[d.key]?.deprecated
+  );
+  if (deprecatedDeps.length > 0) {
+    lines.push("## Deprecated Packages");
+    lines.push("");
+    for (const d of deprecatedDeps) {
+      const msg = snapshot.metadataByKey[d.key]?.deprecated ?? "";
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${mdText(msg)}`);
+    }
+    lines.push("");
+  }
+  const scriptDeps = snapshot.dependencies.filter((d) => {
+    const meta = snapshot.metadataByKey[d.key];
+    return meta && Object.keys(meta.installScripts).length > 0;
+  });
+  if (scriptDeps.length > 0) {
+    lines.push("## Declared Installation Lifecycle Scripts");
+    lines.push("");
+    lines.push("Declared install scripts are informational and are not proof of malicious behavior.");
+    lines.push("");
+    for (const d of scriptDeps) {
+      const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
+      const entries = Object.entries(scripts).map(([k, val]) => `${k}: ${mdText(val)}`).join(", ");
+      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${entries}`);
+    }
+    lines.push("");
+  }
+  if (diff) {
+    lines.push("## Comparison Against Previous Scan");
+    lines.push("");
+    lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
+    lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
+    lines.push(
+      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Advisories no longer checked: ${diff.summary.advisoriesNoLongerChecked ?? 0}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`
+    );
+    lines.push("");
+    const allChanges = [
+      ...diff.advisoryChanges,
+      ...diff.advisoriesNoLongerChecked ?? [],
+      ...diff.dependencyChanges,
+      ...diff.metadataChanges
+    ];
+    const unverified = diff.unverifiedIntegrityUpgrades ?? [];
+    const uncompared = diff.unverifiableSourceComparisons ?? [];
+    if (allChanges.length === 0 && unverified.length === 0 && uncompared.length === 0) {
+      lines.push("No differences detected between the two scans.");
+    } else if (allChanges.length > 0) {
+      lines.push("| Type | Package | Version | Previous | Current | Source | Explanation |");
+      lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+      for (const c of allChanges) {
+        lines.push(
+          `| ${c.kind} | ${mdName(c.packageName)} | ${mdName(c.relevantVersion)} | ${mdText(c.previousValue)} | ${mdText(c.currentValue)} | ${mdText(c.source)} | ${mdText(c.explanation)} |`
+        );
+      }
+    }
+    lines.push("");
+    if (unverified.length > 0) {
+      lines.push("### Unverified integrity hashes");
+      lines.push("");
+      lines.push(
+        "These packages keep their version, but their integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted."
+      );
+      lines.push("");
+      for (const u of unverified) {
+        lines.push(
+          `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`
+        );
+      }
+      lines.push("");
+    }
+    if (uncompared.length > 0) {
+      lines.push("### Sources that could not be compared");
+      lines.push("");
+      lines.push(
+        "The resolved values of these packages are shown only as [redacted] because they may hold a credential. A value read from a snapshot file keeps nothing that could be compared, so a change cannot be ruled out."
+      );
+      lines.push("");
+      for (const name of uncompared) lines.push(`- ${mdName(name)}`);
+      lines.push("");
+    }
+  }
+  return lines.join("\n");
+}
+function advisoryCountText(stats) {
+  const unique = stats.uniqueAdvisories ?? stats.totalVulnerabilities;
+  const counts = stats.uniqueAdvisorySeverityCounts ?? stats.severityCounts;
+  const matches = unique !== stats.totalVulnerabilities ? `, matched ${stats.totalVulnerabilities} times across package versions` : "";
+  return `${unique} ${unique === 1 ? "advisory" : "advisories"}${matches} (critical: ${counts.critical}, high: ${counts.high}, medium: ${counts.medium}, low: ${counts.low})`;
+}
+function sarifLevel(severity) {
+  if (severity === "critical" || severity === "high") return "error";
+  if (severity === "medium") return "warning";
+  return "note";
+}
+function exportSnapshotToSarif(snapshot) {
+  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  const rulesById = /* @__PURE__ */ new Map();
+  const results = [];
+  for (const vuln of snapshot.vulnerabilities) {
+    if (!rulesById.has(vuln.id)) {
+      rulesById.set(vuln.id, {
+        id: vuln.id,
+        name: vuln.id,
+        shortDescription: { text: vuln.summary },
+        fullDescription: { text: vuln.details },
+        helpUri: vuln.references[0]?.url ?? `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`,
+        properties: {
+          tags: ["security", "dependency", "osv"],
+          "security-severity": vuln.cvssScore !== void 0 ? vuln.cvssScore.toFixed(1) : void 0
+        }
+      });
+    }
+    const dep = depByKey.get(vuln.packageKey);
+    const pathNote = formatIntroPath(dep);
+    const scopeNote = dep ? dependencyScope(dep) : "unknown";
+    const fixedNote = vuln.fixedVersions.length > 0 ? ` Fixed in: ${vuln.fixedVersions.join(", ")}.` : " No fixed version listed in OSV.";
+    results.push({
+      ruleId: vuln.id,
+      level: sarifLevel(vuln.severity),
+      message: {
+        text: `${vuln.packageName}@${vuln.packageVersion} (${scopeNote}, path: ${pathNote}): ${vuln.summary}.${fixedNote} Advisory severity (${vuln.severity.toUpperCase()}) does not confirm exploitability in this project.`
+      },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: {
+              uri: snapshot.fileName
+            }
+          }
+        }
+      ],
+      properties: {
+        packageName: vuln.packageName,
+        packageVersion: vuln.packageVersion,
+        dependencyScope: scopeNote,
+        dependencyPath: pathNote,
+        aliases: vuln.aliases,
+        observedAt: vuln.observedAt
+      }
+    });
+  }
+  for (const issue of snapshot.lockfileIssues ?? []) {
+    const ruleId = `orvian/${issue.kind}`;
+    if (!rulesById.has(ruleId)) {
+      rulesById.set(ruleId, {
+        id: ruleId,
+        name: issue.kind,
+        shortDescription: { text: "Lockfile entry does not match what npm would install" },
+        properties: { tags: ["security", "dependency", "lockfile"] }
+      });
+    }
+    results.push({
+      ruleId,
+      level: "error",
+      message: { text: issue.message },
+      locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
+      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual }
+    });
+  }
+  const sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: BRAND.name,
+            version: BRAND.version,
+            rules: Array.from(rulesById.values())
+          }
+        },
+        results,
+        // Which packages were looked up: an empty result list is only as complete as this.
+        invocations: [
+          {
+            executionSuccessful: true,
+            toolExecutionNotifications: [
+              { level: "note", message: { text: coverageLine(snapshot) } },
+              ...notCheckedLine(snapshot) ? [{ level: "warning", message: { text: notCheckedLine(snapshot) } }] : [],
+              ...snapshot.coverage?.assumedPublic ? [{ level: "warning", message: { text: ASSUMED_PUBLIC_NOTE } }] : []
+            ]
+          }
+        ],
+        properties: { coverage: snapshot.coverage ?? null, assumePublicUnresolved: snapshot.assumePublicUnresolved === true }
+      }
+    ]
+  };
+  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
+}
+
+// packages/core/src/cvss.ts
+var AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+var AC = { L: 0.77, H: 0.44 };
+var PR_UNCHANGED = { N: 0.85, L: 0.62, H: 0.27 };
+var PR_CHANGED = { N: 0.85, L: 0.68, H: 0.5 };
+var UI = { N: 0.85, R: 0.62 };
+var CIA = { N: 0, L: 0.22, H: 0.56 };
+function roundUp1Decimal(value) {
+  const intInput = Math.round(value * 1e5);
+  if (intInput % 1e4 === 0) {
+    return intInput / 1e5;
+  }
+  return (Math.floor(intInput / 1e4) + 1) / 10;
+}
+function computeCvssV3BaseScore(vector) {
+  if (!vector || !vector.startsWith("CVSS:3.1/") && !vector.startsWith("CVSS:3.0/")) {
+    return void 0;
+  }
+  const metrics = {};
+  for (const part of vector.split("/").slice(1)) {
+    const [k, v] = part.split(":");
+    if (k && v) {
+      metrics[k] = v;
+    }
+  }
+  const av = AV[metrics.AV ?? ""];
+  const ac = AC[metrics.AC ?? ""];
+  const scope = metrics.S;
+  const prMap = scope === "C" ? PR_CHANGED : scope === "U" ? PR_UNCHANGED : void 0;
+  const pr = prMap?.[metrics.PR ?? ""];
+  const ui = UI[metrics.UI ?? ""];
+  const c = CIA[metrics.C ?? ""];
+  const i = CIA[metrics.I ?? ""];
+  const a = CIA[metrics.A ?? ""];
+  if (av === void 0 || ac === void 0 || pr === void 0 || ui === void 0 || c === void 0 || i === void 0 || a === void 0 || scope !== "U" && scope !== "C") {
+    return void 0;
+  }
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  const impact = scope === "U" ? 6.42 * iss : 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15);
+  if (impact <= 0) {
+    return 0;
+  }
+  const exploitability = 8.22 * av * ac * pr * ui;
+  const rawScore = scope === "U" ? Math.min(impact + exploitability, 10) : Math.min(1.08 * (impact + exploitability), 10);
+  return roundUp1Decimal(rawScore);
+}
+function severityFromCvssScore(score) {
+  if (score >= 9) return "critical";
+  if (score >= 7) return "high";
+  if (score >= 4) return "medium";
+  if (score > 0) return "low";
+  return "unknown";
+}
+function normalizeSeverityLabel(raw) {
+  if (typeof raw !== "string") return void 0;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "critical") return "critical";
+  if (lower === "high") return "high";
+  if (lower === "moderate" || lower === "medium") return "medium";
+  if (lower === "low") return "low";
+  return void 0;
+}
+var SEVERITY_RANK = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+  unknown: 0
+};
 
 // packages/core/src/formatters.ts
 function isValidFailThreshold(val) {
@@ -906,6 +1337,7 @@ function selectRepresentativeMetadata(deps, metadataByKey) {
   const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1];
   return { dep: preferred, meta: metadataByKey[preferred.key] };
 }
+var INTEGRITY_REMOVED_LABEL = "(removed)";
 function formatScripts(scripts) {
   const entries = INSTALL_LIFECYCLE_SCRIPTS.filter((k) => Boolean(scripts[k])).map(
     (k) => `${k}: ${scripts[k]}`
@@ -980,8 +1412,44 @@ function arraysEqual(a, b) {
   }
   return true;
 }
+function notLookedUpReason(name, current, currDeps) {
+  if (current.vulnerabilityQueryStatus === "partial") {
+    return "the OSV lookup in the current scan was incomplete";
+  }
+  if (current.vulnerabilityQueryStatus === "skipped") {
+    return "the current scan made no OSV lookups (local-only mode)";
+  }
+  if (current.vulnerabilityQueryStatus !== "ok") {
+    return "the OSV lookup in the current scan failed";
+  }
+  const options = { assumePublicUnresolved: current.assumePublicUnresolved === true };
+  for (const dep of currDeps) {
+    if (isOsvCheckable(dep, current.excludedNamespaces, options)) continue;
+    const label = `${dep.name}@${dep.resolvedVersion}`;
+    if (matchesExcludedNamespace(name, current.excludedNamespaces)) return `${label} is excluded by scope`;
+    if (dep.sourceType === "local") return `${label} is now a workspace or local package`;
+    const reason = uncheckedReason(dep, options);
+    return `${label} is not checked (${reason ? UNCHECKED_REASON_LABELS[reason] : "not a valid npm name and version"})`;
+  }
+  return void 0;
+}
+function noLongerChecked(vuln, currVersions, reason, observedAt) {
+  return {
+    id: `adv-unchecked:${vuln.packageName}::${vuln.id}:${vuln.packageVersion}`,
+    kind: "advisory_unchecked",
+    classification: "advisory",
+    packageName: vuln.packageName,
+    relevantVersion: currVersions,
+    previousValue: `${vuln.id} on ${vuln.packageVersion}`,
+    currentValue: "No longer checked",
+    observedAt,
+    source: "OSV",
+    explanation: `Advisory ${vuln.id} (${vuln.severity.toUpperCase()}) matched ${vuln.packageName}@${vuln.packageVersion} in the baseline, but the current scan could not look it up: ${reason}. It is not known to be fixed.`
+  };
+}
 function compareSnapshots(previous, current) {
   const advisoryChanges = [];
+  const advisoriesNoLongerChecked = [];
   const dependencyChanges = [];
   const metadataChanges = [];
   const prevByName = groupByPackageName(previous.dependencies);
@@ -1118,7 +1586,7 @@ function compareSnapshots(previous, current) {
         packageName: name,
         relevantVersion: currDep.version,
         previousValue: prevDep.integrity.slice(0, 80),
-        currentValue: currDep.integrity?.slice(0, 80) || "None",
+        currentValue: currDep.integrity?.slice(0, 80) || INTEGRITY_REMOVED_LABEL,
         observedAt,
         source: "lockfile",
         explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : change === "added-hash" ? `Integrity of ${id} gained another hash for an algorithm it already had, without a version change. npm accepts a tarball that matches any listed hash, so the lockfile no longer pins only the original content.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
@@ -1206,6 +1674,17 @@ function compareSnapshots(previous, current) {
   }
   const prevOsvUsable = previous.vulnerabilityQueryStatus === "ok" || previous.vulnerabilityQueryStatus === "partial";
   const currOsvUsable = current.vulnerabilityQueryStatus === "ok" || current.vulnerabilityQueryStatus === "partial";
+  if (prevOsvUsable && !currOsvUsable) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const vuln of previous.vulnerabilities) {
+      const currDeps = currByName.get(vuln.packageName);
+      const key = `${vuln.packageName}::${vuln.id}`;
+      if (!currDeps || seen.has(key)) continue;
+      seen.add(key);
+      const reason = notLookedUpReason(vuln.packageName, current, currDeps);
+      advisoriesNoLongerChecked.push(noLongerChecked(vuln, formatVersions(currDeps), reason, observedAt));
+    }
+  }
   if (prevOsvUsable && currOsvUsable) {
     const prevVulns = /* @__PURE__ */ new Map();
     for (const v of previous.vulnerabilities) {
@@ -1236,6 +1715,11 @@ function compareSnapshots(previous, current) {
       if (!currVulns.has(key)) {
         const currStillHasPackage = currByName.get(vuln.packageName);
         const currVersions = currStillHasPackage ? formatVersions(currStillHasPackage) : "Removed";
+        const notLookedUp = currStillHasPackage && notLookedUpReason(vuln.packageName, current, currStillHasPackage);
+        if (notLookedUp) {
+          advisoriesNoLongerChecked.push(noLongerChecked(vuln, currVersions, notLookedUp, observedAt));
+          continue;
+        }
         advisoryChanges.push({
           id: `adv-rem:${key}:${vuln.packageVersion}`,
           kind: "advisory_resolved",
@@ -1252,6 +1736,7 @@ function compareSnapshots(previous, current) {
     }
   }
   advisoryChanges.sort((a, b) => a.id.localeCompare(b.id));
+  advisoriesNoLongerChecked.sort((a, b) => a.id.localeCompare(b.id));
   dependencyChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
   metadataChanges.sort((a, b) => a.packageName.localeCompare(b.packageName));
   return {
@@ -1260,6 +1745,7 @@ function compareSnapshots(previous, current) {
     currentScanId: current.id,
     currentScanCreatedAt: current.createdAt,
     advisoryChanges,
+    advisoriesNoLongerChecked,
     dependencyChanges,
     metadataChanges,
     unavailableMetadataComparisons,
@@ -1271,334 +1757,11 @@ function compareSnapshots(previous, current) {
       versionChanges,
       newAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_added").length,
       resolvedAdvisories: advisoryChanges.filter((c) => c.kind === "advisory_resolved").length,
+      advisoriesNoLongerChecked: advisoriesNoLongerChecked.length,
       metadataChanges: metadataChanges.length,
       sourceChanges
     }
   };
-}
-
-// packages/core/src/exporter.ts
-var REPORT_DISCLAIMER = "Results reflect OSV advisories and npm registry metadata observed at scan time. Advisory severity reflects the published vulnerability record and does not confirm exploitability in your project. An absence of findings does not prove software is safe. Informational metadata changes are not proof of compromise or malicious behavior.";
-function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
-  const payload = {
-    tool: BRAND.name,
-    toolVersion: BRAND.version,
-    exportedAt,
-    disclaimer: REPORT_DISCLAIMER,
-    scan: {
-      id: snapshot.id,
-      projectName: snapshot.projectName,
-      projectVersion: snapshot.projectVersion,
-      fileName: snapshot.fileName,
-      sourceLabel: snapshot.sourceLabel,
-      localOnly: snapshot.localOnly,
-      excludedNamespaces: snapshot.excludedNamespaces,
-      lockfileVersion: snapshot.lockfileVersion,
-      createdAt: snapshot.createdAt,
-      completedAt: snapshot.completedAt,
-      status: snapshot.status,
-      vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
-      withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
-      lockfileIssues: snapshot.lockfileIssues ?? [],
-      coverage: snapshot.coverage,
-      incompleteReasons: snapshot.incompleteReasons,
-      allowUncheckedSources: snapshot.allowUncheckedSources,
-      warnings: snapshot.warnings,
-      stats: snapshot.stats
-    },
-    vulnerabilities: snapshot.vulnerabilities,
-    dependencies: snapshot.dependencies.map((dep) => ({
-      name: dep.name,
-      resolvedVersion: dep.resolvedVersion,
-      direct: dep.direct,
-      dev: dep.dev,
-      sourceType: dep.sourceType,
-      aliasNames: dep.aliasNames,
-      paths: dep.paths,
-      introducedBy: dep.introducedBy,
-      metadata: snapshot.metadataByKey[dep.key] ?? null
-    }))
-  };
-  if (diff) {
-    payload.comparison = diff;
-  }
-  return JSON.stringify(payload, null, 2);
-}
-function mdText(value) {
-  return sanitizeText(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_{}[\]()#+!|~]/g, (ch) => `\\${ch}`);
-}
-var PLAIN_IDENTIFIER_RE = /^[A-Za-z0-9@/._~+:=^ -]*$/;
-function mdName(value) {
-  const text = sanitizeText(value);
-  return PLAIN_IDENTIFIER_RE.test(text) && text.length > 0 ? `\`${text}\`` : mdText(text);
-}
-function formatIntroPath(dep) {
-  if (!dep) return "Unknown";
-  if (dep.direct) return "Direct";
-  const chain = dep.introducedBy?.[0];
-  if (!chain || chain.length === 0) return "Transitive";
-  return chain.join(" -> ");
-}
-function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
-  const lines = [];
-  const { stats } = snapshot;
-  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
-  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(snapshot.projectName)}`);
-  lines.push("");
-  lines.push(`- File: ${mdName(snapshot.fileName)} (lockfileVersion ${snapshot.lockfileVersion})`);
-  if (snapshot.sourceLabel) {
-    lines.push(`- Origin: ${mdText(snapshot.sourceLabel)}`);
-  }
-  if (snapshot.localOnly) {
-    lines.push("- Mode: Local-only inventory (no external API queries performed)");
-  }
-  lines.push(`- Scanned: ${snapshot.createdAt}`);
-  lines.push(`- Exported: ${exportedAt}`);
-  lines.push(
-    `- Status: ${describeStatus(snapshot)}`
-  );
-  const notChecked = notCheckedLine(snapshot);
-  if (notChecked) lines.push(`- ${notChecked}`);
-  lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
-  lines.push("");
-  lines.push(`> ${REPORT_DISCLAIMER}`);
-  lines.push("");
-  const lockfileIssues = snapshot.lockfileIssues ?? [];
-  if (lockfileIssues.length > 0) {
-    lines.push("## Lockfile Source Findings");
-    lines.push("");
-    lines.push(
-      "These lockfile entries do not agree with what npm would install. Review them before merging."
-    );
-    lines.push("");
-    lines.push("| Finding | Lockfile path | Lockfile says | Resolved / registry |");
-    lines.push("| --- | --- | --- | --- |");
-    for (const issue of lockfileIssues) {
-      lines.push(
-        `| ${issue.kind} | ${mdName(issue.path)} | ${mdName(issue.claimed)} | ${mdName(issue.actual)} |`
-      );
-    }
-    lines.push("");
-  }
-  lines.push("## Summary");
-  lines.push("");
-  lines.push(
-    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`
-  );
-  if (stats.localPackages) {
-    lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
-  }
-  lines.push(
-    `- Known vulnerabilities: ${stats.totalVulnerabilities} (Critical: ${stats.severityCounts.critical}, High: ${stats.severityCounts.high}, Medium: ${stats.severityCounts.medium}, Low: ${stats.severityCounts.low})`
-  );
-  lines.push(`- Deprecated packages: ${stats.deprecatedCount}`);
-  lines.push(`- Packages with install scripts: ${stats.installScriptCount}`);
-  lines.push(
-    `- Registry metadata checked: ${stats.metadataChecked} (Unavailable: ${stats.metadataUnavailable}, Skipped: ${stats.metadataSkipped})`
-  );
-  lines.push("");
-  const mdWarnings = snapshot.warnings.filter((w) => !w.startsWith(NOT_CHECKED_PREFIX));
-  if (mdWarnings.length > 0) {
-    lines.push("## Warnings");
-    lines.push("");
-    for (const w of mdWarnings) {
-      lines.push(`- ${mdText(w)}`);
-    }
-    lines.push("");
-  }
-  lines.push("## Known Vulnerabilities");
-  lines.push("");
-  if (snapshot.vulnerabilityQueryStatus === "skipped") {
-    lines.push("Vulnerability queries were skipped (local-only inventory mode).");
-  } else if (snapshot.vulnerabilityQueryStatus === "unavailable") {
-    lines.push("Vulnerability data was unavailable due to an upstream OSV API failure.");
-  } else if (snapshot.vulnerabilities.length === 0) {
-    lines.push("No known vulnerabilities found for checked public registry packages.");
-  } else {
-    lines.push(
-      "| Severity | Scope | Advisory | Package | Version | Path | Fixed In | Summary |"
-    );
-    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
-    for (const v of snapshot.vulnerabilities) {
-      const dep = depByKey.get(v.packageKey);
-      const scope = dep ? { production: "Prod", optional: "Optional", development: "Dev" }[dependencyScope(dep)] : "Unknown";
-      const fixed = v.fixedVersions.length > 0 ? v.fixedVersions.join(", ") : "None listed";
-      lines.push(
-        `| ${v.severity.toUpperCase()} | ${scope} | ${mdText(v.id)} | ${mdName(v.packageName)} | ${mdName(v.packageVersion)} | ${mdText(formatIntroPath(dep))} | ${mdText(fixed)} | ${mdText(v.summary)} |`
-      );
-    }
-  }
-  lines.push("");
-  const deprecatedDeps = snapshot.dependencies.filter(
-    (d) => snapshot.metadataByKey[d.key]?.deprecated
-  );
-  if (deprecatedDeps.length > 0) {
-    lines.push("## Deprecated Packages");
-    lines.push("");
-    for (const d of deprecatedDeps) {
-      const msg = snapshot.metadataByKey[d.key]?.deprecated ?? "";
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${mdText(msg)}`);
-    }
-    lines.push("");
-  }
-  const scriptDeps = snapshot.dependencies.filter((d) => {
-    const meta = snapshot.metadataByKey[d.key];
-    return meta && Object.keys(meta.installScripts).length > 0;
-  });
-  if (scriptDeps.length > 0) {
-    lines.push("## Declared Installation Lifecycle Scripts");
-    lines.push("");
-    lines.push("Declared install scripts are informational and are not proof of malicious behavior.");
-    lines.push("");
-    for (const d of scriptDeps) {
-      const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
-      const entries = Object.entries(scripts).map(([k, val]) => `${k}: ${mdText(val)}`).join(", ");
-      lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${entries}`);
-    }
-    lines.push("");
-  }
-  if (diff) {
-    lines.push("## Comparison Against Previous Scan");
-    lines.push("");
-    lines.push(`- Previous scan: ${diff.previousScanCreatedAt}`);
-    lines.push(`- Current scan: ${diff.currentScanCreatedAt}`);
-    lines.push(
-      `- Added: ${diff.summary.addedDependencies}, Removed: ${diff.summary.removedDependencies}, Version changes: ${diff.summary.versionChanges}, New advisories: ${diff.summary.newAdvisories}, Resolved advisories: ${diff.summary.resolvedAdvisories}, Metadata changes: ${diff.summary.metadataChanges}, Source or integrity changes: ${diff.summary.sourceChanges ?? 0}`
-    );
-    lines.push("");
-    const allChanges = [
-      ...diff.advisoryChanges,
-      ...diff.dependencyChanges,
-      ...diff.metadataChanges
-    ];
-    const unverified = diff.unverifiedIntegrityUpgrades ?? [];
-    const uncompared = diff.unverifiableSourceComparisons ?? [];
-    if (allChanges.length === 0 && unverified.length === 0 && uncompared.length === 0) {
-      lines.push("No differences detected between the two scans.");
-    } else if (allChanges.length > 0) {
-      lines.push("| Type | Package | Version | Previous | Current | Source | Explanation |");
-      lines.push("| --- | --- | --- | --- | --- | --- | --- |");
-      for (const c of allChanges) {
-        lines.push(
-          `| ${c.kind} | ${mdName(c.packageName)} | ${mdName(c.relevantVersion)} | ${mdText(c.previousValue)} | ${mdText(c.currentValue)} | ${mdText(c.source)} | ${mdText(c.explanation)} |`
-        );
-      }
-    }
-    lines.push("");
-    if (unverified.length > 0) {
-      lines.push("### Unverified integrity hashes");
-      lines.push("");
-      lines.push(
-        "These packages keep their version, but their integrity now includes a stronger hash algorithm that could not be checked against the npm registry. npm verifies the tarball against the strongest algorithm only, so the new hash alone decides which content is accepted."
-      );
-      lines.push("");
-      for (const u of unverified) {
-        lines.push(
-          `- ${mdName(`${u.packageName}@${u.version}`)}: new ${mdText(u.algorithm)} hash not verified (${mdText(u.reason)})`
-        );
-      }
-      lines.push("");
-    }
-    if (uncompared.length > 0) {
-      lines.push("### Sources that could not be compared");
-      lines.push("");
-      lines.push(
-        "The resolved values of these packages are shown only as [redacted] because they may hold a credential. A value read from a snapshot file keeps nothing that could be compared, so a change cannot be ruled out."
-      );
-      lines.push("");
-      for (const name of uncompared) lines.push(`- ${mdName(name)}`);
-      lines.push("");
-    }
-  }
-  return lines.join("\n");
-}
-function sarifLevel(severity) {
-  if (severity === "critical" || severity === "high") return "error";
-  if (severity === "medium") return "warning";
-  return "note";
-}
-function exportSnapshotToSarif(snapshot) {
-  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
-  const rulesById = /* @__PURE__ */ new Map();
-  const results = [];
-  for (const vuln of snapshot.vulnerabilities) {
-    if (!rulesById.has(vuln.id)) {
-      rulesById.set(vuln.id, {
-        id: vuln.id,
-        name: vuln.id,
-        shortDescription: { text: vuln.summary },
-        fullDescription: { text: vuln.details },
-        helpUri: vuln.references[0]?.url ?? `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`,
-        properties: {
-          tags: ["security", "dependency", "osv"],
-          "security-severity": vuln.cvssScore !== void 0 ? vuln.cvssScore.toFixed(1) : void 0
-        }
-      });
-    }
-    const dep = depByKey.get(vuln.packageKey);
-    const pathNote = formatIntroPath(dep);
-    const scopeNote = dep ? dependencyScope(dep) : "unknown";
-    const fixedNote = vuln.fixedVersions.length > 0 ? ` Fixed in: ${vuln.fixedVersions.join(", ")}.` : " No fixed version listed in OSV.";
-    results.push({
-      ruleId: vuln.id,
-      level: sarifLevel(vuln.severity),
-      message: {
-        text: `${vuln.packageName}@${vuln.packageVersion} (${scopeNote}, path: ${pathNote}): ${vuln.summary}.${fixedNote} Advisory severity (${vuln.severity.toUpperCase()}) does not confirm exploitability in this project.`
-      },
-      locations: [
-        {
-          physicalLocation: {
-            artifactLocation: {
-              uri: snapshot.fileName
-            }
-          }
-        }
-      ],
-      properties: {
-        packageName: vuln.packageName,
-        packageVersion: vuln.packageVersion,
-        dependencyScope: scopeNote,
-        dependencyPath: pathNote,
-        aliases: vuln.aliases,
-        observedAt: vuln.observedAt
-      }
-    });
-  }
-  for (const issue of snapshot.lockfileIssues ?? []) {
-    const ruleId = `orvian/${issue.kind}`;
-    if (!rulesById.has(ruleId)) {
-      rulesById.set(ruleId, {
-        id: ruleId,
-        name: issue.kind,
-        shortDescription: { text: "Lockfile entry does not match what npm would install" },
-        properties: { tags: ["security", "dependency", "lockfile"] }
-      });
-    }
-    results.push({
-      ruleId,
-      level: "error",
-      message: { text: issue.message },
-      locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
-      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual }
-    });
-  }
-  const sarif = {
-    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
-    version: "2.1.0",
-    runs: [
-      {
-        tool: {
-          driver: {
-            name: BRAND.name,
-            version: BRAND.version,
-            rules: Array.from(rulesById.values())
-          }
-        },
-        results
-      }
-    ]
-  };
-  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
 
 // packages/core/src/gate.ts
@@ -1681,6 +1844,19 @@ function runSourceGate(diff, current, options, wording) {
       )
     });
   }
+  const noLongerChecked2 = diff.advisoriesNoLongerChecked ?? [];
+  if (noLongerChecked2.length > 0) {
+    const failOn = options.failOnUncheckedAdvisory !== false;
+    failed ||= failOn;
+    messages.push({
+      level: failOn ? "error" : "warning",
+      text: sanitizeText(
+        `Advisories no longer checked, compared with ${wording.baseline}: ${listChanges(
+          noLongerChecked2.map((c) => `${c.previousValue} (${c.packageName} now ${c.relevantVersion})`)
+        )}. The current scan could not look these packages up (see the report for why), so these advisories are not known to be fixed. Confirm each package is safe before merging.${failOn && wording.uncheckedAdvisoryOff ? ` ${wording.uncheckedAdvisoryOff}` : ""}`
+      )
+    });
+  }
   const unverifiable = diff.unverifiableSourceComparisons ?? [];
   const unchecked = unverifiable.length > 0 && options.allowUncheckedSources !== true;
   if (unverifiable.length > 0) {
@@ -1737,6 +1913,39 @@ function classifySourceType(pkgPath, entry) {
   }
   return "unknown";
 }
+function parentPath(pkgPath) {
+  const idx = pkgPath.lastIndexOf("/node_modules/");
+  return idx === -1 ? "" : pkgPath.slice(0, idx);
+}
+function isBundledEntry(entry) {
+  return entry?.inBundle === true || entry?.bundled === true;
+}
+var UNRESOLVED_RANK = {
+  "bundled-public": 0,
+  alias: 1,
+  "no-resolved": 2,
+  "bundled-unknown": 3,
+  "bundled-nonpublic": 4
+};
+function unresolvedKindAt(entry, rawEntryByPath, entryByPath) {
+  if (isBundledEntry(rawEntryByPath.get(entry.path))) {
+    let bundler = parentPath(entry.path);
+    while (bundler.includes("node_modules/") && isBundledEntry(rawEntryByPath.get(bundler))) {
+      bundler = parentPath(bundler);
+    }
+    if (!bundler.includes("node_modules/")) return "bundled-unknown";
+    const parent = entryByPath.get(bundler);
+    if (!parent) return "bundled-unknown";
+    if (parent.sourceType === "registry") return "bundled-public";
+    if (parent.sourceType === "local" || parent.sourceType === "unknown" && !parent.resolvedUrl) {
+      return "bundled-unknown";
+    }
+    return "bundled-nonpublic";
+  }
+  const pathName = extractNameFromPath(entry.path);
+  if (pathName && pathName !== entry.name) return "alias";
+  return "no-resolved";
+}
 function collectDirectSpecifiers(rootEntry) {
   const map = /* @__PURE__ */ new Map();
   if (!rootEntry) return map;
@@ -1768,8 +1977,8 @@ function collectDeclaredChildNames(entry, includeDev = false) {
   }
   return Array.from(names);
 }
-function resolveChildPath(parentPath, childName, pathToKey) {
-  let cursor = parentPath;
+function resolveChildPath(parentPath2, childName, pathToKey) {
+  let cursor = parentPath2;
   while (true) {
     const candidate = cursor ? `${cursor}/node_modules/${childName}` : `node_modules/${childName}`;
     const resolvedKey = pathToKey.get(candidate);
@@ -1890,7 +2099,8 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     const entry = rawEntry;
     const pathName = extractNameFromPath(pkgPath);
     const explicitName = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : void 0;
-    if (!pathName && !explicitName && entry.link !== true) {
+    const isFolderEntry = !pkgPath.includes("node_modules/");
+    if (!pathName && !explicitName && entry.link !== true && !isFolderEntry) {
       continue;
     }
     const claimedName = explicitName ?? pathName ?? pkgPath;
@@ -2013,6 +2223,16 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     warnings.push(
       `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? "entry" : "entries"} in lockfile.`
     );
+  }
+  const entryByPath = new Map(entries.map((e) => [e.path, e]));
+  for (const entry of entries) {
+    if (entry.sourceType !== "unknown" || entry.resolvedUrl) continue;
+    const record = byKey.get(entry.key);
+    if (!record || record.sourceType !== "unknown" || record.resolvedUrl) continue;
+    const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
+    if (!record.unresolvedKind || UNRESOLVED_RANK[kind] > UNRESOLVED_RANK[record.unresolvedKind]) {
+      record.unresolvedKind = kind;
+    }
   }
   const folderPaths = [
     "",
@@ -2401,6 +2621,9 @@ function skipReasonFor(dep, excludedByNamespace) {
   if (dep.sourceType === "git") {
     return "Git dependency (not queried against public npm registry).";
   }
+  if (checkBasis(dep) === "bundled") {
+    return "Bundled inside a public npm registry package: checked against OSV by name and version, but registry metadata describes a separate download, so it is not used.";
+  }
   if (dep.sourceType === "unknown" && !dep.resolvedUrl) {
     return NO_RESOLVED_URL_REASON;
   }
@@ -2412,6 +2635,7 @@ async function fetchNpmPackageMetadata(dependencies, options = {}) {
     cache = sharedRequestCache,
     fetchImpl,
     excludeNamespaces,
+    assumePublicUnresolved,
     now = () => (/* @__PURE__ */ new Date()).toISOString(),
     onProgress
   } = options;
@@ -2420,7 +2644,7 @@ async function fetchNpmPackageMetadata(dependencies, options = {}) {
   const initialSkipped = [];
   for (const dep of dependencies) {
     const excludedByNamespace = matchesExcludedNamespace(dep.name, excludeNamespaces);
-    if (excludedByNamespace || dep.sourceType !== "registry" || !isValidNpmPackageName(dep.name) || !isValidPackageVersion(dep.resolvedVersion)) {
+    if (excludedByNamespace || !isNpmMetadataCheckable(dep, excludeNamespaces, { assumePublicUnresolved })) {
       const meta = {
         key: dep.key,
         name: dep.name,
@@ -2688,10 +2912,11 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     cache = sharedRequestCache,
     fetchImpl,
     excludeNamespaces,
+    assumePublicUnresolved,
     now = () => (/* @__PURE__ */ new Date()).toISOString()
   } = options;
   const queryable = dependencies.filter(
-    (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludeNamespaces) && isValidNpmPackageName(d.name) && isValidPackageVersion(d.resolvedVersion)
+    (d) => isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved })
   );
   if (queryable.length === 0) {
     return {
@@ -2992,11 +3217,14 @@ function finalizeStatus(vulnerabilityQueryStatus, metadataUnavailable, coverage,
   }
   return { status: reasons.length > 0 ? "partial" : "complete", reasons };
 }
-function coverageWarning(coverage) {
-  if (!coverage || coverage.notChecked === 0) return [];
-  return [
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.`
-  ];
+function coverageWarning(coverage, assumePublicUnresolved) {
+  const warnings = [];
+  if (coverage?.assumedPublic) warnings.push(ASSUMED_PUBLIC_NOTE);
+  if (!coverage || coverage.notChecked === 0) return warnings;
+  warnings.push(
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.${hasUnresolvedNotChecked(coverage) && !assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ""}`
+  );
+  return warnings;
 }
 async function runLockfileScan(rawText, fileName, options = {}) {
   const {
@@ -3011,7 +3239,8 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   const excludedNamespaces = normalizeExcludedNamespaces(options.excludeNamespaces);
   const parsed = await parseLockfileOffThread(rawText, fileName);
   const allowUncheckedSources = options.allowUncheckedSources ?? false;
-  const coverage = localOnly ? void 0 : computeCoverage(parsed.dependencies, excludedNamespaces);
+  const assumePublicUnresolved = options.assumePublicUnresolved ?? false;
+  const coverage = localOnly ? void 0 : computeCoverage(parsed.dependencies, excludedNamespaces, { assumePublicUnresolved });
   const createdAt = now();
   const id = createScanId();
   const state = {
@@ -3024,10 +3253,10 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   const warnings = [
     ...parsed.warnings,
     ...parsed.issues.map((i) => i.message),
-    ...coverageWarning(coverage)
+    ...coverageWarning(coverage, assumePublicUnresolved)
   ];
   const queryableCount = localOnly ? 0 : parsed.dependencies.filter(
-    (d) => d.sourceType === "registry" && !matchesExcludedNamespace(d.name, excludedNamespaces)
+    (d) => isNpmMetadataCheckable(d, excludedNamespaces, { assumePublicUnresolved })
   ).length;
   let osvDone = localOnly;
   let metadataCompleted = 0;
@@ -3054,6 +3283,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     coverage,
     incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : void 0,
     allowUncheckedSources: allowUncheckedSources || void 0,
+    assumePublicUnresolved: assumePublicUnresolved || void 0,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -3108,6 +3338,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     cache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now
   }).then((res) => {
     state.vulnerabilities = res.findings;
@@ -3142,6 +3373,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     cache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now,
     onProgress: (completed, total, batch) => {
       if (batch.length > 0) {
@@ -3281,7 +3513,8 @@ var ACTION_GATE_WORDING = {
   sourceOff: "Set fail-on-source-change: false to only warn.",
   unverifiedOn: "Set fail-on-unverified-integrity: true to fail on this.",
   unverifiedOff: "Set fail-on-unverified-integrity: false to only warn.",
-  uncheckedOff: "Set allow-unchecked-sources: true to accept this."
+  uncheckedOff: "Set allow-unchecked-sources: true to accept this.",
+  uncheckedAdvisoryOff: "Set fail-on-unchecked-advisory: false to only warn."
 };
 async function runGitHubAction(options) {
   const log = options?.log ?? ((m) => process.stdout.write(`${m}
@@ -3305,6 +3538,7 @@ async function runGitHubActionUnchecked(options, log) {
   const localOnly = getBoolInput(env, "local-only", false);
   const allowPartial = getBoolInput(env, "allow-partial", false);
   const allowUncheckedSources = getBoolInput(env, "allow-unchecked-sources", false);
+  const assumePublicUnresolved = getBoolInput(env, "assume-public-unresolved", false);
   const compareBase = getBoolInput(env, "compare-base", true);
   const writeSummary = getBoolInput(env, "write-summary", true);
   const generateSarif = getBoolInput(env, "generate-sarif", false);
@@ -3312,6 +3546,7 @@ async function runGitHubActionUnchecked(options, log) {
   const failOnIntegrityChange = getBoolInput(env, "fail-on-integrity-change", true);
   const failOnSourceChange = getBoolInput(env, "fail-on-source-change", true);
   const failOnUnverifiedIntegrity = getBoolInput(env, "fail-on-unverified-integrity", false);
+  const failOnUncheckedAdvisory = getBoolInput(env, "fail-on-unchecked-advisory", true);
   let allowedSources;
   try {
     allowedSources = parseAllowedSources(getInput(env, "allowed-sources", DEFAULT_ALLOWED_SOURCES));
@@ -3382,13 +3617,14 @@ async function runGitHubActionUnchecked(options, log) {
     fetchImpl: options?.fetchImpl,
     localOnly,
     excludeNamespaces: excludeScopes,
-    allowUncheckedSources
+    allowUncheckedSources,
+    assumePublicUnresolved
   });
   let diff = null;
   let baseUnreadableReason;
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
-  const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity;
+  const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity || failOnUncheckedAdvisory;
   if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
     if (base.kind === "unreadable") {
@@ -3408,7 +3644,8 @@ async function runGitHubActionUnchecked(options, log) {
             fetchImpl: options?.fetchImpl,
             localOnly,
             excludeNamespaces: excludeScopes,
-            allowUncheckedSources
+            allowUncheckedSources,
+            assumePublicUnresolved
           }
         );
         diff = compareSnapshots(baseline, current);
@@ -3473,7 +3710,8 @@ async function runGitHubActionUnchecked(options, log) {
         failOnIntegrityChange,
         failOnSourceChange,
         failOnUnverifiedIntegrity,
-        allowUncheckedSources
+        allowUncheckedSources,
+        failOnUncheckedAdvisory
       },
       ACTION_GATE_WORDING
     );

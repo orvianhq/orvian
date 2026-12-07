@@ -133,6 +133,7 @@ const ACTION_GATE_WORDING: SourceGateWording = {
   unverifiedOn: 'Set fail-on-unverified-integrity: true to fail on this.',
   unverifiedOff: 'Set fail-on-unverified-integrity: false to only warn.',
   uncheckedOff: 'Set allow-unchecked-sources: true to accept this.',
+  uncheckedAdvisoryOff: 'Set fail-on-unchecked-advisory: false to only warn.',
 };
 
 type CommandKind = 'error' | 'warning' | 'notice';
@@ -175,6 +176,7 @@ async function runGitHubActionUnchecked(
   const localOnly = getBoolInput(env, 'local-only', false);
   const allowPartial = getBoolInput(env, 'allow-partial', false);
   const allowUncheckedSources = getBoolInput(env, 'allow-unchecked-sources', false);
+  const assumePublicUnresolved = getBoolInput(env, 'assume-public-unresolved', false);
   const compareBase = getBoolInput(env, 'compare-base', true);
   const writeSummary = getBoolInput(env, 'write-summary', true);
   const generateSarif = getBoolInput(env, 'generate-sarif', false);
@@ -182,6 +184,7 @@ async function runGitHubActionUnchecked(
   const failOnIntegrityChange = getBoolInput(env, 'fail-on-integrity-change', true);
   const failOnSourceChange = getBoolInput(env, 'fail-on-source-change', true);
   const failOnUnverifiedIntegrity = getBoolInput(env, 'fail-on-unverified-integrity', false);
+  const failOnUncheckedAdvisory = getBoolInput(env, 'fail-on-unchecked-advisory', true);
   let allowedSources: Set<string>;
   try {
     allowedSources = parseAllowedSources(getInput(env, 'allowed-sources', DEFAULT_ALLOWED_SOURCES));
@@ -263,6 +266,7 @@ async function runGitHubActionUnchecked(
     localOnly,
     excludeNamespaces: excludeScopes,
     allowUncheckedSources,
+    assumePublicUnresolved,
   });
 
   let diff: SnapshotDiff | null = null;
@@ -272,7 +276,11 @@ async function runGitHubActionUnchecked(
 
   // Without a readable base lockfile these checks cannot run, so they fail closed.
   const needsBase =
-    failOnNewRaw !== 'none' || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity;
+    failOnNewRaw !== 'none' ||
+    failOnIntegrityChange ||
+    failOnSourceChange ||
+    failOnUnverifiedIntegrity ||
+    failOnUncheckedAdvisory;
 
   if (compareBase && (eventName === 'pull_request' || eventName === 'pull_request_target')) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
@@ -294,6 +302,7 @@ async function runGitHubActionUnchecked(
             localOnly,
             excludeNamespaces: excludeScopes,
             allowUncheckedSources,
+            assumePublicUnresolved,
           },
         );
         diff = compareSnapshots(baseline, current);
@@ -364,6 +373,7 @@ async function runGitHubActionUnchecked(
         failOnSourceChange,
         failOnUnverifiedIntegrity,
         allowUncheckedSources,
+        failOnUncheckedAdvisory,
       },
       ACTION_GATE_WORDING,
     );

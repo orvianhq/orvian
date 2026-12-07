@@ -73,6 +73,10 @@ Options:
   --allow-partial            Exit 0 instead of 2 if upstream APIs return partial/unavailable data
   --allow-unchecked-sources  Accept packages that cannot be checked (registry mirrors, git,
                              file, no resolved URL); they are still listed as not checked
+  --assume-public-unresolved Check lockfile entries that record no source (no resolved URL)
+                             as registry.npmjs.org packages: their names and versions are
+                             sent to OSV and npm, and results are labelled assumed public.
+                             Only use it if every such package is public.
   -h, --help                 Show this help text
   -v, --version              Show CLI version
 
@@ -93,12 +97,20 @@ Compare options (source and integrity checks, as in the GitHub Action):
                              its integrity gains a stronger hash algorithm that could not be
                              checked against the npm registry (--local-only, or not resolved
                              from registry.npmjs.org). Default: warn only
+  --fail-on-unchecked-advisory
+                             Exit 1 if an advisory of the baseline could not be looked up
+                             again, for example because its package moved to a source that
+                             is not checked (default: on; not waived by
+                             --allow-unchecked-sources)
+  --no-fail-on-unchecked-advisory
+                             Only warn about those advisories
 
 Exit codes:
   0  Completed without exceeding failure thresholds
   1  Failure threshold exceeded (--fail-on or --fail-on-new), the lockfile does not
      match what npm would install (lockfile source findings), or compare found an
-     integrity change or a source not in --allowed-sources
+     integrity change, a source not in --allowed-sources, or a baseline advisory that
+     is no longer checked
   2  Invalid usage, unreadable lockfile, or incomplete scan (upstream failures unless
      --allow-partial; unchecked packages unless --allow-unchecked-sources)
 `;
@@ -199,6 +211,7 @@ const CLI_GATE_WORDING: SourceGateWording = {
   unverifiedOn: 'Pass --fail-on-unverified-integrity to fail on this.',
   unverifiedOff: 'Omit --fail-on-unverified-integrity to only warn.',
   uncheckedOff: 'Re-run with --allow-unchecked-sources to accept this.',
+  uncheckedAdvisoryOff: 'Pass --no-fail-on-unchecked-advisory to only warn.',
 };
 
 /**
@@ -331,6 +344,7 @@ export async function runCli(
   const prodOnly = parsed.flags['prod-only'] === true;
   const allowPartial = parsed.flags['allow-partial'] === true;
   const allowUncheckedSources = parsed.flags['allow-unchecked-sources'] === true;
+  const assumePublicUnresolved = parsed.flags['assume-public-unresolved'] === true;
   const excludeScopes = normalizeExcludedNamespaces(
     typeof parsed.flags['exclude-scope'] === 'string' ? parsed.flags['exclude-scope'] : undefined,
   );
@@ -361,6 +375,7 @@ export async function runCli(
         localOnly,
         excludeNamespaces: excludeScopes,
         allowUncheckedSources,
+        assumePublicUnresolved,
       });
 
       let rendered: string;
@@ -403,6 +418,7 @@ export async function runCli(
         localOnly,
         excludeNamespaces: excludeScopes,
         allowUncheckedSources,
+        assumePublicUnresolved,
       });
 
       const envelope: SnapshotEnvelope = {
@@ -460,6 +476,7 @@ export async function runCli(
         failOnIntegrityChange: readSwitch(parsed.flags, 'fail-on-integrity-change'),
         failOnSourceChange: readSwitch(parsed.flags, 'fail-on-source-change'),
         failOnUnverifiedIntegrity: readSwitch(parsed.flags, 'fail-on-unverified-integrity', false),
+        failOnUncheckedAdvisory: readSwitch(parsed.flags, 'fail-on-unchecked-advisory'),
         allowUncheckedSources,
       };
 
@@ -477,6 +494,7 @@ export async function runCli(
           localOnly,
           excludeNamespaces: excludeScopes,
           allowUncheckedSources,
+          assumePublicUnresolved,
         });
       }
 

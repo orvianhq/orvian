@@ -4,6 +4,18 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+### Correctness and coverage before v0.1.0 (2026-12-07)
+
+- **Advisories on packages that moved to an unchecked source were reported as resolved.** If a package with a known advisory moved to a registry mirror, git, a `file:` path or an entry without a `resolved` URL, the current scan no longer looked it up, and the comparison called the advisory "resolved". The same happened when the package was excluded by scope, the current scan was local-only, or the OSV lookup was incomplete. Such advisories are now `advisory_unchecked` ("no longer checked", not known to be fixed), listed in their own section of every output and counted in `summary.advisoriesNoLongerChecked`. `orvian compare` and the Action exit 1 on them by default, also with `--allow-unchecked-sources`; `--no-fail-on-unchecked-advisory` / `fail-on-unchecked-advisory: 'false'` only warns.
+- **Removed integrity was printed as "None".** The current value of an `integrity_changed` entry whose integrity was removed is now `(removed)`.
+- **Packages bundled inside public registry packages were not checked.** Entries marked `inBundle` have no `resolved` URL of their own. When the package that bundles them resolves from `registry.npmjs.org`, they are now checked against OSV by name and version (npm registry metadata is not used for them). Packages bundled by the project itself, or inside a private, git or file package, stay unchecked.
+- **Unchecked packages are classified by reason:** private registry or other host, git, file, no resolved URL, npm alias without resolved URL, bundled with unproven origin, unrecognised source.
+- **`--assume-public-unresolved`** (Action input `assume-public-unresolved`, default off) checks entries that record no source as `registry.npmjs.org` packages. Results are labelled assumed public in every output.
+- **Coverage in every output.** The table, JSON, Markdown and SARIF reports (and so the Action job summary) show a `Coverage:` line: checked (with bundled and assumed-public counts), not checked by reason, excluded by scope, and workspace or link entries. JSON adds a per-dependency `check` field and `scan.coverageSummary`; SARIF adds the coverage as run properties and tool notifications.
+- **Advisory counts.** One advisory that matches several versions of a package was counted once per version as "advisories". Reports now show distinct advisories, and the number of package-version matches when it differs (`stats.uniqueAdvisories`, `stats.uniqueAdvisorySeverityCounts`).
+- **Workspace folder entries without a `name` were dropped.** npm omits `name` for a workspace folder whose name matches its directory. Those entries were skipped, so their dependencies were not marked direct and had no introduction path (6 packages in npm/cli). They are now kept as workspace entries.
+- **Regression fixtures.** Unmodified lockfiles of six public repositories, pinned by commit, with tests for each coverage category, valid introduction paths, and what is sent over the network (`packages/core/test/fixtures/real-repos`).
+
 ### Security: internal security audit (2026-12-04)
 
 We ran an internal security review of this repository shortly after making it public. It was not an independent or third-party audit. It found the issues below, and all of them were fixed before any tagged release or npm publication. Each fix has a regression test that reproduces the original problem.

@@ -11,6 +11,7 @@ import {
   type PackageMetadata,
   type ScanSnapshot,
   type SeverityLevel,
+  type UnresolvedKind,
   type VulnerabilityFinding,
 } from './types';
 
@@ -24,6 +25,9 @@ export class SnapshotValidationError extends Error {
 const MAX_ITEMS = 100_000;
 const SOURCE_TYPES: readonly DependencySourceType[] = [
   'registry', 'private-registry', 'local', 'git', 'file', 'unknown',
+];
+const UNRESOLVED_KINDS: readonly UnresolvedKind[] = [
+  'bundled-public', 'alias', 'no-resolved', 'bundled-unknown', 'bundled-nonpublic',
 ];
 const SEVERITIES: readonly SeverityLevel[] = ['critical', 'high', 'medium', 'low', 'unknown'];
 const STATUSES: readonly ScanSnapshot['status'][] = ['scanning', 'complete', 'partial', 'cancelled', 'error'];
@@ -108,6 +112,9 @@ function dependency(v: unknown, p: string): DependencyRecord {
     versionCountForPackage: num(d.versionCountForPackage, `${p}.versionCountForPackage`, 1),
     hasInstallScriptInLockfile: bool(d.hasInstallScriptInLockfile, `${p}.hasInstallScriptInLockfile`, false),
     licenseFromLockfile: optStr(d.licenseFromLockfile, `${p}.licenseFromLockfile`),
+    ...(d.unresolvedKind === undefined
+      ? {}
+      : { unresolvedKind: oneOf(d.unresolvedKind, UNRESOLVED_KINDS, `${p}.unresolvedKind`) }),
     ...(claim
       ? {
           lockfileClaim: {
@@ -244,6 +251,9 @@ export function validateSnapshot(raw: unknown): ScanSnapshot {
     sourceLabel: optStr(s.sourceLabel, 'sourceLabel'),
     localOnly: s.localOnly === undefined ? undefined : bool(s.localOnly, 'localOnly'),
     excludedNamespaces: s.excludedNamespaces === undefined ? undefined : strList(s.excludedNamespaces, 'excludedNamespaces'),
+    ...(s.assumePublicUnresolved === undefined
+      ? {}
+      : { assumePublicUnresolved: bool(s.assumePublicUnresolved, 'assumePublicUnresolved') }),
     createdAt: optStr(s.createdAt, 'createdAt') ?? '',
     completedAt: optStr(s.completedAt, 'completedAt'),
     status: oneOf(s.status, STATUSES, 'status', 'complete'),

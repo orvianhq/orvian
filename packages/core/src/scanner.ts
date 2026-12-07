@@ -4,12 +4,15 @@ import { fetchNpmPackageMetadata } from './npmClient';
 import { queryOsvVulnerabilities } from './osvClient';
 import {
   integrityConflicts,
-  matchesExcludedNamespace,
   normalizeExcludedNamespaces,
 } from './security';
 import {
+  ASSUME_PUBLIC_HINT,
+  ASSUMED_PUBLIC_NOTE,
   computeCoverage,
   describeNotChecked,
+  hasUnresolvedNotChecked,
+  isNpmMetadataCheckable,
   NOT_CHECKED_EXPLANATION,
   NOT_CHECKED_PREFIX,
 } from './coverage';
@@ -91,6 +94,11 @@ export interface RunScanOptions {
   sourceLabel?: string;
   /** Accept packages that cannot be checked (mirrors, git, ...) without marking the scan partial */
   allowUncheckedSources?: boolean;
+  /**
+   * Check entries with no recorded source (no "resolved" value) as public npm registry
+   * packages. Off by default: their names may be private. Results are labelled assumed-public.
+   */
+  assumePublicUnresolved?: boolean;
   onUpdate?: (snapshot: ScanSnapshot, progress: ScanProgress) => void;
   now?: () => string;
 }
@@ -138,11 +146,16 @@ function finalizeStatus(
   return { status: reasons.length > 0 ? 'partial' : 'complete', reasons };
 }
 
-function coverageWarning(coverage: CoverageSummary | undefined): string[] {
-  if (!coverage || coverage.notChecked === 0) return [];
-  return [
-    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.`,
-  ];
+function coverageWarning(coverage: CoverageSummary | undefined, assumePublicUnresolved: boolean): string[] {
+  const warnings: string[] = [];
+  if (coverage?.assumedPublic) warnings.push(ASSUMED_PUBLIC_NOTE);
+  if (!coverage || coverage.notChecked === 0) return warnings;
+  warnings.push(
+    `${NOT_CHECKED_PREFIX} ${describeNotChecked(coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), the CLI and GitHub Action accept it with --allow-unchecked-sources (Action input allow-unchecked-sources: true); the packages are still listed as not checked.${
+      hasUnresolvedNotChecked(coverage) && !assumePublicUnresolved ? ` ${ASSUME_PUBLIC_HINT}` : ''
+    }`,
+  );
+  return warnings;
 }
 
 export async function runLockfileScan(
@@ -163,7 +176,10 @@ export async function runLockfileScan(
 
   const parsed = await parseLockfileOffThread(rawText, fileName);
   const allowUncheckedSources = options.allowUncheckedSources ?? false;
-  const coverage = localOnly ? undefined : computeCoverage(parsed.dependencies, excludedNamespaces);
+  const assumePublicUnresolved = options.assumePublicUnresolved ?? false;
+  const coverage = localOnly
+    ? undefined
+    : computeCoverage(parsed.dependencies, excludedNamespaces, { assumePublicUnresolved });
   const createdAt = now();
   const id = createScanId();
 
@@ -183,14 +199,13 @@ export async function runLockfileScan(
   const warnings = [
     ...parsed.warnings,
     ...parsed.issues.map((i) => i.message),
-    ...coverageWarning(coverage),
+    ...coverageWarning(coverage, assumePublicUnresolved),
   ];
 
   const queryableCount = localOnly
     ? 0
-    : parsed.dependencies.filter(
-        (d) =>
-          d.sourceType === 'registry' && !matchesExcludedNamespace(d.name, excludedNamespaces),
+    : parsed.dependencies.filter((d) =>
+        isNpmMetadataCheckable(d, excludedNamespaces, { assumePublicUnresolved }),
       ).length;
 
   let osvDone = localOnly;
@@ -223,6 +238,7 @@ export async function runLockfileScan(
     coverage,
     incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : undefined,
     allowUncheckedSources: allowUncheckedSources || undefined,
+    assumePublicUnresolved: assumePublicUnresolved || undefined,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -281,6 +297,7 @@ export async function runLockfileScan(
     cache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now,
   })
     .then((res) => {
@@ -318,6 +335,7 @@ export async function runLockfileScan(
     cache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now,
     onProgress: (completed, total, batch) => {
       if (batch.length > 0) {
@@ -406,9 +424,11 @@ export async function rescanSnapshotDependencies(
   const freshCache = new RequestCache({ persistence: null });
   const allowUncheckedSources =
     options.allowUncheckedSources ?? sourceSnapshot.allowUncheckedSources ?? false;
+  const assumePublicUnresolved =
+    options.assumePublicUnresolved ?? sourceSnapshot.assumePublicUnresolved ?? false;
   const coverage = localOnly
     ? undefined
-    : computeCoverage(sourceSnapshot.dependencies, excludedNamespaces);
+    : computeCoverage(sourceSnapshot.dependencies, excludedNamespaces, { assumePublicUnresolved });
   const createdAt = now();
   const id = createScanId();
 
@@ -429,14 +449,13 @@ export async function rescanSnapshotDependencies(
   };
   const warnings: string[] = [
     ...state.lockfileIssues.map((i) => i.message),
-    ...coverageWarning(coverage),
+    ...coverageWarning(coverage, assumePublicUnresolved),
   ];
 
   const queryableCount = localOnly
     ? 0
-    : sourceSnapshot.dependencies.filter(
-        (d) =>
-          d.sourceType === 'registry' && !matchesExcludedNamespace(d.name, excludedNamespaces),
+    : sourceSnapshot.dependencies.filter((d) =>
+        isNpmMetadataCheckable(d, excludedNamespaces, { assumePublicUnresolved }),
       ).length;
 
   let osvDone = localOnly;
@@ -469,6 +488,7 @@ export async function rescanSnapshotDependencies(
     coverage,
     incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : undefined,
     allowUncheckedSources: allowUncheckedSources || undefined,
+    assumePublicUnresolved: assumePublicUnresolved || undefined,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       sourceSnapshot.dependencies,
@@ -516,6 +536,7 @@ export async function rescanSnapshotDependencies(
     cache: freshCache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now,
   })
     .then((res) => {
@@ -545,6 +566,7 @@ export async function rescanSnapshotDependencies(
     cache: freshCache,
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
+    assumePublicUnresolved,
     now,
     onProgress: (completed, total, batch) => {
       if (batch.length > 0) {

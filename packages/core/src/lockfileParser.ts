@@ -15,6 +15,7 @@ import type {
   DependencySourceType,
   LockfileEntry,
   LockfileIssue,
+  UnresolvedKind,
 } from './types';
 
 export const MAX_LOCKFILE_BYTES = 15 * 1024 * 1024; // 15 MB
@@ -115,6 +116,55 @@ function classifySourceType(pkgPath: string, entry: RawLockfilePackage): Depende
   // No resolved URL (for example npm's omit-lockfile-registry-resolved option): the source
   // registry cannot be verified, so the package may be private. Never treat it as public.
   return 'unknown';
+}
+
+/** The folder whose node_modules holds this path: "" for the root, or a package or workspace path. */
+function parentPath(pkgPath: string): string {
+  const idx = pkgPath.lastIndexOf('/node_modules/');
+  return idx === -1 ? '' : pkgPath.slice(0, idx);
+}
+
+function isBundledEntry(entry: RawLockfilePackage | undefined): boolean {
+  return entry?.inBundle === true || entry?.bundled === true;
+}
+
+const UNRESOLVED_RANK: Record<UnresolvedKind, number> = {
+  'bundled-public': 0,
+  alias: 1,
+  'no-resolved': 2,
+  'bundled-unknown': 3,
+  'bundled-nonpublic': 4,
+};
+
+/**
+ * Why an entry with no "resolved" value has none. A bundled entry ships inside the tarball
+ * of the nearest ancestor that is not itself bundled (npm records no source for it). Only
+ * when that ancestor resolves from the public npm registry is the bundled copy's origin
+ * known: everything else stays unproven.
+ */
+function unresolvedKindAt(
+  entry: LockfileEntry,
+  rawEntryByPath: ReadonlyMap<string, RawLockfilePackage>,
+  entryByPath: ReadonlyMap<string, LockfileEntry>,
+): UnresolvedKind {
+  if (isBundledEntry(rawEntryByPath.get(entry.path))) {
+    let bundler = parentPath(entry.path);
+    while (bundler.includes('node_modules/') && isBundledEntry(rawEntryByPath.get(bundler))) {
+      bundler = parentPath(bundler);
+    }
+    // Bundled by the project itself or one of its workspaces: its source is not recorded.
+    if (!bundler.includes('node_modules/')) return 'bundled-unknown';
+    const parent = entryByPath.get(bundler);
+    if (!parent) return 'bundled-unknown';
+    if (parent.sourceType === 'registry') return 'bundled-public';
+    if (parent.sourceType === 'local' || (parent.sourceType === 'unknown' && !parent.resolvedUrl)) {
+      return 'bundled-unknown';
+    }
+    return 'bundled-nonpublic';
+  }
+  const pathName = extractNameFromPath(entry.path);
+  if (pathName && pathName !== entry.name) return 'alias';
+  return 'no-resolved';
 }
 
 function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map<string, string> {
@@ -329,7 +379,10 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     const explicitName =
       typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
 
-    if (!pathName && !explicitName && entry.link !== true) {
+    // A workspace folder entry ("packages/a") often has no "name": npm omits it when it
+    // matches the folder. Keep it (named by its path) so its dependencies count as direct.
+    const isFolderEntry = !pkgPath.includes('node_modules/');
+    if (!pathName && !explicitName && entry.link !== true && !isFolderEntry) {
       continue;
     }
 
@@ -482,6 +535,19 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     warnings.push(
       `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? 'entry' : 'entries'} in lockfile.`,
     );
+  }
+
+  // Entries with no recorded source: record why, keeping the least provable reason of a
+  // record's paths, so one unproven copy keeps the whole name@version unproven.
+  const entryByPath = new Map(entries.map((e) => [e.path, e]));
+  for (const entry of entries) {
+    if (entry.sourceType !== 'unknown' || entry.resolvedUrl) continue;
+    const record = byKey.get(entry.key);
+    if (!record || record.sourceType !== 'unknown' || record.resolvedUrl) continue;
+    const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
+    if (!record.unresolvedKind || UNRESOLVED_RANK[kind] > UNRESOLVED_RANK[record.unresolvedKind]) {
+      record.unresolvedKind = kind;
+    }
   }
 
   // Direct dependencies of the root and of every workspace / local folder, resolved with

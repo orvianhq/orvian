@@ -315,7 +315,7 @@ describe('Orvian Node 24 GitHub Action', () => {
     }
   });
 
-  it('only warns when the base cannot be read and fail-on-new and both gate checks are off', async () => {
+  it('only warns when the base cannot be read and fail-on-new and every gate check is off', async () => {
     const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
     try {
       const logs: string[] = [];
@@ -333,6 +333,7 @@ describe('Orvian Node 24 GitHub Action', () => {
           'INPUT_COMPARE-BASE': 'true',
           'INPUT_FAIL-ON-INTEGRITY-CHANGE': 'false',
           'INPUT_FAIL-ON-SOURCE-CHANGE': 'false',
+          'INPUT_FAIL-ON-UNCHECKED-ADVISORY': 'false',
         },
       });
       expect(code).toBe(0);
