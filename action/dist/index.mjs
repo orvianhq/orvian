@@ -3744,6 +3744,13 @@ async function runGitHubActionUnchecked(options, log) {
       `${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
     );
   }
+  const scriptChanges = diff?.metadataChanges.filter((c) => c.kind === "install_script_changed") ?? [];
+  if (scriptChanges.length > 0) {
+    command(
+      "warning",
+      `Install scripts added or changed compared with the base branch: ${scriptChanges.map((c) => `${c.packageName}@${c.relevantVersion}`).join(", ")}. They run on npm install; review them before merging. See the job summary.`
+    );
+  }
   const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
   if (lockfileIssueCount > 0) {
     command(

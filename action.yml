@@ -1,5 +1,5 @@
 name: 'Orvian Dependency Check'
-description: 'Statically inspect npm package-lock.json dependencies, match OSV advisories, inspect npm metadata and compare pull request changes without installing untrusted packages.'
+description: 'Check npm lockfile changes in pull requests for OSV advisories and source, integrity and install-script changes, without installing anything.'
 author: 'Orvian'
 
 branding:

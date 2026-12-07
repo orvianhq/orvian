@@ -355,6 +355,17 @@ async function runGitHubActionUnchecked(
     );
   }
 
+  // Install scripts run on npm install, so a pull request that adds or changes one is worth
+  // a visible annotation, not only a line in the job summary. It is a warning, not a failure.
+  const scriptChanges = diff?.metadataChanges.filter((c) => c.kind === 'install_script_changed') ?? [];
+  if (scriptChanges.length > 0) {
+    command(
+      'warning', `Install scripts added or changed compared with the base branch: ${scriptChanges
+        .map((c) => `${c.packageName}@${c.relevantVersion}`)
+        .join(', ')}. They run on npm install; review them before merging. See the job summary.`,
+    );
+  }
+
   const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
   if (lockfileIssueCount > 0) {
     command(
