@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.2.0",
+  version: "0.1.0",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -485,9 +485,8 @@ function uncheckedGuidance(coverage, state, syntax) {
     );
   }
   if (!state.allowUncheckedSources) {
-    out.push(
-      `Once the rest is expected, ${syntax.allowUnchecked} to accept it; the packages stay listed as not checked.`
-    );
+    const accept = assumable === 0 ? `When that is expected, ${syntax.allowUnchecked} to accept them` : hosted + other === 0 ? `Otherwise, ${syntax.allowUnchecked} to accept them unchecked` : `Once the rest is expected, ${syntax.allowUnchecked} to accept it`;
+    out.push(`${accept}; the packages stay listed as not checked.`);
   }
   return out;
 }
