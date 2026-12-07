@@ -46,7 +46,9 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
+          # No registry-url: with it, setup-node writes an .npmrc that authenticates with
+          # NODE_AUTH_TOKEN (a placeholder when unset), which can be sent instead of the
+          # trusted-publishing (OIDC) exchange. npm uses registry.npmjs.org by default.
 
       - name: Check versions
         env:
@@ -75,10 +77,25 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Show package contents
-        working-directory: packages/cli
-        run: npm pack --dry-run
+      - name: Check the package as npm will publish it
+        # Fails if npm would auto-correct package.json, if the packed package.json lacks
+        # bin.orvian, or if the CLI does not run from the packed tarball (npx, empty dir).
+        run: scripts/check-cli-package.sh
 
-      - name: Publish with provenance
+      - name: Check trusted publishing prerequisites
+        run: |
+          set -euo pipefail
+          # The OIDC request variables exist only with `id-token: write`. Values are not printed.
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || { echo "::error::No OIDC token available (id-token: write missing)"; exit 1; }
+          test -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" || { echo "::error::No OIDC token available (id-token: write missing)"; exit 1; }
+          # No token-based auth: no NODE_AUTH_TOKEN, no _authToken in any npm config.
+          test -z "${NODE_AUTH_TOKEN:-}" || { echo "::error::NODE_AUTH_TOKEN is set; trusted publishing must not use a token"; exit 1; }
+          if npm config list --json | grep -q '_authToken'; then
+            echo "::error::An npm _authToken is configured; trusted publishing must not use a token"; exit 1
+          fi
+
+      - name: Publish with provenance (trusted publishing)
         working-directory: packages/cli
-        run: npm publish --provenance --access public
+        # npm exchanges the GitHub OIDC token for a short-lived publish credential, because
+        # this repository, workflow file and environment are registered on npmjs.com.
+        run: npm publish --provenance --access public --ignore-scripts

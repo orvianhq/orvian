@@ -4,7 +4,7 @@
   "description": "Static dependency analysis, OSV advisory matching, npm metadata inspection and snapshot comparison for npm lockfiles.",
   "type": "module",
   "bin": {
-    "orvian": "./dist/orvian.mjs"
+    "orvian": "dist/orvian.mjs"
   },
   "files": [
     "dist",
@@ -27,7 +27,7 @@
   "homepage": "https://orvianlabs.dev/cli",
   "repository": {
     "type": "git",
-    "url": "https://github.com/orvianhq/orvian.git",
+    "url": "git+https://github.com/orvianhq/orvian.git",
     "directory": "packages/cli"
   },
   "bugs": {
