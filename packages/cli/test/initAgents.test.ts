@@ -55,7 +55,7 @@ describe('orvian init agents', () => {
     const first = await Promise.all(['CLAUDE.md', 'AGENTS.md', '.agents/rules/orvian.md'].map(read));
     const again = await run(['--yes']);
     expect(again.code).toBe(0);
-    expect(again.out).toMatch(/up to date\. Nothing written/);
+    expect(again.out).toMatch(/Nothing to change\. Nothing written/);
     const second = await Promise.all(['CLAUDE.md', 'AGENTS.md', '.agents/rules/orvian.md'].map(read));
     expect(second).toEqual(first);
   });
@@ -159,17 +159,22 @@ describe('orvian init agents', () => {
     [['--agent'], /requires a value/],
     [['--format', 'json'], /requires a value|Unknown option --format/],
     [['--fail-on=high'], /Unknown option --fail-on/],
-    [['extra'], /Usage: orvian init agents/],
+    [['extra'], /Usage: orvian init/],
   ])('rejects bad usage %j', async (args, message) => {
     const { code, err } = await run(args);
     expect(code).toBe(2);
     expect(err).toMatch(message);
   });
 
-  it('rejects "orvian init" without "agents"', async () => {
+  it('rejects an unknown "orvian init" part', async () => {
     let err = '';
-    const code = await runCli(['init'], { stdout: () => {}, stderr: (t) => (err += t), cwd: dir });
+    const code = await runCli(['init', 'cursor'], { stdout: () => {}, stderr: (t) => (err += t), cwd: dir });
     expect(code).toBe(2);
-    expect(err).toMatch(/Usage: orvian init agents/);
+    expect(err).toMatch(/Usage: orvian init \[github \| agents\]/);
+  });
+
+  it('tells agents not to pipe the scan and to check versions with npm view', () => {
+    expect(AGENT_INSTRUCTIONS).toMatch(/Never pipe it through\n`head`, `tail`/);
+    expect(AGENT_INSTRUCTIONS).toContain('`npm view <package> versions`');
   });
 });

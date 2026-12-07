@@ -107,9 +107,25 @@ Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` t
 
 See [`packages/cli/README.md`](packages/cli/README.md) for all options.
 
+## Set up a project in one step
+
+Run this in the folder that has your `package-lock.json`:
+
+```bash
+npx @orvianlabs/cli init
+```
+
+It looks at the project (lockfile, git repository, `.github/`, agent files) and shows one combined diff of everything it would add, then asks once:
+
+- **`.github/workflows/orvian.yml`**: runs the Orvian Action on every pull request, pinned to the full commit SHA of the release (`orvianhq/orvian@<sha> # v0.1.2`), with `fetch-depth: 0`, `persist-credentials: false` and read-only `permissions: contents: read`. It fails a pull request that adds a high or critical advisory (`fail-on-new: high`) and keeps the Action's default source and integrity checks. If another workflow already uses `orvianhq/orvian`, none is added. An `orvian.yml` that was edited by hand is left alone; one that only differs in its pin is moved to the new release.
+- **Agent instructions**: the same as `orvian init agents` (below), for the agent files that already exist, or for all three if none do.
+- **A Claude Code hook** in `.claude/settings.json`, only with `--hook` (never by default, also not with `--yes`, because it keeps Claude from finishing while the scan fails). It is a `Stop` hook: when Claude is about to finish and `package-lock.json` has uncommitted changes, it runs `npx --yes @orvianlabs/cli@<this version> scan --fail-on high`. If the scan fails, the hook exits `2`, which makes Claude keep working with the scan output. If Claude is already continuing because of a stop hook, the hook lets it stop, so a problem it cannot fix does not loop. Other settings and hooks stay as they were; a settings file Orvian cannot rewrite without changing other lines is left alone, and the hook to add by hand is printed. The hook needs git and a POSIX shell (macOS, Linux, WSL).
+
+`--dry-run` shows the changes and writes nothing. `--yes` writes without asking (required outside a terminal). Running `init` again changes nothing that is already set up. It refuses to write through a symbolic link. `orvian init github` sets up only the workflow, `orvian init agents` only the instructions.
+
 ## AI coding agents
 
-`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high` after any dependency change, to fix a failing scan by updating along the advisory's introduction path to a fixed version (JSON only through a filter, for details), and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
+`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high` after any dependency change, to fix a failing scan by updating along the advisory's introduction path to a fixed version that `npm view <package> versions` lists (JSON only through a filter, for details), never to pipe the scan through `head` or `tail` (that hides its exit code), and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
 
 ```bash
 npx @orvianlabs/cli init agents
@@ -127,7 +143,7 @@ An MCP server is planned, not available.
 
 ## GitHub Action
 
-Pin the action to the full commit SHA of a release (for v0.1.1, the commit the `v0.1.1` tag points to, shown on the [release page](https://github.com/orvianhq/orvian/releases)). A SHA cannot be moved later, unlike a tag:
+Pin the action to the full commit SHA of a release (for v0.1.2, the commit the `v0.1.2` tag points to, shown on the [release page](https://github.com/orvianhq/orvian/releases)). A SHA cannot be moved later, unlike a tag:
 
 ```yaml
 permissions:
@@ -141,7 +157,7 @@ jobs:
         with:
           fetch-depth: 0 # required: the base branch must be in the checkout
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.1
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.2
         with:
           lockfile: package-lock.json
           compare-base: 'true'

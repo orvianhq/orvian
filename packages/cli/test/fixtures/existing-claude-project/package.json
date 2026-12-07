@@ -1,0 +1,11 @@
+{
+  "name": "acme-web",
+  "version": "2.3.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ms": "^2.1.3"
+  }
+}
