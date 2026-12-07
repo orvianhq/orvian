@@ -65,7 +65,7 @@ Run `orvian --help` for the full option list.
 
 ## AI coding agents
 
-`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high --format json` after any dependency change, to fix a failing scan by updating the package that introduces the advisory to a fixed version, and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
+`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high` after any dependency change, to fix a failing scan by updating along the advisory's introduction path to a fixed version (JSON only through a filter, for details), and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
 
 ```bash
 npx @orvianlabs/cli init agents

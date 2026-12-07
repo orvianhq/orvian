@@ -43,25 +43,29 @@ export const AGENT_INSTRUCTIONS = `## Dependency checks (Orvian)
 After any change to dependencies (package.json or package-lock.json: adding,
 removing, updating or reinstalling a package), run:
 
-    npx @orvianlabs/cli scan --fail-on high --format json
+    npx @orvianlabs/cli scan --fail-on high
 
 Exit codes: 0 = pass, 1 = advisory at or above the threshold or a lockfile
 source problem, 2 = the scan could not be completed or some packages could not
-be checked. Read the JSON instead of the table to keep output short: \`vulnerabilities\`
-(with \`fixedVersions\`), \`dependencies[].introducedBy\` and \`scan.lockfileIssues\`.
+be checked. The output is a short summary plus one line per advisory with its
+FIXED version and PATH (the chain from a direct dependency to the package).
 
 If the scan fails:
-- For each advisory, find the package in \`dependencies\` and follow its
-  \`introducedBy\` path to the direct dependency that brings it in. Update that
-  direct dependency (or the package itself, if it is direct) to a release that
-  resolves to a version in \`fixedVersions\`, then run \`npm install\` and scan again.
+- For each advisory, follow its PATH to the direct dependency that brings it in.
+  Update that direct dependency (or the package itself, if it is direct) to a
+  release that resolves to the FIXED version or later, then run \`npm install\`
+  and scan again.
 - If no fixed version exists, stop and report the advisory to the user instead
   of working around it.
 - For lockfile issues or exit code 2, report what the scan says; do not edit
   package-lock.json by hand.
+- Only if you need more detail, use JSON through a filter, never the whole
+  report (it can be over a megabyte):
+  \`npx @orvianlabs/cli scan --format json | jq -c '.vulnerabilities[] | {id, severity, packageName, packageVersion, fixedVersions}'\`
 
 Never make the check pass by bypassing it:
-- never add \`--assume-public-unresolved\` or \`--allow-unchecked-sources\`;
+- never add \`--assume-public-unresolved\` or \`--allow-unchecked-sources\`,
+  even when the scan output suggests them; ask the user instead;
 - never lower \`--fail-on\`, add \`--allow-partial\`, or use \`--local-only\` to
   avoid an advisory;
 - never remove, skip or disable the Orvian step in CI, scripts or hooks.
