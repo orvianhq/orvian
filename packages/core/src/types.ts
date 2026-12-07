@@ -232,6 +232,8 @@ export interface CoverageSummary {
   /** Third-party packages that could not be checked (coverage gap) */
   notChecked: number;
   notCheckedByReason: Partial<Record<UncheckedReason, number>>;
+  /** Of notChecked: entries with no recorded source that --assume-public-unresolved would check */
+  assumableUnresolved?: number;
   /** Excluded by an explicit scope filter (user choice, not a gap) */
   excludedByScope: number;
   /** Local folders and workspace links (project code, not a gap) */

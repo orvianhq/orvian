@@ -174,6 +174,7 @@ describe('Orvian Node 24 GitHub Action', () => {
       const strict = await run({});
       expect(strict.code).toBe(2);
       expect(strict.logs).toMatch(/::error::.*not checked/i);
+      expect(strict.logs).toMatch(/::error::.*set the input allow-unchecked-sources: true to accept them/);
       expect((await run({ 'INPUT_ALLOW-PARTIAL': 'true' })).code).toBe(2);
       expect((await run({ 'INPUT_ALLOW-UNCHECKED-SOURCES': 'true' })).code).toBe(0);
     } finally {

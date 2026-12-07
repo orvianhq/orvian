@@ -2,7 +2,7 @@
 // "no longer checked" rule for baseline advisories the current scan could not look up.
 import { describe, expect, it } from 'vitest';
 import { RequestCache } from '../src/cache';
-import { checkBasis, computeCoverage, coverageLine, dependencyCheckStatus, uncheckedReason } from '../src/coverage';
+import { checkBasis, CLI_GUIDANCE, computeCoverage, coverageLine, dependencyCheckStatus, uncheckedGuidance, uncheckedReason } from '../src/coverage';
 import { compareSnapshots } from '../src/diffEngine';
 import { exportSnapshotToJson, exportSnapshotToMarkdown, exportSnapshotToSarif } from '../src/exporter';
 import { formatDiffTable, formatScanTable } from '../src/formatters';
@@ -101,6 +101,18 @@ describe('classifying entries without a resolved URL', () => {
     for (const name of ['gitdep', 'filedep', 'corp', 'odd']) expect(checkBasis(dep(deps, name), on)).toBeUndefined();
   });
 
+  it('says what to do for each kind of unchecked package', () => {
+    const c = computeCoverage(deps, []);
+    expect(uncheckedGuidance(c, {}, CLI_GUIDANCE)).toEqual([
+      '3 of them record no source. If they come from the public npm registry (registry.npmjs.org), re-run with --assume-public-unresolved to check them; their names and versions are then sent to OSV and npm, and results are labelled assumed public.',
+      '1 resolves from a private registry, mirror or other host, which Orvian does not query. Review them where they are hosted.',
+      '4 come from git, a file path, a bundle inside a non-public package or an unrecognised source, which cannot be looked up. Review them by hand.',
+      'Once the rest is expected, re-run with --allow-unchecked-sources to accept it; the packages stay listed as not checked.',
+    ]);
+    const assumed = computeCoverage(deps, [], { assumePublicUnresolved: true });
+    expect(uncheckedGuidance(assumed, { assumePublicUnresolved: true }, CLI_GUIDANCE)[0]).toMatch(/^1 resolves from a private registry/);
+  });
+
   it('counts every category in the coverage summary', () => {
     expect(computeCoverage(deps, [])).toEqual({
       checked: 3,
@@ -116,6 +128,7 @@ describe('classifying entries without a resolved URL', () => {
         'private-registry': 1,
         'unrecognized-source': 1,
       },
+      assumableUnresolved: 3,
       excludedByScope: 0,
       local: 2,
     });

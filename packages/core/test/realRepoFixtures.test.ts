@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { RequestCache } from '../src/cache';
-import { computeCoverage, coverageLine } from '../src/coverage';
+import { ACTION_GUIDANCE, CLI_GUIDANCE, computeCoverage, coverageLine, notCheckedMessage } from '../src/coverage';
 import { parsePackageLock } from '../src/lockfileParser';
 import { runLockfileScan } from '../src/scanner';
 import type { CoverageSummary, DependencyRecord, UnresolvedKind } from '../src/types';
@@ -67,6 +67,7 @@ const EXPECTED: Array<{
     byDefault: coverage(340, {
       notChecked: 653,
       notCheckedByReason: { 'no-resolved-url': 483, bundled: 170 },
+      assumableUnresolved: 653,
       local: 32,
     }),
     assumingPublic: coverage(993, { assumedPublic: 653, local: 32 }),
@@ -74,7 +75,7 @@ const EXPECTED: Array<{
   {
     repo: 'microsoft/vscode-test',
     kinds: { 'no-resolved': 159 },
-    byDefault: coverage(106, { notChecked: 159, notCheckedByReason: { 'no-resolved-url': 159 } }),
+    byDefault: coverage(106, { notChecked: 159, notCheckedByReason: { 'no-resolved-url': 159 }, assumableUnresolved: 159 }),
     assumingPublic: coverage(265, { assumedPublic: 159 }),
   },
   {
@@ -133,6 +134,22 @@ describe('real-repository lockfile fixtures', () => {
       });
     });
   }
+
+  it('tells npm/cli users how many were not checked, why, and what to do', () => {
+    const c = computeCoverage(parse('npm/cli').dependencies, []);
+    expect(notCheckedMessage(c, {}, CLI_GUIDANCE)).toBe(
+      'Not checked: 653 packages (no resolved URL, registry not recorded: 483, bundled, origin not proven: 170). ' +
+        'Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities. ' +
+        '653 of them record no source. If they come from the public npm registry (registry.npmjs.org), re-run with --assume-public-unresolved to check them; ' +
+        'their names and versions are then sent to OSV and npm, and results are labelled assumed public. ' +
+        'Otherwise, re-run with --allow-unchecked-sources to accept them unchecked; the packages stay listed as not checked.',
+    );
+    const action = notCheckedMessage(c, {}, ACTION_GUIDANCE);
+    expect(action).toMatch(/set the input assume-public-unresolved: true/);
+    expect(action).not.toMatch(/--/);
+    // Nothing left to suggest once the user has assumed public and accepted the rest.
+    expect(notCheckedMessage(c, { assumePublicUnresolved: true, allowUncheckedSources: true }, CLI_GUIDANCE)).not.toMatch(/re-run/);
+  });
 
   it('marks dependencies of nameless workspace folders as direct (npm/cli workspaces/libnpmorg -> aproba)', () => {
     const aproba = parse('npm/cli').dependencies.find((d) => d.name === 'aproba')!;

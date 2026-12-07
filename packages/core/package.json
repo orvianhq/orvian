@@ -1,6 +1,6 @@
 {
   "name": "@orvianlabs/core",
-  "version": "0.2.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Platform-independent npm lockfile analysis core shared by the Orvian CLI, GitHub Action and web app.",
   "license": "Apache-2.0",

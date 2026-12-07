@@ -2,7 +2,13 @@
 
 Static dependency inventory, OSV advisory matching, npm registry metadata inspection and snapshot comparison for npm `package-lock.json` (versions 2 and 3).
 
-> Not yet published to npm. Build from source: see the [repository README](https://github.com/orvianhq/orvian#cli).
+`@orvianlabs/cli` is the only official package, published with npm provenance from github.com/orvianhq/orvian.
+
+```bash
+npm install --global @orvianlabs/cli
+# or, without installing
+npx @orvianlabs/cli scan
+```
 
 Documentation: https://orvianlabs.dev/cli
 

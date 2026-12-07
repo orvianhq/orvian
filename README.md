@@ -6,7 +6,9 @@ Orvian never installs, imports or executes the packages it analyzes.
 
 Website: https://orvianlabs.dev
 
-> Orvian is in early development. Interfaces may change before 1.0. `@orvianlabs/cli` is **not yet published to npm** and there are no tagged releases yet.
+> Orvian is in early development. Interfaces may change before 1.0.
+>
+> `@orvianlabs/cli` is the only official package, published with npm provenance from github.com/orvianhq/orvian.
 
 ## What is in this repository
 
@@ -51,7 +53,17 @@ User names, passwords, query strings and fragments are removed from `resolved` v
 
 ## CLI
 
-Requires Node.js 22 or newer. Until the package is on npm, build it from source:
+Requires Node.js 22 or newer.
+
+```bash
+npm install --global @orvianlabs/cli
+orvian --help
+
+# or run it once without installing
+npx @orvianlabs/cli scan --lockfile package-lock.json
+```
+
+`@orvianlabs/cli` is the only official package, published with npm provenance from github.com/orvianhq/orvian. To build from source instead:
 
 ```bash
 git clone https://github.com/orvianhq/orvian.git
@@ -97,7 +109,7 @@ See [`packages/cli/README.md`](packages/cli/README.md) for all options.
 
 ## GitHub Action
 
-There are no release tags yet. Pin the action to a full commit SHA from this repository:
+Pin the action to the full commit SHA of a release (for v0.1.0, the commit the `v0.1.0` tag points to, shown on the [release page](https://github.com/orvianhq/orvian/releases)). A SHA cannot be moved later, unlike a tag:
 
 ```yaml
 permissions:
@@ -111,7 +123,7 @@ jobs:
         with:
           fetch-depth: 0 # required: the base branch must be in the checkout
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha>
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.0
         with:
           lockfile: package-lock.json
           compare-base: 'true'

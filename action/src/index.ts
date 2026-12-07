@@ -14,7 +14,7 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvianlabs/core/exporter';
-import { describeNotChecked, NOT_CHECKED_EXPLANATION } from '@orvianlabs/core/coverage';
+import { ACTION_GUIDANCE, notCheckedMessage } from '@orvianlabs/core/coverage';
 import {
   DEFAULT_ALLOWED_SOURCES,
   parseAllowedSources,
@@ -399,7 +399,7 @@ async function runGitHubActionUnchecked(
   const reasons = current.incompleteReasons ?? (current.status === 'partial' ? ['upstream'] : []);
   if (reasons.includes('unchecked-sources') && current.coverage) {
     command(
-      'error', `Not checked: ${describeNotChecked(current.coverage)}. ${NOT_CHECKED_EXPLANATION}. If that is expected (for example, a company npm mirror or git dependencies), set allow-unchecked-sources: true; the packages will still be listed as not checked.`,
+      'error', notCheckedMessage(current.coverage, current, ACTION_GUIDANCE),
     );
     return 2;
   }
