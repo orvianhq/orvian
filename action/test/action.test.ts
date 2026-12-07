@@ -422,6 +422,40 @@ describe('Orvian Node 24 GitHub Action', () => {
       }
     }
 
+    it('warns, without failing, when a version bump adds an install script', async () => {
+      const at = (v: string) =>
+        JSON.stringify({
+          name: 'pr',
+          lockfileVersion: 3,
+          packages: {
+            '': { dependencies: { lodash: v } },
+            'node_modules/lodash': {
+              version: v,
+              resolved: `https://registry.npmjs.org/lodash/-/lodash-${v}.tgz`,
+              integrity: sha(v === '4.17.20' ? 'A' : 'B'),
+            },
+          },
+        });
+      const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+        const url = String(input);
+        const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });
+        if (url.endsWith('/v1/querybatch')) {
+          const body = JSON.parse(String(init?.body)) as { queries: unknown[] };
+          return json({ results: body.queries.map(() => ({ vulns: [] })) });
+        }
+        const v = url.includes('4.17.21') ? '4.17.21' : '4.17.20';
+        return json({
+          name: 'lodash',
+          version: v,
+          dist: { integrity: sha(v === '4.17.20' ? 'A' : 'B') },
+          ...(v === '4.17.21' ? { scripts: { postinstall: 'node x.js' } } : {}),
+        });
+      });
+      const { code, logs } = await runPr(at('4.17.20'), at('4.17.21'), { 'INPUT_LOCAL-ONLY': 'false' }, fetchImpl);
+      expect(logs).toMatch(/::warning::Install scripts added or changed compared with the base branch: lodash@4\.17\.21/);
+      expect(code).toBe(0);
+    });
+
     it('fails (exit 1) by default when integrity changes at the same version', async () => {
       const { code, logs } = await runPr(
         lock('registry.npmjs.org', sha('A')),

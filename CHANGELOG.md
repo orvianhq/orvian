@@ -4,6 +4,14 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
+First release: `@orvianlabs/cli` 0.1.0 on npm, published with npm provenance from this repository by `.github/workflows/release.yml`, and the GitHub Action `orvianhq/orvian` at tag `v0.1.0`. `@orvianlabs/cli` is the only official package. Everything below was fixed or added before this release; nothing earlier was published or tagged.
+
+- **Install:** `npm install --global @orvianlabs/cli` or `npx @orvianlabs/cli scan`. Requires Node.js 22 or newer.
+- **Action:** pin `orvianhq/orvian` to the full commit SHA of the `v0.1.0` tag, with `actions/checkout` `fetch-depth: 0`.
+- **Not supported:** lockfile v1, Yarn, pnpm and Bun lockfiles. The Action writes a job summary; it does not post pull request comments.
+
 ### Correctness and coverage before v0.1.0 (2026-12-07)
 
 - **Advisories on packages that moved to an unchecked source were reported as resolved.** If a package with a known advisory moved to a registry mirror, git, a `file:` path or an entry without a `resolved` URL, the current scan no longer looked it up, and the comparison called the advisory "resolved". The same happened when the package was excluded by scope, the current scan was local-only, or the OSV lookup was incomplete. Such advisories are now `advisory_unchecked` ("no longer checked", not known to be fixed), listed in their own section of every output and counted in `summary.advisoriesNoLongerChecked`. `orvian compare` and the Action exit 1 on them by default, also with `--allow-unchecked-sources`; `--no-fail-on-unchecked-advisory` / `fail-on-unchecked-advisory: 'false'` only warns.
@@ -11,6 +19,7 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 - **Packages bundled inside public registry packages were not checked.** Entries marked `inBundle` have no `resolved` URL of their own. When the package that bundles them resolves from `registry.npmjs.org`, they are now checked against OSV by name and version (npm registry metadata is not used for them). Packages bundled by the project itself, or inside a private, git or file package, stay unchecked.
 - **Unchecked packages are classified by reason:** private registry or other host, git, file, no resolved URL, npm alias without resolved URL, bundled with unproven origin, unrecognised source.
 - **`--assume-public-unresolved`** (Action input `assume-public-unresolved`, default off) checks entries that record no source as `registry.npmjs.org` packages. Results are labelled assumed public in every output.
+- **Install script changes are annotated in pull requests.** When a pull request adds or changes a package's install scripts (found from npm registry metadata, so not with `local-only`), the Action now adds a warning annotation naming the packages, besides the job summary entry. It does not fail the check.
 - **What to do about unchecked packages.** Every "Not checked" message now says what to do for each kind: how many record no source and can be checked with `--assume-public-unresolved` if they are public, how many come from a private registry or mirror (review them there), how many come from git, file or other sources (review by hand), and when `--allow-unchecked-sources` accepts the rest. The CLI's error names CLI flags; the Action's error names Action inputs. JSON adds `coverageSummary.assumableUnresolved`.
 - **Coverage in every output.** The table, JSON, Markdown and SARIF reports (and so the Action job summary) show a `Coverage:` line: checked (with bundled and assumed-public counts), not checked by reason, excluded by scope, and workspace or link entries. JSON adds a per-dependency `check` field and `scan.coverageSummary`; SARIF adds the coverage as run properties and tool notifications.
 - **Advisory counts.** One advisory that matches several versions of a package was counted once per version as "advisories". Reports now show distinct advisories, and the number of package-version matches when it differs (`stats.uniqueAdvisories`, `stats.uniqueAdvisorySeverityCounts`).
@@ -97,7 +106,7 @@ A review of #31–#34 (2026-12-04) found the following. Each fix has a regressio
 - Reports show three dependency scopes (production, optional, development) instead of two.
 - `--allow-partial` only covers upstream API failures.
 
-Initial public source release. Version `0.2.0` in the package manifests; not yet tagged and not published to npm.
+Initial public source release. The package manifests said `0.2.0` until the first release, which was published as `0.1.0`.
 
 ### Core (`packages/core`)
 - npm `package-lock.json` v2/v3 parser with dependency paths (`introducedBy`) and production/development classification.
