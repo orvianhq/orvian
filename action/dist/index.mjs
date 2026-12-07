@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.1.0",
+  version: "0.1.1",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };

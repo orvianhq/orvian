@@ -63,6 +63,24 @@ If a package's resolved values are shown as `[redacted]` in both the baseline sn
 
 Run `orvian --help` for the full option list.
 
+## AI coding agents
+
+`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high` after any dependency change, to fix a failing scan by updating along the advisory's introduction path to a fixed version (JSON only through a filter, for details), and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
+
+```bash
+npx @orvianlabs/cli init agents
+```
+
+| Agent | File |
+| --- | --- |
+| Claude Code | `CLAUDE.md` |
+| Codex | `AGENTS.md` |
+| Antigravity | `.agents/rules/orvian.md` (with `trigger: always_on` frontmatter) |
+
+Orvian only changes the text between its `<!-- orvian:agent-instructions:start -->` and `<!-- orvian:agent-instructions:end -->` markers and leaves the rest of each file as it was. It shows what it will change and asks first; `--yes` skips the question (needed outside a terminal), `--agent claude,codex` picks files. Running it again changes nothing unless the instructions changed. It refuses to write through a symbolic link, into a file with damaged markers, or into an existing `.agents/rules/orvian.md` it did not write. Antigravity also reads `AGENTS.md`, so `--agent antigravity` alone is enough if you only use Antigravity.
+
+An MCP server is planned, not available.
+
 ## Packages that are not checked
 
 Only packages whose lockfile entry proves they come from the public npm registry are looked up: those resolved from `registry.npmjs.org`, and copies bundled inside such a package (checked against OSV by name and version). Packages from registry mirrors, private registries, git, local tarballs, without a `resolved` URL, npm aliases without one, and packages bundled by the project itself are not sent anywhere and are listed as `Not checked`, by reason. Every output format includes a `Coverage:` line with these counts. If any exist the scan is `partial` and exits `2`, unless you pass `--allow-unchecked-sources` (they remain listed as not checked).

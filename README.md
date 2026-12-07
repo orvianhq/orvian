@@ -107,9 +107,27 @@ Exit codes: `0` completed within thresholds, `1` a `--fail-on`/`--fail-on-new` t
 
 See [`packages/cli/README.md`](packages/cli/README.md) for all options.
 
+## AI coding agents
+
+`orvian init agents` writes instructions that tell an AI coding agent to run `npx @orvianlabs/cli scan --fail-on high` after any dependency change, to fix a failing scan by updating along the advisory's introduction path to a fixed version (JSON only through a filter, for details), and never to pass the check with `--assume-public-unresolved`, `--allow-unchecked-sources`, a lower threshold or by disabling it.
+
+```bash
+npx @orvianlabs/cli init agents
+```
+
+| Agent | File |
+| --- | --- |
+| Claude Code | `CLAUDE.md` |
+| Codex | `AGENTS.md` |
+| Antigravity | `.agents/rules/orvian.md` (with `trigger: always_on` frontmatter) |
+
+Orvian only changes the text between its `<!-- orvian:agent-instructions:start -->` and `<!-- orvian:agent-instructions:end -->` markers and leaves the rest of each file as it was. It shows what it will change and asks first; `--yes` skips the question (needed outside a terminal), `--agent claude,codex` picks files. Running it again changes nothing unless the instructions changed. It refuses to write through a symbolic link, into a file with damaged markers, or into an existing `.agents/rules/orvian.md` it did not write. Antigravity also reads `AGENTS.md`, so `--agent antigravity` alone is enough if you only use Antigravity.
+
+An MCP server is planned, not available.
+
 ## GitHub Action
 
-Pin the action to the full commit SHA of a release (for v0.1.0, the commit the `v0.1.0` tag points to, shown on the [release page](https://github.com/orvianhq/orvian/releases)). A SHA cannot be moved later, unlike a tag:
+Pin the action to the full commit SHA of a release (for v0.1.1, the commit the `v0.1.1` tag points to, shown on the [release page](https://github.com/orvianhq/orvian/releases)). A SHA cannot be moved later, unlike a tag:
 
 ```yaml
 permissions:
@@ -123,7 +141,7 @@ jobs:
         with:
           fetch-depth: 0 # required: the base branch must be in the checkout
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.0
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.1
         with:
           lockfile: package-lock.json
           compare-base: 'true'
