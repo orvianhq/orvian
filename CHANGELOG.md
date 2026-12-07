@@ -4,6 +4,11 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+- **`orvian init agents`** writes or updates instructions for AI coding agents: `CLAUDE.md` (Claude Code), `AGENTS.md` (Codex) and `.agents/rules/orvian.md` (Antigravity, with `trigger: always_on` frontmatter). The instructions say to run `npx @orvianlabs/cli scan --fail-on high --format json` after dependency changes, to fix failures by updating to a fixed version along the introduction path, and never to bypass the check. Only the section between Orvian's markers is changed; the command shows a diff and asks first (`--yes` to skip, required outside a terminal; `--agent` to pick files), is idempotent, and refuses symbolic links, damaged markers and an Antigravity rule file it did not write.
+- **Action metadata:** the `action.yml` description is shorter than 125 characters, as GitHub Marketplace requires. No change to the Action's behaviour.
+
 ## [0.1.0] - 2026-12-07
 
 First release: `@orvianlabs/cli` 0.1.0 on npm, published with npm provenance from this repository by `.github/workflows/release.yml`, and the GitHub Action `orvianhq/orvian` at tag `v0.1.0`. `@orvianlabs/cli` is the only official package. Everything below was fixed or added before this release; nothing earlier was published or tagged.

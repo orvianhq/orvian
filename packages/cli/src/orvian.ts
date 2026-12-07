@@ -8,6 +8,13 @@ import {
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
 } from '@orvianlabs/core/exporter';
+import {
+  InitAgentsError,
+  formatPlanDiff,
+  parseAgentList,
+  planAgentFiles,
+  writePlans,
+} from './initAgents';
 import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
 
 const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
@@ -37,6 +44,11 @@ export interface CliIo {
   stderr: (text: string) => void;
   fetchImpl?: typeof fetch;
   cwd?: string;
+  /**
+   * Asks a yes/no question. Undefined when no one can answer (stdin is not a
+   * terminal): commands that need confirmation then require --yes.
+   */
+  confirm?: (question: string) => Promise<boolean>;
 }
 
 interface SnapshotEnvelope {
@@ -52,12 +64,18 @@ Usage:
   orvian scan [options]
   orvian snapshot [options]
   orvian compare <baseline.json> [current.json | --lockfile <path>] [options]
+  orvian init agents [--agent <list>] [--yes]
   orvian --help | --version
 
 Commands:
   scan       Parse a lockfile, match OSV advisories and inspect npm metadata
   snapshot   Capture a full JSON snapshot file for deterministic comparison
   compare    Compare a baseline snapshot against a newer snapshot or lockfile
+  init agents
+             Write or update instructions for AI coding agents (CLAUDE.md for
+             Claude Code, AGENTS.md for Codex, .agents/rules/orvian.md for
+             Antigravity) telling them to run the scan after dependency changes.
+             Only the Orvian section is changed; shows a diff and asks first
 
 Options:
   --lockfile <path>          Path to package-lock.json (default: ./package-lock.json)
@@ -79,6 +97,10 @@ Options:
                              Only use it if every such package is public.
   -h, --help                 Show this help text
   -v, --version              Show CLI version
+
+Init agents options:
+  --agent <list>             Comma-separated: claude, codex, antigravity (default: all)
+  --yes                      Write without asking (required when not run in a terminal)
 
 Compare options (source and integrity checks, as in the GitHub Action):
   --allowed-sources <hosts>  Comma-separated hosts that changed or newly added dependencies
@@ -159,6 +181,7 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     'fail-on-new',
     'exclude-scope',
     'allowed-sources',
+    'agent',
   ]);
 
   let i = 0;
@@ -313,12 +336,24 @@ async function emitOutput(content: string, outputPath: string | undefined, cwd: 
   }
 }
 
+async function askInTerminal(question: string): Promise<boolean> {
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await rl.question(question);
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
 export async function runCli(
   argv: readonly string[],
   io: CliIo = {
     stdout: (t) => process.stdout.write(t),
     stderr: (t) => process.stderr.write(t),
     cwd: process.cwd(),
+    confirm: process.stdin.isTTY ? askInTerminal : undefined,
   },
 ): Promise<number> {
   const cwd = io.cwd ?? process.cwd();
@@ -352,6 +387,10 @@ export async function runCli(
   const outputPath = typeof parsed.flags.output === 'string' ? parsed.flags.output : undefined;
   const lockfileFlag =
     typeof parsed.flags.lockfile === 'string' ? parsed.flags.lockfile : undefined;
+
+  if (parsed.command === 'init') {
+    return runInitAgents(parsed, cwd, io);
+  }
 
   try {
     if (parsed.command === 'scan') {
@@ -558,6 +597,55 @@ export async function runCli(
     } else {
       io.stderr(`Error: ${sanitizeText(err instanceof Error ? err.message : String(err))}\n`);
     }
+    return 2;
+  }
+}
+
+async function runInitAgents(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<number> {
+  if (parsed.positionals[0] !== 'agents' || parsed.positionals.length > 1) {
+    io.stderr('Error: Usage: orvian init agents [--agent claude,codex,antigravity] [--yes]\n');
+    return 2;
+  }
+  const known = new Set(['agent', 'yes']);
+  const unknown = Object.keys(parsed.flags).filter((k) => !known.has(k));
+  if (unknown.length > 0) {
+    io.stderr(`Error: Unknown option --${unknown[0]} for "orvian init agents".\n`);
+    return 2;
+  }
+  const agentFlag = parsed.flags.agent;
+  if (agentFlag === true) {
+    io.stderr('Error: Option --agent requires a value.\n');
+    return 2;
+  }
+  const yes = parsed.flags.yes === true;
+
+  try {
+    const targets = parseAgentList(typeof agentFlag === 'string' ? agentFlag : undefined);
+    const plans = await planAgentFiles(cwd, targets);
+    io.stdout(plans.map(formatPlanDiff).join('\n'));
+
+    const changes = plans.filter((p) => p.action !== 'unchanged');
+    if (changes.length === 0) {
+      io.stdout('\nAll agent instructions are up to date. Nothing written.\n');
+      return 0;
+    }
+    if (!yes) {
+      if (!io.confirm) {
+        io.stderr('\nNot written: no terminal to confirm in. Re-run with --yes to write these changes.\n');
+        return 2;
+      }
+      const ok = await io.confirm(`\nWrite ${changes.length === 1 ? 'this change' : `these ${changes.length} changes`}? [y/N] `);
+      if (!ok) {
+        io.stdout('Nothing written.\n');
+        return 0;
+      }
+    }
+    await writePlans(changes);
+    io.stdout(`\nWrote ${changes.map((p) => p.target.file).join(', ')}.\n`);
+    return 0;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    io.stderr(`Error: ${sanitizeText(message)}${err instanceof InitAgentsError ? '' : ' (no further files written)'}\n`);
     return 2;
   }
 }
