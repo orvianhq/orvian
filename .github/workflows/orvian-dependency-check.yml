@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'package-lock.json'
+      - '.github/workflows/orvian-dependency-check.yml'
   push:
     branches:
       - main
