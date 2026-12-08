@@ -1,4 +1,8 @@
-# Orvian
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/orvian-wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/orvian-wordmark-light.svg">
+  <img alt="Orvian" src=".github/assets/orvian-wordmark-light.svg" height="36">
+</picture>
 
 Static dependency analysis for npm `package-lock.json` files. Orvian lists every locked package, shows how it was introduced, matches versions against published [OSV](https://osv.dev) advisories, reports npm registry metadata (deprecations, install scripts) and compares snapshots over time.
 
