@@ -118,7 +118,7 @@ Without `--local-only`, package names and versions are sent to `api.osv.dev` and
 ## Safety
 
 - Never installs, imports or executes analyzed packages.
-- Excludes packages from non-public registries from external lookups and strips URL credentials. Values whose credentials cannot be separated safely are shown and stored only as `[redacted]`, with nothing computed from them. scp-style git values keep only the user `git`. See the [repository README](https://github.com/orvianhq/orvian#credentials-in-resolved-urls).
+- Excludes packages from non-public registries from external lookups and strips URL credentials. Values whose credentials cannot be separated safely are shown and stored only as `[redacted]`, with nothing computed from them. scp-style git values keep only the user `git`. See [SECURITY.md](https://github.com/orvianhq/orvian/blob/main/SECURITY.md#credentials-in-resolved-urls).
 
 ## License
 
