@@ -20,6 +20,10 @@ jobs:
   dependency-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # GitHub Actions disallows the secrets context in step-level `if:` conditions, so
+      # expose only a boolean flag (never the key itself) to guard fork PRs cleanly.
+      ORVIAN_APP_CONFIGURED: ${{ secrets.ORVIAN_APP_PRIVATE_KEY != '' && vars.ORVIAN_APP_CLIENT_ID != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,6 +32,8 @@ jobs:
           persist-credentials: false
 
       # Runs the action from this checkout (the committed action/dist bundle).
+      # Intentionally does not set continue-on-error so a failed scan fails the job;
+      # downstream reporting steps use `!cancelled()` / `always()` to run regardless.
       - name: Run Orvian scan
         id: orvian
         uses: ./
@@ -36,6 +42,131 @@ jobs:
           fail-on: none
           fail-on-new: high
           compare-base: 'true'
+
+      # Mint the App token only after the scan completes so it is scoped solely to the
+      # Checks API call. Skipped on fork PRs where secrets are unavailable.
+      # Uses v3.4.0 because v2 does not support the `client-id` input (requires `app-id`)
+      # and still targets Node 20.
+      - name: Generate GitHub App token
+        id: app-token
+        if: env.ORVIAN_APP_CONFIGURED == 'true' && !cancelled() && (steps.orvian.outcome == 'success' || steps.orvian.outcome == 'failure')
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.ORVIAN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ORVIAN_APP_PRIVATE_KEY }}
+          permission-checks: write
+
+      - name: Post GitHub Check Run
+        if: steps.app-token.outputs.token != '' && !cancelled()
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN_OUTCOME: ${{ steps.orvian.outcome }}
+          MARKDOWN_REPORT: ${{ steps.orvian.outputs.markdown-report }}
+          VULNERABILITY_COUNT: ${{ steps.orvian.outputs.vulnerability-count }}
+          NEW_ADVISORY_COUNT: ${{ steps.orvian.outputs.new-advisory-count }}
+          SCAN_STATUS: ${{ steps.orvian.outputs.scan-status }}
+          BASE_COMPARED: ${{ steps.orvian.outputs.base-compared }}
+        run: |
+          node <<'EOF'
+          const fs = require('node:fs');
+
+          const MAX_SUMMARY_CHARS = 65535;
+          const TRUNCATION_NOTE =
+            '\n\n_Report truncated to fit the GitHub Check Run summary limit. See the workflow run summary and uploaded JSON artifact for the full report._';
+
+          async function main() {
+            const token = process.env.APP_TOKEN;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const apiUrl = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+            const headSha = process.env.HEAD_SHA;
+            const detailsUrl = process.env.DETAILS_URL;
+            const outcome = process.env.SCAN_OUTCOME;
+            const mdPath = process.env.MARKDOWN_REPORT;
+            const vulnCount = process.env.VULNERABILITY_COUNT || '0';
+            const newCount = process.env.NEW_ADVISORY_COUNT || '0';
+            const scanStatus = process.env.SCAN_STATUS || '';
+            const baseCompared = process.env.BASE_COMPARED === 'true';
+
+            if (!token || !repo || !headSha) {
+              throw new Error('Missing required environment variables for posting GitHub Check Run.');
+            }
+
+            const conclusion = outcome === 'success' ? 'success' : 'failure';
+            const advisoryWord = vulnCount === '1' ? 'advisory' : 'advisories';
+
+            let title;
+            if (conclusion === 'success') {
+              title = baseCompared
+                ? `Lockfile review passed (${newCount} new, ${vulnCount} total OSV ${advisoryWord})`
+                : `Lockfile review passed (${vulnCount} OSV ${advisoryWord})`;
+            } else if (!scanStatus) {
+              title = 'Lockfile review failed';
+            } else if (scanStatus === 'partial') {
+              title = 'Lockfile review failed (incomplete scan)';
+            } else {
+              title = baseCompared
+                ? `Lockfile review failed (${newCount} new, ${vulnCount} total OSV ${advisoryWord})`
+                : `Lockfile review failed (${vulnCount} OSV ${advisoryWord})`;
+            }
+
+            let summary = '';
+            if (mdPath && fs.existsSync(mdPath)) {
+              summary = fs.readFileSync(mdPath, 'utf8').trim();
+            }
+            if (!summary) {
+              summary =
+                conclusion === 'success'
+                  ? 'Orvian lockfile scan completed without producing a Markdown report.'
+                  : 'Orvian lockfile scan failed before producing a Markdown report. See the workflow run logs for details.';
+            }
+            if (summary.length > MAX_SUMMARY_CHARS) {
+              let keep = MAX_SUMMARY_CHARS - TRUNCATION_NOTE.length;
+              if (keep > 0 && summary.charCodeAt(keep - 1) >= 0xd800 && summary.charCodeAt(keep - 1) <= 0xdbff) {
+                keep -= 1;
+              }
+              summary = `${summary.slice(0, keep)}${TRUNCATION_NOTE}`;
+            }
+
+            const response = await fetch(`${apiUrl}/repos/${repo}/check-runs`, {
+              method: 'POST',
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'orvian-dependency-check',
+              },
+              body: JSON.stringify({
+                name: 'Orvian Lockfile Review',
+                head_sha: headSha,
+                details_url: detailsUrl || undefined,
+                status: 'completed',
+                conclusion,
+                output: {
+                  title,
+                  summary,
+                },
+              }),
+            });
+
+            if (!response.ok) {
+              const body = await response.text();
+              throw new Error(`GitHub Checks API returned HTTP ${response.status}: ${body.slice(0, 500)}`);
+            }
+
+            const created = await response.json();
+            console.log(`Posted Check Run #${created.id} (${created.name}: ${created.conclusion}) for ${headSha}.`);
+          }
+
+          main().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
 
       - name: Upload JSON report
         if: always() && steps.orvian.outputs.json-report != ''
