@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 112" fill="none">
+  <g transform="translate(8, 8) scale(0.09375)">
+    <path fill="#FFFFFF" fill-rule="evenodd" d="M 512 186 A 326 326 0 1 1 512 838 A 326 326 0 1 1 512 186 Z M 512 344 C 420 344 346 418 346 510 C 346 554 364 596 396 626 C 432 661 468 706 498 766 C 502 774 506 780 512 786 C 518 780 522 774 526 766 C 556 706 592 661 628 626 C 660 596 678 554 678 510 C 678 418 604 344 512 344 Z"/>
+  </g>
+  <text x="120" y="76" fill="#FFFFFF" font-family="Geist, Inter, -apple-system, BlinkMacSystemFont, sans-serif" font-size="68" font-weight="600" letter-spacing="-0.04em">orvian</text>
+</svg>
