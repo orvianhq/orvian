@@ -236,7 +236,7 @@ function computeDependencyPaths(
   dependencies: DependencyRecord[],
   adjacency: ReadonlyMap<string, Set<string>>,
 ): void {
-  const maxDepth = 10;
+  const maxDepth = 50;
   const maxPathsPerNode = 3;
 
   const pathsByKey = new Map<string, string[][]>();
@@ -344,6 +344,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
       `Lockfile contains ${packageEntries.length.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`,
     );
   }
+  packageEntries.sort(([a], [b]) => a.localeCompare(b));
 
   const rootPkg = (rawPackages as Record<string, unknown>)[''] as RawLockfilePackage | undefined;
   const projectName =
@@ -444,6 +445,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
       : undefined;
 
     const resolvedVersion = version || 'unknown';
+    const sanitizedResolved = stripUrlCredentials(entry.resolved);
     const key =
       sourceType === 'local' || sourceType === 'file' || resolvedVersion === 'unknown'
         ? `${actualName}@${resolvedVersion}#${pkgPath}`
@@ -469,7 +471,6 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
         ? { name: claimedName, version: claimedVersion }
         : undefined;
 
-    const sanitizedResolved = stripUrlCredentials(entry.resolved);
     const lockfileEntry: LockfileEntry = {
       path: pkgPath,
       key,
@@ -498,11 +499,17 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
           existing.specifier = specifier;
         }
       }
-      // A package is only dev / optional if every path to it is.
+      // A package is only dev / optional / peer / bundled / extraneous if every path to it is.
       if (entry.dev !== true) existing.dev = false;
       if (entry.optional !== true) existing.optional = false;
       if (entry.devOptional !== true) existing.devOptional = false;
+      if (entry.peer !== true) existing.peer = false;
+      if (entry.bundled !== true && entry.inBundle !== true) existing.bundled = false;
+      if (entry.extraneous !== true) existing.extraneous = false;
       if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
+      if (!existing.licenseFromLockfile) {
+        existing.licenseFromLockfile = extractLicenseString(entry.license);
+      }
     } else {
       byKey.set(key, {
         key,
@@ -537,17 +544,63 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     );
   }
 
-  // Entries with no recorded source: record why, keeping the least provable reason of a
-  // record's paths, so one unproven copy keeps the whole name@version unproven.
+  // Resolve per-record sourceType, resolvedUrl, integrity, and unresolvedKind across all
+  // paths of each DependencyRecord in sorted-path order so output never depends on
+  // lockfile key order and a provably public copy can never mask an unproven or non-public
+  // copy (private-registry, git, no resolved URL, etc.) of the same name@version.
+  entries.sort((a, b) => a.path.localeCompare(b.path));
   const entryByPath = new Map(entries.map((e) => [e.path, e]));
-  for (const entry of entries) {
-    if (entry.sourceType !== 'unknown' || entry.resolvedUrl) continue;
-    const record = byKey.get(entry.key);
-    if (!record || record.sourceType !== 'unknown' || record.resolvedUrl) continue;
-    const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
-    if (!record.unresolvedKind || UNRESOLVED_RANK[kind] > UNRESOLVED_RANK[record.unresolvedKind]) {
-      record.unresolvedKind = kind;
+
+  function entrySourceRank(
+    entry: LockfileEntry,
+  ): { rank: number; unresolvedKind?: UnresolvedKind } {
+    if (entry.sourceType === 'local') return { rank: -1 };
+    if (entry.sourceType === 'registry') return { rank: 0 };
+    if (entry.sourceType === 'unknown' && !entry.resolvedUrl) {
+      const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
+      // bundled-public is provably from a public registry tarball; keep a sibling
+      // registry copy at rank 0 so npm metadata and registry integrity still run.
+      if (kind === 'bundled-public') return { rank: 0, unresolvedKind: kind };
+      return { rank: 1 + UNRESOLVED_RANK[kind], unresolvedKind: kind };
     }
+    if (entry.sourceType === 'unknown') return { rank: 6 };
+    if (entry.sourceType === 'private-registry') return { rank: 7 };
+    if (entry.sourceType === 'git') return { rank: 8 };
+    return { rank: 9 };
+  }
+
+  const entriesByKey = new Map<string, LockfileEntry[]>();
+  for (const entry of entries) {
+    let list = entriesByKey.get(entry.key);
+    if (!list) {
+      list = [];
+      entriesByKey.set(entry.key, list);
+    }
+    list.push(entry);
+  }
+
+  for (const [recordKey, record] of byKey) {
+    const keyEntries = entriesByKey.get(recordKey);
+    if (!keyEntries || keyEntries.length === 0) continue;
+    let chosenEntry = keyEntries[0]!;
+    let chosen = entrySourceRank(chosenEntry);
+    for (let i = 1; i < keyEntries.length; i++) {
+      const candidate = keyEntries[i]!;
+      const ranked = entrySourceRank(candidate);
+      if (
+        ranked.rank > chosen.rank ||
+        (ranked.rank === chosen.rank &&
+          chosenEntry.sourceType !== 'registry' &&
+          candidate.sourceType === 'registry')
+      ) {
+        chosenEntry = candidate;
+        chosen = ranked;
+      }
+    }
+    record.sourceType = chosenEntry.sourceType;
+    record.resolvedUrl = chosenEntry.resolvedUrl;
+    record.integrity = chosenEntry.integrity;
+    record.unresolvedKind = chosen.unresolvedKind;
   }
 
   // Direct dependencies of the root and of every workspace / local folder, resolved with
@@ -639,7 +692,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
     lockfileVersion,
     fileName,
     dependencies,
-    entries: entries.sort((a, b) => a.path.localeCompare(b.path)),
+    entries,
     dependencyEdges,
     issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings,

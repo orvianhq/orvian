@@ -45,7 +45,11 @@ function selectRepresentativeMetadata(
   metadataByKey: Readonly<Record<string, PackageMetadata>>,
 ): { dep: DependencyRecord; meta: PackageMetadata | undefined } | undefined {
   if (deps.length === 0) return undefined;
-  const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1]!;
+  const preferred =
+    deps.find((d) => d.sourceType === 'registry' && d.direct) ??
+    deps.find((d) => d.sourceType === 'registry') ??
+    deps.find((d) => d.direct) ??
+    deps[deps.length - 1]!;
   return { dep: preferred, meta: metadataByKey[preferred.key] };
 }
 

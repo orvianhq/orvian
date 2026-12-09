@@ -61,16 +61,18 @@ const EXPECTED: Array<{
   assumingPublic: CoverageSummary;
 }> = [
   {
-    // Root project "npm" bundles 170 packages; 483 other entries record no resolved URL.
+    // Root project "npm" bundles 179 packages (including 9 that also have a public registry
+    // copy at another path, kept unproven so one unproven copy is never masked); 483 other
+    // entries record no resolved URL.
     repo: 'npm/cli',
-    kinds: { 'bundled-unknown': 170, 'no-resolved': 483 },
-    byDefault: coverage(340, {
-      notChecked: 653,
-      notCheckedByReason: { 'no-resolved-url': 483, bundled: 170 },
-      assumableUnresolved: 653,
+    kinds: { 'bundled-unknown': 179, 'no-resolved': 483 },
+    byDefault: coverage(331, {
+      notChecked: 662,
+      notCheckedByReason: { 'no-resolved-url': 483, bundled: 179 },
+      assumableUnresolved: 662,
       local: 32,
     }),
-    assumingPublic: coverage(993, { assumedPublic: 653, local: 32 }),
+    assumingPublic: coverage(993, { assumedPublic: 662, local: 32 }),
   },
   {
     repo: 'microsoft/vscode-test',
@@ -138,9 +140,9 @@ describe('real-repository lockfile fixtures', () => {
   it('tells npm/cli users how many were not checked, why, and what to do', () => {
     const c = computeCoverage(parse('npm/cli').dependencies, []);
     expect(notCheckedMessage(c, {}, CLI_GUIDANCE)).toBe(
-      'Not checked: 653 packages (no resolved URL, registry not recorded: 483, bundled, origin not proven: 170). ' +
+      'Not checked: 662 packages (no resolved URL, registry not recorded: 483, bundled, origin not proven: 179). ' +
         'Orvian could not confirm these come from the public npm registry, so it did not check them for known vulnerabilities. ' +
-        '653 of them record no source. If they come from the public npm registry (registry.npmjs.org), re-run with --assume-public-unresolved to check them; ' +
+        '662 of them record no source. If they come from the public npm registry (registry.npmjs.org), re-run with --assume-public-unresolved to check them; ' +
         'their names and versions are then sent to OSV and npm, and results are labelled assumed public. ' +
         'Otherwise, re-run with --allow-unchecked-sources to accept them unchecked; the packages stay listed as not checked.',
     );
