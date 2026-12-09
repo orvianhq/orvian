@@ -4,10 +4,15 @@ import { BRAND } from '@orvianlabs/core/brand';
 import { RequestCache } from '@orvianlabs/core/cache';
 import { compareSnapshots } from '@orvianlabs/core/diffEngine';
 import {
+  exportMultiLockfileToJson,
+  exportMultiLockfileToMarkdown,
+  exportMultiLockfileToSarif,
   exportSnapshotToJson,
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
+  type MultiLockfileReportItem,
 } from '@orvianlabs/core/exporter';
+import { discoverLockfiles } from './discoverLockfiles';
 import { InitAgentsError, parseAgentList } from './initAgents';
 import {
   describeProject,
@@ -64,6 +69,18 @@ interface SnapshotEnvelope {
   snapshot: ScanSnapshot;
 }
 
+interface MultiSnapshotEnvelope {
+  kind: 'orvian-multi-snapshot';
+  schemaVersion: 1;
+  snapshots: Record<string, ScanSnapshot>;
+}
+
+type LoadedBaseline =
+  | { kind: 'single'; snapshot: ScanSnapshot }
+  | { kind: 'multi'; snapshots: Record<string, ScanSnapshot> };
+
+const EMPTY_LOCKFILE_TEXT = JSON.stringify({ lockfileVersion: 3, packages: { '': {} } });
+
 const HELP_TEXT = `${BRAND.name} CLI (${BRAND.version})
 Static dependency inventory, vulnerability analysis and snapshot comparison.
 
@@ -95,8 +112,10 @@ Commands:
              section is changed
 
 Options:
-  --lockfile <path>          Path to package-lock.json, pnpm-lock.yaml or yarn.lock
-                             (default: auto-detected in current directory)
+  --lockfile <path>          Path to a single lockfile (package-lock.json, pnpm-lock.yaml or
+                             yarn.lock). When omitted, discovers all lockfiles in the current
+                             directory and workspace subdirectories (skipping node_modules,
+                             .git, dist and vendor)
   --format <fmt>             Output format: table | json | markdown | sarif (scan)
                              or table | json | markdown (compare)
   --output <file>            Write output to file instead of stdout
@@ -281,36 +300,14 @@ function readSwitch(flags: ParsedArgs['flags'], name: string, fallback = true): 
   throw new Error(`Invalid value for --${name}: "${on}". Use true or false.`);
 }
 
-async function detectDefaultLockfile(cwd: string): Promise<string | undefined> {
-  for (const name of SUPPORTED_LOCKFILE_NAMES) {
-    const candidate = path.resolve(cwd, name);
-    try {
-      await fs.access(candidate);
-      return candidate;
-    } catch {
-      // try next supported lockfile
-    }
-  }
-  return undefined;
-}
-
-async function readLockfileText(lockfileFlag: string | undefined, cwd: string): Promise<{
+interface LockfileInput {
   rawText: string;
   fileName: string;
+  relPath: string;
   resolvedPath: string;
-}> {
-  let target: string;
-  if (lockfileFlag) {
-    target = path.resolve(cwd, lockfileFlag);
-  } else {
-    const detected = await detectDefaultLockfile(cwd);
-    if (!detected) {
-      throw new Error(
-        `Could not read lockfile: no supported lockfile (${SUPPORTED_LOCKFILE_NAMES.join(', ')}) found in "${cwd}". Specify one with --lockfile <path>.`,
-      );
-    }
-    target = detected;
-  }
+}
+
+async function readSingleLockfile(target: string, relPath: string): Promise<LockfileInput> {
   // Check the size before reading so an oversized file is never loaded into memory.
   const size = await fs.stat(target).then((st) => st.size).catch(() => undefined);
   if (size !== undefined && size > MAX_LOCKFILE_BYTES) {
@@ -330,11 +327,34 @@ async function readLockfileText(lockfileFlag: string | undefined, cwd: string): 
   return {
     rawText,
     fileName: path.basename(target),
+    relPath,
     resolvedPath: target,
   };
 }
 
-async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnapshot> {
+async function resolveTargetLockfiles(
+  lockfileFlag: string | undefined,
+  cwd: string,
+): Promise<LockfileInput[]> {
+  if (lockfileFlag) {
+    const target = path.resolve(cwd, lockfileFlag);
+    const rel = path.relative(cwd, target).split(path.sep).join('/') || path.basename(target);
+    return [await readSingleLockfile(target, rel)];
+  }
+  const discovered = await discoverLockfiles(cwd);
+  if (discovered.length === 0) {
+    throw new Error(
+      `Could not read lockfile: no supported lockfile (${SUPPORTED_LOCKFILE_NAMES.join(', ')}) found in "${cwd}". Specify one with --lockfile <path>.`,
+    );
+  }
+  const results: LockfileInput[] = [];
+  for (const rel of discovered) {
+    results.push(await readSingleLockfile(path.resolve(cwd, rel), rel));
+  }
+  return results;
+}
+
+async function readBaselineFile(filePath: string, cwd: string): Promise<LoadedBaseline> {
   const resolved = path.resolve(cwd, filePath);
   const size = await fs.stat(resolved).then((st) => st.size).catch(() => undefined);
   if (size !== undefined && size > MAX_SNAPSHOT_BYTES) {
@@ -358,17 +378,32 @@ async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnap
 
   if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
+    if (obj.kind === 'orvian-multi-snapshot' && obj.snapshots && typeof obj.snapshots === 'object' && !Array.isArray(obj.snapshots)) {
+      const snapshots: Record<string, ScanSnapshot> = Object.create(null);
+      for (const [relPath, snapVal] of Object.entries(obj.snapshots as Record<string, unknown>)) {
+        snapshots[relPath] = normalizeStoredSnapshot(validateSnapshot(snapVal));
+      }
+      return { kind: 'multi', snapshots };
+    }
     // Envelopes written by `orvian snapshot`, or bare snapshot objects; both are validated.
     if (obj.kind === 'orvian-snapshot') {
-      return normalizeStoredSnapshot(validateSnapshot(obj.snapshot));
+      return { kind: 'single', snapshot: normalizeStoredSnapshot(validateSnapshot(obj.snapshot)) };
     }
     if ('dependencies' in obj) {
-      return normalizeStoredSnapshot(validateSnapshot(parsed));
+      return { kind: 'single', snapshot: normalizeStoredSnapshot(validateSnapshot(parsed)) };
     }
   }
 
   throw new Error(
     `File "${resolved}" is not a valid Orvian snapshot. Create one with "orvian snapshot --output baseline.json".`,
+  );
+}
+
+async function readSnapshotFile(filePath: string, cwd: string): Promise<ScanSnapshot> {
+  const loaded = await readBaselineFile(filePath, cwd);
+  if (loaded.kind === 'single') return loaded.snapshot;
+  throw new Error(
+    `File "${path.resolve(cwd, filePath)}" is a multi-lockfile snapshot; omit the second snapshot file or compare against the workspace.`,
   );
 }
 
@@ -455,73 +490,162 @@ export async function runCli(
         return 2;
       }
 
-      const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
-      const snapshot = await runLockfileScan(rawText, fileName, {
-        cache: new RequestCache({ persistence: null }),
-        fetchImpl: io.fetchImpl,
-        localOnly,
-        excludeNamespaces: excludeScopes,
-        allowUncheckedSources,
-        assumePublicUnresolved,
-      });
+      const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
+      const cache = new RequestCache({ persistence: null });
+      const results: MultiLockfileReportItem[] = [];
+      for (const target of targets) {
+        const snapshot = await runLockfileScan(target.rawText, target.fileName, {
+          cache,
+          fetchImpl: io.fetchImpl,
+          localOnly,
+          excludeNamespaces: excludeScopes,
+          allowUncheckedSources,
+          assumePublicUnresolved,
+        });
+        results.push({ path: target.relPath, snapshot });
+      }
+
+      if (results.length === 1) {
+        const snapshot = results[0]!.snapshot;
+        let rendered: string;
+        if (format === 'json') {
+          rendered = exportSnapshotToJson(snapshot);
+        } else if (format === 'markdown') {
+          rendered = exportSnapshotToMarkdown(snapshot);
+        } else if (format === 'sarif') {
+          rendered = exportSnapshotToSarif(snapshot);
+        } else {
+          rendered = formatScanTable(snapshot, prodOnly);
+        }
+
+        await emitOutput(rendered, outputPath, cwd, io);
+
+        if (reportLockfileIssues(snapshot, io)) return 1;
+
+        const scanIncomplete = incompleteMessage(snapshot, allowPartial);
+        if (scanIncomplete) {
+          io.stderr(scanIncomplete);
+          return 2;
+        }
+
+        const breaches = countThresholdBreaches(snapshot, failOnRaw, prodOnly);
+        if (breaches > 0) {
+          io.stderr(
+            `Threshold exceeded: ${breaches} ${breaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnRaw}".\n`,
+          );
+          return 1;
+        }
+
+        return 0;
+      }
 
       let rendered: string;
       if (format === 'json') {
-        rendered = exportSnapshotToJson(snapshot);
+        rendered = exportMultiLockfileToJson(results);
       } else if (format === 'markdown') {
-        rendered = exportSnapshotToMarkdown(snapshot);
+        rendered = exportMultiLockfileToMarkdown(results);
       } else if (format === 'sarif') {
-        rendered = exportSnapshotToSarif(snapshot);
+        rendered = exportMultiLockfileToSarif(results);
       } else {
-        rendered = formatScanTable(snapshot, prodOnly);
+        rendered = results
+          .map((item) => `=== ${sanitizeText(item.path)} ===\n${formatScanTable(item.snapshot, prodOnly)}`)
+          .join('\n\n');
       }
 
       await emitOutput(rendered, outputPath, cwd, io);
 
-      if (reportLockfileIssues(snapshot, io)) return 1;
-
-      const scanIncomplete = incompleteMessage(snapshot, allowPartial);
-      if (scanIncomplete) {
-        io.stderr(scanIncomplete);
-        return 2;
+      let hasIssues = false;
+      let hasIncomplete = false;
+      let totalBreaches = 0;
+      for (const item of results) {
+        const prefix = `[${sanitizeText(item.path)}] `;
+        const count = item.snapshot.lockfileIssues?.length ?? 0;
+        if (count > 0) {
+          hasIssues = true;
+          io.stderr(
+            `${prefix}Lockfile source findings: ${count}. The lockfile does not match what the package manager would install; see the report.\n`,
+          );
+        }
+        const inc = incompleteMessage(item.snapshot, allowPartial);
+        if (inc) {
+          hasIncomplete = true;
+          io.stderr(`${prefix}${inc}`);
+        }
+        const breaches = countThresholdBreaches(item.snapshot, failOnRaw, prodOnly);
+        if (breaches > 0) {
+          totalBreaches += breaches;
+          io.stderr(
+            `${prefix}Threshold exceeded: ${breaches} ${breaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnRaw}".\n`,
+          );
+        }
       }
-
-      const breaches = countThresholdBreaches(snapshot, failOnRaw, prodOnly);
-      if (breaches > 0) {
-        io.stderr(
-          `Threshold exceeded: ${breaches} ${breaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnRaw}".\n`,
-        );
-        return 1;
-      }
-
+      if (hasIssues) return 1;
+      if (hasIncomplete) return 2;
+      if (totalBreaches > 0) return 1;
       return 0;
     }
 
     if (parsed.command === 'snapshot') {
-      const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
-      const snapshot = await runLockfileScan(rawText, fileName, {
-        cache: new RequestCache({ persistence: null }),
-        fetchImpl: io.fetchImpl,
-        localOnly,
-        excludeNamespaces: excludeScopes,
-        allowUncheckedSources,
-        assumePublicUnresolved,
-      });
+      const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
+      const cache = new RequestCache({ persistence: null });
+      const results: MultiLockfileReportItem[] = [];
+      for (const target of targets) {
+        const snapshot = await runLockfileScan(target.rawText, target.fileName, {
+          cache,
+          fetchImpl: io.fetchImpl,
+          localOnly,
+          excludeNamespaces: excludeScopes,
+          allowUncheckedSources,
+          assumePublicUnresolved,
+        });
+        results.push({ path: target.relPath, snapshot });
+      }
 
-      const envelope: SnapshotEnvelope = {
-        kind: 'orvian-snapshot',
+      if (results.length === 1) {
+        const snapshot = results[0]!.snapshot;
+        const envelope: SnapshotEnvelope = {
+          kind: 'orvian-snapshot',
+          schemaVersion: 1,
+          snapshot,
+        };
+        await emitOutput(JSON.stringify(envelope, null, 2), outputPath, cwd, io);
+
+        if (reportLockfileIssues(snapshot, io)) return 1;
+
+        const snapshotIncomplete = incompleteMessage(snapshot, allowPartial);
+        if (snapshotIncomplete) {
+          io.stderr(snapshotIncomplete);
+          return 2;
+        }
+        return 0;
+      }
+
+      const snapshots: Record<string, ScanSnapshot> = {};
+      for (const item of results) snapshots[item.path] = item.snapshot;
+      const envelope: MultiSnapshotEnvelope = {
+        kind: 'orvian-multi-snapshot',
         schemaVersion: 1,
-        snapshot,
+        snapshots,
       };
       await emitOutput(JSON.stringify(envelope, null, 2), outputPath, cwd, io);
 
-      if (reportLockfileIssues(snapshot, io)) return 1;
-
-      const snapshotIncomplete = incompleteMessage(snapshot, allowPartial);
-      if (snapshotIncomplete) {
-        io.stderr(snapshotIncomplete);
-        return 2;
+      let hasIssues = false;
+      let hasIncomplete = false;
+      for (const item of results) {
+        const prefix = `[${sanitizeText(item.path)}] `;
+        const count = item.snapshot.lockfileIssues?.length ?? 0;
+        if (count > 0) {
+          hasIssues = true;
+          io.stderr(`${prefix}Lockfile source findings: ${count}.\n`);
+        }
+        const inc = incompleteMessage(item.snapshot, allowPartial);
+        if (inc) {
+          hasIncomplete = true;
+          io.stderr(`${prefix}${inc}`);
+        }
       }
+      if (hasIssues) return 1;
+      if (hasIncomplete) return 2;
       return 0;
     }
 
@@ -564,15 +688,127 @@ export async function runCli(
       const failOnUnverifiedIntegrity = readSwitch(parsed.flags, 'fail-on-unverified-integrity', false);
       const failOnUncheckedAdvisory = readSwitch(parsed.flags, 'fail-on-unchecked-advisory');
 
-      const baseline = await readSnapshotFile(baselineArg, cwd);
+      const loadedBaseline = await readBaselineFile(baselineArg, cwd);
       const currentSnapshotArg = parsed.positionals[1];
+
+      // Multi-lockfile compare: triggered when baseline is a multi-snapshot or when multiple
+      // lockfiles are discovered in the workspace without `--lockfile`.
+      const isMultiCompare =
+        loadedBaseline.kind === 'multi' ||
+        (!currentSnapshotArg && !lockfileFlag && (await discoverLockfiles(cwd)).length > 1);
+
+      if (isMultiCompare && !currentSnapshotArg) {
+        const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
+        const cache = new RequestCache({ persistence: null });
+        const baselineMap: Record<string, ScanSnapshot> =
+          loadedBaseline.kind === 'multi'
+            ? loadedBaseline.snapshots
+            : { [loadedBaseline.snapshot.fileName]: loadedBaseline.snapshot };
+        const emptyBaseline = await runLockfileScan(EMPTY_LOCKFILE_TEXT, 'package-lock.json', {
+          cache,
+          localOnly: true,
+        });
+
+        const results: MultiLockfileReportItem[] = [];
+        for (const target of targets) {
+          const current = await runLockfileScan(target.rawText, target.fileName, {
+            cache,
+            fetchImpl: io.fetchImpl,
+            localOnly,
+            excludeNamespaces: excludeScopes,
+            allowUncheckedSources,
+            assumePublicUnresolved,
+          });
+          const base = baselineMap[target.relPath] ?? emptyBaseline;
+          const diff = compareSnapshots(base, current);
+          results.push({ path: target.relPath, snapshot: current, diff });
+        }
+
+        let rendered: string;
+        if (format === 'json') {
+          rendered = exportMultiLockfileToJson(results);
+        } else if (format === 'markdown') {
+          rendered = exportMultiLockfileToMarkdown(results);
+        } else {
+          rendered = results
+            .map((item) => `=== ${sanitizeText(item.path)} ===\n${formatDiffTable(item.diff!)}`)
+            .join('\n\n');
+        }
+        await emitOutput(rendered, outputPath, cwd, io);
+
+        let hasFailure = false;
+        let hasIncomplete = false;
+        for (const item of results) {
+          const prefix = `[${sanitizeText(item.path)}] `;
+          const diff = item.diff!;
+          const current = item.snapshot;
+          if (diff.summary.sourceChanges > 0) {
+            io.stderr(
+              `${prefix}Note: ${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? '' : 's'}; review them in the comparison.\n`,
+            );
+          }
+          if ((current.lockfileIssues?.length ?? 0) > 0) {
+            hasFailure = true;
+            io.stderr(`${prefix}Lockfile source findings: ${current.lockfileIssues!.length}.\n`);
+          }
+          const gate = runSourceGate(
+            diff,
+            current,
+            {
+              allowedSources:
+                explicitAllowedSources ??
+                parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat), '--allowed-sources'),
+              failOnIntegrityChange,
+              failOnSourceChange,
+              failOnUnverifiedIntegrity,
+              failOnUncheckedAdvisory,
+              allowUncheckedSources,
+            },
+            CLI_GATE_WORDING,
+          );
+          for (const message of gate.messages) {
+            io.stderr(`${prefix}${message.level === 'error' ? 'Error' : 'Warning'}: ${message.text}\n`);
+          }
+          if (gate.failed) hasFailure = true;
+          if (gate.unchecked) hasIncomplete = true;
+          const inc = incompleteMessage(current, allowPartial);
+          if (inc) {
+            hasIncomplete = true;
+            io.stderr(`${prefix}${inc}`);
+          }
+          const newBreaches = countNewAdvisoryThresholdBreaches(
+            diff,
+            current,
+            failOnNewRaw as FailThreshold,
+            prodOnly,
+          );
+          if (newBreaches > 0) {
+            hasFailure = true;
+            io.stderr(
+              `${prefix}Threshold exceeded: ${newBreaches} newly introduced ${newBreaches === 1 ? 'advisory' : 'advisories'} at or above "${failOnNewRaw}".\n`,
+            );
+          }
+        }
+        if (hasFailure) return 1;
+        if (hasIncomplete) return 2;
+        return 0;
+      }
+
+      const baseline =
+        loadedBaseline.kind === 'single'
+          ? loadedBaseline.snapshot
+          : (() => {
+              throw new Error(
+                'Multi-lockfile baseline cannot be compared against a single snapshot file argument.',
+              );
+            })();
 
       let current: ScanSnapshot;
       if (currentSnapshotArg) {
         current = await readSnapshotFile(currentSnapshotArg, cwd);
       } else {
-        const { rawText, fileName } = await readLockfileText(lockfileFlag, cwd);
-        current = await runLockfileScan(rawText, fileName, {
+        const [target] = await resolveTargetLockfiles(lockfileFlag, cwd);
+        current = await runLockfileScan(target!.rawText, target!.fileName, {
           cache: new RequestCache({ persistence: null }),
           fetchImpl: io.fetchImpl,
           localOnly,

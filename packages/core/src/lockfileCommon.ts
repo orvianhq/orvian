@@ -28,6 +28,53 @@ export const SUPPORTED_LOCKFILE_NAMES = [
 
 export type SupportedLockfileName = (typeof SUPPORTED_LOCKFILE_NAMES)[number];
 
+const SUPPORTED_LOCKFILE_SET = new Set<string>(SUPPORTED_LOCKFILE_NAMES);
+
+/** Directories skipped during automatic workspace/monorepo lockfile discovery. */
+export const IGNORED_DISCOVERY_DIRS: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'vendor',
+]);
+
+export function isSupportedLockfileName(fileName: string): fileName is SupportedLockfileName {
+  return SUPPORTED_LOCKFILE_SET.has(fileName);
+}
+
+export function shouldSkipDiscoveryDir(dirName: string): boolean {
+  return IGNORED_DISCOVERY_DIRS.has(dirName);
+}
+
+/**
+ * Filters and deterministically sorts candidate relative POSIX lockfile paths:
+ * - keeps only supported lockfile basenames (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`)
+ * - excludes paths traversing `..` or any ignored directory (`node_modules`, `.git`, `dist`, `vendor`)
+ * - deduplicates and sorts root-level files first, then by directory depth, then lexicographically
+ */
+export function filterAndSortLockfilePaths(relPaths: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const raw of relPaths) {
+    const normalized = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (!normalized) continue;
+    const segments = normalized.split('/');
+    if (segments.some((s) => !s || s === '.' || s === '..')) continue;
+    const base = segments[segments.length - 1]!;
+    if (!isSupportedLockfileName(base)) continue;
+    const dirs = segments.slice(0, -1);
+    if (dirs.some((d) => shouldSkipDiscoveryDir(d))) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    kept.push(normalized);
+  }
+  return kept.sort((a, b) => {
+    const depthDiff = a.split('/').length - b.split('/').length;
+    if (depthDiff !== 0) return depthDiff;
+    return a.localeCompare(b);
+  });
+}
+
 export type LockfileErrorCode =
   | 'FILE_TOO_LARGE'
   | 'INVALID_JSON'

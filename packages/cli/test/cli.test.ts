@@ -458,4 +458,158 @@ describe('Orvian CLI', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('discovers nested monorepo lockfiles across npm, pnpm, and yarn while skipping ignored dirs and symlinks', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-monorepo-'));
+    try {
+      const npmLock = JSON.stringify({
+        name: 'web',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'web', dependencies: { chalk: '5.3.0' } },
+          'node_modules/chalk': {
+            version: '5.3.0',
+            resolved: 'https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz',
+            integrity: `sha512-${'A'.repeat(86)}==`,
+          },
+        },
+      });
+      const pnpmLock = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-${'B'.repeat(86)}==}\nsnapshots:\n  lodash@4.17.21: {}\n`;
+      const yarnLock = `# yarn lockfile v1\n\nms@^2.1.3:\n  version "2.1.3"\n  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz"\n  integrity sha512-${'C'.repeat(86)}==\n`;
+
+      const writeRel = async (rel: string, content: string) => {
+        const full = path.join(tmpDir, rel);
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, content);
+      };
+
+      // Real nested workspace lockfiles
+      await writeRel('apps/web/package-lock.json', npmLock);
+      await writeRel('packages/api/pnpm-lock.yaml', pnpmLock);
+      await writeRel('tools/cli/yarn.lock', yarnLock);
+
+      // Decoy lockfiles inside ignored directories (must be skipped)
+      await writeRel('node_modules/decoy/package-lock.json', '{invalid json');
+      await writeRel('.git/package-lock.json', '{invalid json');
+      await writeRel('dist/package-lock.json', '{invalid json');
+      await writeRel('vendor/lib/yarn.lock', 'not a lockfile');
+
+      // Symlinked lockfile (must be skipped during auto-discovery)
+      await fs.mkdir(path.join(tmpDir, 'linked'), { recursive: true });
+      await fs.symlink(path.join(tmpDir, 'apps/web/package-lock.json'), path.join(tmpDir, 'linked/package-lock.json'));
+
+      // 1. JSON scan discovers all 3 lockfiles grouped by path
+      let jsonOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'json'], {
+          stdout: (t) => (jsonOut += t),
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      const parsed = JSON.parse(jsonOut);
+      expect(parsed.kind).toBe('orvian-multi-scan');
+      expect(parsed.summary.lockfileCount).toBe(3);
+      expect(parsed.summary.totalDependencies).toBe(3);
+      expect(parsed.lockfiles.map((l: { path: string }) => l.path)).toEqual([
+        'apps/web/package-lock.json',
+        'packages/api/pnpm-lock.yaml',
+        'tools/cli/yarn.lock',
+      ]);
+
+      // 2. Table, Markdown, and SARIF grouped output
+      let tableOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'table'], {
+          stdout: (t) => (tableOut += t),
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      expect(tableOut).toContain('=== apps/web/package-lock.json ===');
+      expect(tableOut).toContain('=== packages/api/pnpm-lock.yaml ===');
+      expect(tableOut).toContain('=== tools/cli/yarn.lock ===');
+
+      let mdOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'markdown'], {
+          stdout: (t) => (mdOut += t),
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      expect(mdOut).toContain('# Orvian Dependency Report (3 lockfiles)');
+      expect(mdOut).toContain('## `packages/api/pnpm-lock.yaml`');
+
+      let sarifOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'sarif'], {
+          stdout: (t) => (sarifOut += t),
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      const sarif = JSON.parse(sarifOut);
+      expect(sarif.runs).toHaveLength(3);
+
+      // 3. Explicit --lockfile filters to a single file and preserves single-lockfile format
+      let singleOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'json', '--lockfile', 'apps/web/package-lock.json'], {
+          stdout: (t) => (singleOut += t),
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      const single = JSON.parse(singleOut);
+      expect(single.kind).toBeUndefined();
+      expect(single.scan.lockfileFormat).toBe('npm');
+      expect(single.dependencies).toHaveLength(1);
+
+      // 4. Multi-lockfile snapshot + diff catches integrity tampering in one nested lockfile
+      const snapPath = path.join(tmpDir, 'baseline.json');
+      expect(
+        await runCli(['snapshot', '--local-only', '--output', snapPath], {
+          stdout: () => {},
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+      const snapJson = JSON.parse(await fs.readFile(snapPath, 'utf8'));
+      expect(snapJson.kind).toBe('orvian-multi-snapshot');
+      expect(Object.keys(snapJson.snapshots).sort()).toEqual([
+        'apps/web/package-lock.json',
+        'packages/api/pnpm-lock.yaml',
+        'tools/cli/yarn.lock',
+      ]);
+
+      // Unchanged -> exit 0
+      expect(
+        await runCli(['diff', snapPath, '--local-only'], {
+          stdout: () => {},
+          stderr: () => {},
+          cwd: tmpDir,
+        }),
+      ).toBe(0);
+
+      // Tamper integrity in packages/api/pnpm-lock.yaml -> exit 1 with lockfile path prefix
+      await writeRel('packages/api/pnpm-lock.yaml', pnpmLock.replace('B'.repeat(86), 'D'.repeat(86)));
+      let diffOut = '';
+      let diffErr = '';
+      expect(
+        await runCli(['diff', snapPath, '--local-only', '--format', 'json'], {
+          stdout: (t) => (diffOut += t),
+          stderr: (t) => (diffErr += t),
+          cwd: tmpDir,
+        }),
+      ).toBe(1);
+      expect(diffErr).toContain('[packages/api/pnpm-lock.yaml]');
+      expect(diffErr).toMatch(/Integrity changed/i);
+      const diffParsed = JSON.parse(diffOut);
+      expect(diffParsed.kind).toBe('orvian-multi-scan');
+      expect(diffParsed.lockfiles).toHaveLength(3);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

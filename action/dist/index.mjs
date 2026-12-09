@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.2.0",
+  version: "0.2.1",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -985,6 +985,96 @@ function exportSnapshotToSarif(snapshot) {
   };
   return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
+function exportMultiLockfileToJson(items, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+  const lockfiles = items.map((item) => ({
+    path: item.path,
+    ...JSON.parse(exportSnapshotToJson(item.snapshot, item.diff, exportedAt))
+  }));
+  const payload = {
+    kind: "orvian-multi-scan",
+    tool: BRAND.name,
+    toolVersion: BRAND.version,
+    exportedAt,
+    disclaimer: REPORT_DISCLAIMER,
+    summary: {
+      lockfileCount: items.length,
+      totalDependencies: items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0),
+      totalVulnerabilities: items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0),
+      newAdvisories: items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0),
+      sourceChanges: items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0),
+      lockfileIssues: items.reduce((sum, i) => sum + (i.snapshot.lockfileIssues?.length ?? 0), 0),
+      status: items.some((i) => i.snapshot.status === "partial") ? "partial" : "complete"
+    },
+    lockfiles
+  };
+  return JSON.stringify(payload, null, 2);
+}
+function exportMultiLockfileToMarkdown(items) {
+  const lines = [];
+  const totalDeps = items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0);
+  const totalVulns = items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0);
+  const totalNew = items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0);
+  const totalSourceChanges = items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0);
+  const hasDiff = items.some((i) => Boolean(i.diff));
+  lines.push(`# ${BRAND.name} Dependency Report (${items.length} lockfiles)`);
+  lines.push("");
+  lines.push(
+    `- Lockfiles reviewed: **${items.length}** | Total dependencies: **${totalDeps}** | Total OSV advisories: **${totalVulns}**${hasDiff ? ` | New advisories: **${totalNew}** | Source/integrity changes: **${totalSourceChanges}**` : ""}`
+  );
+  lines.push("");
+  lines.push(
+    hasDiff ? "| Lockfile | Format | Dependencies | Advisories | New Advisories | Source/Integrity Changes | Status |" : "| Lockfile | Format | Dependencies | Advisories | Lockfile Findings | Status |"
+  );
+  lines.push(
+    hasDiff ? "| --- | --- | ---: | ---: | ---: | ---: | --- |" : "| --- | --- | ---: | ---: | ---: | --- |"
+  );
+  for (const item of items) {
+    const safePath = sanitizeText(item.path).replace(/\|/g, "\\|");
+    const format = item.snapshot.lockfileFormat ?? "npm";
+    const deps = item.snapshot.stats.totalDependencies;
+    const vulns = item.snapshot.stats.totalVulnerabilities;
+    const status = describeStatus(item.snapshot);
+    if (hasDiff) {
+      const newAdv = item.diff?.summary.newAdvisories ?? 0;
+      const srcChg = item.diff?.summary.sourceChanges ?? 0;
+      lines.push(`| \`${safePath}\` | ${format} | ${deps} | ${vulns} | ${newAdv} | ${srcChg} | ${status} |`);
+    } else {
+      const issues = item.snapshot.lockfileIssues?.length ?? 0;
+      lines.push(`| \`${safePath}\` | ${format} | ${deps} | ${vulns} | ${issues} | ${status} |`);
+    }
+  }
+  for (const item of items) {
+    const safePath = sanitizeText(item.path);
+    lines.push("");
+    lines.push("---");
+    lines.push("");
+    lines.push(`## \`${safePath}\``);
+    lines.push("");
+    const body = exportSnapshotToMarkdown(item.snapshot, item.diff).split("\n").map((line) => line.startsWith("#") ? `##${line}` : line).join("\n");
+    lines.push(body);
+  }
+  return lines.join("\n");
+}
+function exportMultiLockfileToSarif(items) {
+  const runs = items.map((item) => {
+    const single = JSON.parse(exportSnapshotToSarif(item.snapshot));
+    const run = single.runs[0];
+    return {
+      ...run,
+      automationDetails: { id: sanitizeText(item.path) },
+      properties: {
+        ...run.properties,
+        lockfilePath: sanitizeText(item.path)
+      }
+    };
+  });
+  const sarif = {
+    $schema: "https://json.schemastore.org/sarif-2.1.0.json",
+    version: "2.1.0",
+    runs
+  };
+  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
+}
 
 // packages/core/src/cvss.ts
 var AV = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
@@ -1938,6 +2028,41 @@ var SUPPORTED_LOCKFILE_NAMES = [
   "pnpm-lock.yaml",
   "yarn.lock"
 ];
+var SUPPORTED_LOCKFILE_SET = new Set(SUPPORTED_LOCKFILE_NAMES);
+var IGNORED_DISCOVERY_DIRS = /* @__PURE__ */ new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "vendor"
+]);
+function isSupportedLockfileName(fileName) {
+  return SUPPORTED_LOCKFILE_SET.has(fileName);
+}
+function shouldSkipDiscoveryDir(dirName) {
+  return IGNORED_DISCOVERY_DIRS.has(dirName);
+}
+function filterAndSortLockfilePaths(relPaths) {
+  const seen = /* @__PURE__ */ new Set();
+  const kept = [];
+  for (const raw of relPaths) {
+    const normalized = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+    if (!normalized) continue;
+    const segments = normalized.split("/");
+    if (segments.some((s) => !s || s === "." || s === "..")) continue;
+    const base = segments[segments.length - 1];
+    if (!isSupportedLockfileName(base)) continue;
+    const dirs = segments.slice(0, -1);
+    if (dirs.some((d) => shouldSkipDiscoveryDir(d))) continue;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    kept.push(normalized);
+  }
+  return kept.sort((a, b) => {
+    const depthDiff = a.split("/").length - b.split("/").length;
+    if (depthDiff !== 0) return depthDiff;
+    return a.localeCompare(b);
+  });
+}
 var LockfileParseError = class extends Error {
   code;
   constructor(code, message) {
@@ -5415,8 +5540,39 @@ function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
     };
   }
 }
-var SUPPORTED_LOCKFILE_BASENAMES = new Set(SUPPORTED_LOCKFILE_NAMES);
-async function autoDetectActionLockfile(cwd, baseRef, eventName) {
+var MAX_DISCOVERED_LOCKFILES = 50;
+var MAX_DISCOVERY_DEPTH = 6;
+async function discoverWorkspaceLockfiles(cwd) {
+  const found = [];
+  async function walk(absDir, relDir, depth) {
+    if (found.length >= MAX_DISCOVERED_LOCKFILES) return;
+    let entries;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs = [];
+    for (const entry of entries) {
+      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
+      if (entry.isSymbolicLink()) continue;
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isFile() && isSupportedLockfileName(entry.name)) {
+        found.push(relPath);
+      } else if (entry.isDirectory() && depth < MAX_DISCOVERY_DEPTH && !shouldSkipDiscoveryDir(entry.name)) {
+        subdirs.push({ abs: path.join(absDir, entry.name), rel: relPath });
+      }
+    }
+    for (const sub of subdirs) {
+      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
+      await walk(sub.abs, sub.rel, depth + 1);
+    }
+  }
+  await walk(path.resolve(cwd), "", 0);
+  return filterAndSortLockfilePaths(found);
+}
+async function autoDetectActionLockfiles(cwd, baseRef, eventName) {
   if ((eventName === "pull_request" || eventName === "pull_request_target") && baseRef && SAFE_GIT_REF_RE.test(baseRef) && !baseRef.startsWith("-") && !baseRef.includes("..")) {
     const ref = [`origin/${baseRef}`, baseRef].find(
       (candidate) => gitSucceeds(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], cwd)
@@ -5429,31 +5585,24 @@ async function autoDetectActionLockfile(cwd, baseRef, eventName) {
           maxBuffer: 4 * 1024 * 1024,
           stdio: ["ignore", "pipe", "ignore"]
         });
-        const changed = diffOut.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && SUPPORTED_LOCKFILE_BASENAMES.has(path.posix.basename(line))).sort((a, b) => {
-          const depthDiff = a.split("/").length - b.split("/").length;
-          if (depthDiff !== 0) return depthDiff;
-          return a.localeCompare(b);
-        });
-        for (const rel of changed) {
+        const candidates = filterAndSortLockfilePaths(diffOut.split(/\r?\n/));
+        const existing = [];
+        for (const rel of candidates) {
+          if (existing.length >= MAX_DISCOVERED_LOCKFILES) break;
           try {
             const cleaned = validateSafeRelativePath(rel);
             const stat = await fs.lstat(path.resolve(cwd, cleaned));
-            if (stat.isFile() && !stat.isSymbolicLink()) return cleaned;
+            if (stat.isFile() && !stat.isSymbolicLink()) existing.push(cleaned);
           } catch {
           }
         }
+        if (existing.length > 0) return existing;
       } catch {
       }
     }
   }
-  for (const name of SUPPORTED_LOCKFILE_NAMES) {
-    try {
-      const stat = await fs.lstat(path.resolve(cwd, name));
-      if (stat.isFile() || stat.isSymbolicLink()) return name;
-    } catch {
-    }
-  }
-  return "package-lock.json";
+  const discovered = await discoverWorkspaceLockfiles(cwd);
+  return discovered.length > 0 ? discovered : ["package-lock.json"];
 }
 var EMPTY_LOCKFILE = JSON.stringify({ lockfileVersion: 3, packages: { "": {} } });
 async function appendOutput(filePath, key, value) {
@@ -5492,7 +5641,7 @@ async function runGitHubActionUnchecked(options, log) {
   const explicitLockfileInput = getInput(env, "lockfile", "");
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
-  const lockfileInput = explicitLockfileInput || await autoDetectActionLockfile(cwd, baseRef, eventName);
+  const lockfileTargets = explicitLockfileInput ? [explicitLockfileInput] : await autoDetectActionLockfiles(cwd, baseRef, eventName);
   const failOnRaw = getInput(env, "fail-on", "none").toLowerCase();
   const failOnNewRaw = getInput(env, "fail-on-new", "none").toLowerCase();
   const prodOnly = getBoolInput(env, "prod-only", false);
@@ -5526,110 +5675,129 @@ async function runGitHubActionUnchecked(options, log) {
     command("error", `Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
     return 2;
   }
-  let relLockfile;
-  try {
-    relLockfile = validateSafeRelativePath(lockfileInput);
-  } catch (err) {
-    command("error", `${err instanceof Error ? err.message : String(err)}`);
-    return 2;
-  }
-  const resolvedLockfile = path.resolve(cwd, relLockfile);
   const workspaceRoot = path.resolve(cwd);
-  if (!resolvedLockfile.startsWith(workspaceRoot + path.sep) && resolvedLockfile !== workspaceRoot) {
-    command("error", "Lockfile path escapes repository workspace.");
-    return 2;
-  }
   const realWorkspace = await fs.realpath(path.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
-  let lockfileStat;
-  try {
-    lockfileStat = await fs.lstat(resolvedLockfile);
-  } catch {
-    command("error", `Could not read lockfile at "${relLockfile}".`);
-    return 2;
-  }
-  if (lockfileStat.size > MAX_LOCKFILE_BYTES) {
-    command(
-      "error",
-      `Lockfile error (FILE_TOO_LARGE): "${relLockfile}" exceeds the 15 MB size limit (${(lockfileStat.size / (1024 * 1024)).toFixed(1)} MB).`
-    );
-    return 2;
-  }
-  if (lockfileStat.isSymbolicLink()) {
-    command("error", `Lockfile "${relLockfile}" is a symlink; refusing to follow it.`);
-    return 2;
-  }
-  const realLockfile = await fs.realpath(resolvedLockfile);
-  if (!realLockfile.startsWith(realWorkspace + path.sep)) {
-    command("error", `Lockfile "${relLockfile}" resolves outside the workspace; refusing to read it.`);
-    return 2;
-  }
-  let rawLockfile;
-  try {
-    rawLockfile = await fs.readFile(realLockfile, "utf8");
-  } catch {
-    command("error", `Could not read lockfile at "${relLockfile}".`);
-    return 2;
-  }
+  const readValidatedLockfile = async (rawInput) => {
+    let relLockfile;
+    try {
+      relLockfile = validateSafeRelativePath(rawInput);
+    } catch (err) {
+      command("error", `${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, code: 2 };
+    }
+    const resolvedLockfile = path.resolve(cwd, relLockfile);
+    if (!resolvedLockfile.startsWith(workspaceRoot + path.sep) && resolvedLockfile !== workspaceRoot) {
+      command("error", "Lockfile path escapes repository workspace.");
+      return { ok: false, code: 2 };
+    }
+    let lockfileStat;
+    try {
+      lockfileStat = await fs.lstat(resolvedLockfile);
+    } catch {
+      command("error", `Could not read lockfile at "${relLockfile}".`);
+      return { ok: false, code: 2 };
+    }
+    if (lockfileStat.size > MAX_LOCKFILE_BYTES) {
+      command(
+        "error",
+        `Lockfile error (FILE_TOO_LARGE): "${relLockfile}" exceeds the 15 MB size limit (${(lockfileStat.size / (1024 * 1024)).toFixed(1)} MB).`
+      );
+      return { ok: false, code: 2 };
+    }
+    if (lockfileStat.isSymbolicLink()) {
+      command("error", `Lockfile "${relLockfile}" is a symlink; refusing to follow it.`);
+      return { ok: false, code: 2 };
+    }
+    const realLockfile = await fs.realpath(resolvedLockfile);
+    if (!realLockfile.startsWith(realWorkspace + path.sep)) {
+      command("error", `Lockfile "${relLockfile}" resolves outside the workspace; refusing to read it.`);
+      return { ok: false, code: 2 };
+    }
+    try {
+      const rawLockfile = await fs.readFile(realLockfile, "utf8");
+      return { ok: true, relLockfile, rawLockfile };
+    } catch {
+      command("error", `Could not read lockfile at "${relLockfile}".`);
+      return { ok: false, code: 2 };
+    }
+  };
   const outDir = path.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
   await fs.mkdir(outDir, { recursive: true });
   const jsonPath = getInput(env, "json-output", path.join(outDir, "orvian-report.json"));
   const mdPath = getInput(env, "markdown-output", path.join(outDir, "orvian-summary.md"));
   const sarifPath = getInput(env, "sarif-output", path.join(outDir, "orvian-report.sarif.json"));
   const cache = new RequestCache({ persistence: null });
-  const current = await runLockfileScan(rawLockfile, path.basename(relLockfile), {
-    cache,
-    fetchImpl: options?.fetchImpl,
-    localOnly,
-    excludeNamespaces: excludeScopes,
-    allowUncheckedSources,
-    assumePublicUnresolved
-  });
-  const allowedSources = explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
-  let diff = null;
-  let baseUnreadableReason;
   const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity || failOnUncheckedAdvisory;
-  if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
-    const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
-    if (base.kind === "unreadable") {
-      baseUnreadableReason = base.reason;
-      const message = `Could not compare against the base branch: ${base.reason}. The base lockfile must be readable for pull request comparisons; use actions/checkout with fetch-depth: 0.`;
-      command(needsBase ? "error" : "warning", message);
-    } else {
-      if (base.kind === "absent") {
-        command("notice", `${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`);
-      }
-      try {
-        const baseline = await runLockfileScan(
-          base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
-          base.kind === "ok" ? path.basename(relLockfile) : "package-lock.json",
-          {
-            cache,
-            fetchImpl: options?.fetchImpl,
-            localOnly,
-            excludeNamespaces: excludeScopes,
-            allowUncheckedSources,
-            assumePublicUnresolved
-          }
+  const scannedTargets = [];
+  const multiMode = lockfileTargets.length > 1;
+  const tag = (rel, msg) => multiMode ? `[${rel}] ${msg}` : msg;
+  for (const targetInput of lockfileTargets) {
+    const readRes = await readValidatedLockfile(targetInput);
+    if (!readRes.ok) return readRes.code;
+    const { relLockfile, rawLockfile } = readRes;
+    const current = await runLockfileScan(rawLockfile, path.basename(relLockfile), {
+      cache,
+      fetchImpl: options?.fetchImpl,
+      localOnly,
+      excludeNamespaces: excludeScopes,
+      allowUncheckedSources,
+      assumePublicUnresolved
+    });
+    const allowedSources = explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
+    let diff = null;
+    let baseUnreadableReason;
+    if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
+      const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
+      if (base.kind === "unreadable") {
+        baseUnreadableReason = base.reason;
+        const message = tag(
+          relLockfile,
+          `Could not compare against the base branch: ${base.reason}. The base lockfile must be readable for pull request comparisons; use actions/checkout with fetch-depth: 0.`
         );
-        diff = compareSnapshots(baseline, current);
-      } catch (err) {
-        baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
-        command(
-          needsBase ? "error" : "warning",
-          `Could not compare against the base branch: ${baseUnreadableReason}.`
-        );
+        command(needsBase ? "error" : "warning", message);
+      } else {
+        if (base.kind === "absent") {
+          command("notice", tag(relLockfile, `${relLockfile} does not exist on ${base.ref}; every dependency counts as new.`));
+        }
+        try {
+          const baseline = await runLockfileScan(
+            base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
+            base.kind === "ok" ? path.basename(relLockfile) : "package-lock.json",
+            {
+              cache,
+              fetchImpl: options?.fetchImpl,
+              localOnly,
+              excludeNamespaces: excludeScopes,
+              allowUncheckedSources,
+              assumePublicUnresolved
+            }
+          );
+          diff = compareSnapshots(baseline, current);
+        } catch (err) {
+          baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
+          command(
+            needsBase ? "error" : "warning",
+            tag(relLockfile, `Could not compare against the base branch: ${baseUnreadableReason}.`)
+          );
+        }
       }
     }
+    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources });
   }
-  const jsonContent = exportSnapshotToJson(current, diff);
-  const mdContent = exportSnapshotToMarkdown(current, diff);
+  const reportItems = scannedTargets.map((t) => ({
+    path: t.relLockfile,
+    snapshot: t.current,
+    diff: t.diff
+  }));
+  const jsonContent = multiMode ? exportMultiLockfileToJson(reportItems) : exportSnapshotToJson(scannedTargets[0].current, scannedTargets[0].diff);
+  const mdContent = multiMode ? exportMultiLockfileToMarkdown(reportItems) : exportSnapshotToMarkdown(scannedTargets[0].current, scannedTargets[0].diff);
   await fs.mkdir(path.dirname(path.resolve(cwd, jsonPath)), { recursive: true });
   await fs.mkdir(path.dirname(path.resolve(cwd, mdPath)), { recursive: true });
   await fs.writeFile(path.resolve(cwd, jsonPath), jsonContent, "utf8");
   await fs.writeFile(path.resolve(cwd, mdPath), mdContent, "utf8");
   let writtenSarif = "";
   if (generateSarif) {
-    const sarifContent = exportSnapshotToSarif(current);
+    const sarifContent = multiMode ? exportMultiLockfileToSarif(reportItems) : exportSnapshotToSarif(scannedTargets[0].current);
     const resolvedSarif = path.resolve(cwd, sarifPath);
     await fs.mkdir(path.dirname(resolvedSarif), { recursive: true });
     await fs.writeFile(resolvedSarif, sarifContent, "utf8");
@@ -5639,104 +5807,149 @@ async function runGitHubActionUnchecked(options, log) {
     await fs.appendFile(env.GITHUB_STEP_SUMMARY, `${mdContent}
 `, "utf8");
   }
+  const totalDeps = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalDependencies, 0);
+  const totalVulns = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalVulnerabilities, 0);
+  const totalNewAdv = scannedTargets.reduce((sum, t) => sum + (t.diff?.summary.newAdvisories ?? 0), 0);
+  const combinedStatus = scannedTargets.some((t) => t.current.status === "partial") ? "partial" : "complete";
+  const anyBaseCompared = scannedTargets.some((t) => Boolean(t.diff));
   const ghOutput = env.GITHUB_OUTPUT;
   await appendOutput(ghOutput, "json-report", path.resolve(cwd, jsonPath));
   await appendOutput(ghOutput, "markdown-report", path.resolve(cwd, mdPath));
   await appendOutput(ghOutput, "sarif-report", writtenSarif);
-  await appendOutput(ghOutput, "vulnerability-count", String(current.stats.totalVulnerabilities));
-  await appendOutput(ghOutput, "new-advisory-count", String(diff?.summary.newAdvisories ?? 0));
-  await appendOutput(ghOutput, "scan-status", current.status);
-  await appendOutput(ghOutput, "base-compared", diff ? "true" : "false");
-  log(
-    `Orvian scanned ${current.stats.totalDependencies} dependencies (${current.stats.totalVulnerabilities} advisories, status: ${current.status}).`
-  );
-  if (diff && diff.summary.sourceChanges > 0) {
-    command(
-      "warning",
-      `${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
+  await appendOutput(ghOutput, "vulnerability-count", String(totalVulns));
+  await appendOutput(ghOutput, "new-advisory-count", String(totalNewAdv));
+  await appendOutput(ghOutput, "scan-status", combinedStatus);
+  await appendOutput(ghOutput, "base-compared", anyBaseCompared ? "true" : "false");
+  if (multiMode) {
+    log(
+      `Orvian scanned ${scannedTargets.length} lockfiles (${totalDeps} dependencies, ${totalVulns} advisories, status: ${combinedStatus}).`
+    );
+  } else {
+    const single = scannedTargets[0].current;
+    log(
+      `Orvian scanned ${single.stats.totalDependencies} dependencies (${single.stats.totalVulnerabilities} advisories, status: ${single.status}).`
     );
   }
-  const scriptChanges = diff?.metadataChanges.filter((c) => c.kind === "install_script_changed") ?? [];
-  if (scriptChanges.length > 0) {
-    command(
-      "warning",
-      `Install scripts added or changed compared with the base branch: ${scriptChanges.map((c) => `${c.packageName}@${c.relevantVersion}`).join(", ")}. They run on npm install; review them before merging. See the job summary.`
-    );
-  }
-  const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
-  if (lockfileIssueCount > 0) {
-    command(
-      "error",
-      `Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what npm would install. See the job summary.`
-    );
-    return 1;
-  }
-  if (diff) {
-    const gate = runSourceGate(
-      diff,
-      current,
-      {
-        allowedSources,
-        failOnIntegrityChange,
-        failOnSourceChange,
-        failOnUnverifiedIntegrity,
-        allowUncheckedSources,
-        failOnUncheckedAdvisory
-      },
-      ACTION_GATE_WORDING
-    );
-    for (const message of gate.messages) command(message.level, message.text);
-    if (gate.failed) return 1;
-    if (gate.unchecked) return 2;
-  }
-  if (baseUnreadableReason && needsBase) {
-    if (failOnNewRaw !== "none") {
+  let hasFailExit1 = false;
+  let hasIncompleteExit2 = false;
+  for (const { relLockfile, current, diff, baseUnreadableReason, allowedSources } of scannedTargets) {
+    if (diff && diff.summary.sourceChanges > 0) {
       command(
-        "error",
-        "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
+        "warning",
+        tag(
+          relLockfile,
+          `${diff.summary.sourceChanges} dependency source or integrity change${diff.summary.sourceChanges === 1 ? "" : "s"} compared with the base branch. See the job summary.`
+        )
       );
     }
-    if (failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity) {
+    const scriptChanges = diff?.metadataChanges.filter((c) => c.kind === "install_script_changed") ?? [];
+    if (scriptChanges.length > 0) {
       command(
-        "error",
-        "The source and integrity checks (fail-on-integrity-change, fail-on-source-change, fail-on-unverified-integrity) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison."
+        "warning",
+        tag(
+          relLockfile,
+          `Install scripts added or changed compared with the base branch: ${scriptChanges.map((c) => `${c.packageName}@${c.relevantVersion}`).join(", ")}. They run on install; review them before merging. See the job summary.`
+        )
       );
     }
-    return 2;
-  }
-  const reasons = current.incompleteReasons ?? (current.status === "partial" ? ["upstream"] : []);
-  if (reasons.includes("unchecked-sources") && current.coverage) {
-    command(
-      "error",
-      notCheckedMessage(current.coverage, current, ACTION_GUIDANCE)
-    );
-    return 2;
-  }
-  if (reasons.includes("upstream") && !allowPartial) {
-    command(
-      "error",
-      "Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
-    );
-    return 2;
-  }
-  const totalBreaches = countThresholdBreaches(current, failOnRaw, prodOnly);
-  if (totalBreaches > 0) {
-    command(
-      "error",
-      `Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`
-    );
-    return 1;
-  }
-  if (diff) {
-    const newBreaches = countNewAdvisoryThresholdBreaches(diff, current, failOnNewRaw, prodOnly);
-    if (newBreaches > 0) {
+    const lockfileIssueCount = current.lockfileIssues?.length ?? 0;
+    if (lockfileIssueCount > 0) {
       command(
         "error",
-        `Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`
+        tag(
+          relLockfile,
+          `Orvian found ${lockfileIssueCount} lockfile source finding${lockfileIssueCount === 1 ? "" : "s"}: the lockfile does not match what the package manager would install. See the job summary.`
+        )
       );
-      return 1;
+      hasFailExit1 = true;
+      continue;
+    }
+    if (diff) {
+      const gate = runSourceGate(
+        diff,
+        current,
+        {
+          allowedSources,
+          failOnIntegrityChange,
+          failOnSourceChange,
+          failOnUnverifiedIntegrity,
+          allowUncheckedSources,
+          failOnUncheckedAdvisory
+        },
+        ACTION_GATE_WORDING
+      );
+      for (const message of gate.messages) command(message.level, tag(relLockfile, message.text));
+      if (gate.failed) {
+        hasFailExit1 = true;
+        continue;
+      }
+      if (gate.unchecked) {
+        hasIncompleteExit2 = true;
+        continue;
+      }
+    }
+    if (baseUnreadableReason && needsBase) {
+      if (failOnNewRaw !== "none") {
+        command(
+          "error",
+          tag(
+            relLockfile,
+            "fail-on-new is set but the base branch lockfile could not be read, so new advisories cannot be determined. Failing closed."
+          )
+        );
+      }
+      if (failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity) {
+        command(
+          "error",
+          tag(
+            relLockfile,
+            "The source and integrity checks (fail-on-integrity-change, fail-on-source-change, fail-on-unverified-integrity) need the base branch lockfile, which could not be read. Failing closed. Use actions/checkout with fetch-depth: 0, or set compare-base: false to skip pull request comparison."
+          )
+        );
+      }
+      hasIncompleteExit2 = true;
+      continue;
+    }
+    const reasons = current.incompleteReasons ?? (current.status === "partial" ? ["upstream"] : []);
+    if (reasons.includes("unchecked-sources") && current.coverage) {
+      command("error", tag(relLockfile, notCheckedMessage(current.coverage, current, ACTION_GUIDANCE)));
+      hasIncompleteExit2 = true;
+      continue;
+    }
+    if (reasons.includes("upstream") && !allowPartial) {
+      command(
+        "error",
+        tag(
+          relLockfile,
+          "Orvian scan completed with partial or unavailable upstream data. Set allow-partial: true to accept incomplete scans."
+        )
+      );
+      hasIncompleteExit2 = true;
+      continue;
+    }
+    const totalBreaches = countThresholdBreaches(current, failOnRaw, prodOnly);
+    if (totalBreaches > 0) {
+      command(
+        "error",
+        tag(relLockfile, `Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`)
+      );
+      hasFailExit1 = true;
+      continue;
+    }
+    if (diff) {
+      const newBreaches = countNewAdvisoryThresholdBreaches(diff, current, failOnNewRaw, prodOnly);
+      if (newBreaches > 0) {
+        command(
+          "error",
+          tag(relLockfile, `Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`)
+        );
+        hasFailExit1 = true;
+        continue;
+      }
     }
   }
+  if (hasFailExit1) return 1;
+  if (hasIncompleteExit2) return 2;
   return 0;
 }
 

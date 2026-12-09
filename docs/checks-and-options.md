@@ -7,7 +7,9 @@ This document covers the technical details of Orvian's lockfile checks, CLI and 
 - **npm:** `package-lock.json` lockfile versions 2 and 3.
 - **pnpm:** `pnpm-lock.yaml` lockfile versions 6 and 9 (including multi-document pnpm v10+ lockfiles whose primary project lockfile is v9).
 - **Yarn:** `yarn.lock` Classic (v1) and Berry (v2+ YAML).
-- **Auto-detection:** when `--lockfile` (CLI) or `lockfile` (Action) is omitted, Orvian checks the PR diff (Action) or working directory for `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock`.
+- **Zero-config discovery (monorepos and workspaces):**
+  - **CLI (`scan`, `snapshot`, `compare`/`diff`):** when `--lockfile` is omitted, Orvian recursively discovers all `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` files in the current directory and workspace/package subdirectories (skipping `node_modules`, `.git`, `dist`, `vendor`, and symlinks). When multiple lockfiles are found, Orvian scans or compares them in a single run, grouping findings by lockfile path in table, Markdown, JSON (`kind: "orvian-multi-scan"`), and SARIF 2.1.0 (one run per lockfile) outputs. `orvian snapshot` writes a multi-lockfile baseline (`kind: "orvian-multi-snapshot"`) for `orvian compare` / `orvian diff`. Pass `--lockfile <path>` to target a single file.
+  - **GitHub Action:** when `lockfile` is omitted on `pull_request` or `pull_request_target` events, Orvian inspects `git diff --name-only <base>...HEAD` to detect all changed lockfiles across the PR (including nested workspace lockfiles, excluding `node_modules`, `.git`, `dist`, `vendor`, and symlinks), compares each against the base branch, and aggregates all results into one Markdown job summary / Check Run report, JSON report, and SARIF file. Outside PR events (or if no lockfile changed in the diff), it discovers all workspace lockfiles. Set `lockfile: <path>` to review a single file.
 - **Not supported:** npm lockfile v1, Bun lockfiles, and non-JavaScript ecosystems.
 
 ## Pull request and snapshot comparison checks

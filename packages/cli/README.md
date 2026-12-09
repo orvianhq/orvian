@@ -19,13 +19,14 @@ Documentation: https://orvianlabs.dev/cli
 ## Commands
 
 ```bash
-# Scan an auto-detected lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)
+# Discover and scan all lockfiles in the repo (root + workspace subdirectories;
+# skips node_modules, .git, dist, vendor, and symlinks)
 orvian scan
 
-# Fail on high or critical advisories in what npm ci --omit=dev installs
+# Filter to a single lockfile and fail on high or critical advisories in production deps
 orvian scan --lockfile ./package-lock.json --fail-on high --prod-only
 
-# Output JSON, Markdown or SARIF 2.1.0
+# Output JSON, Markdown or SARIF 2.1.0 (grouped by lockfile path in multi-lockfile repos)
 orvian scan --format json --output report.json
 orvian scan --format markdown --output summary.md
 orvian scan --format sarif --output results.sarif.json
@@ -36,9 +37,9 @@ orvian scan --local-only
 # Keep matching scopes out of external OSV/npm queries
 orvian scan --exclude-scope @internal,@company
 
-# Capture a baseline snapshot and compare later
+# Capture a baseline snapshot (single or multi-lockfile) and compare later (`diff` is an alias)
 orvian snapshot --output baseline.json
-orvian compare baseline.json --lockfile ./package-lock.json --fail-on-new high
+orvian diff baseline.json --fail-on-new high
 
 # Compare through a registry mirror
 orvian compare baseline.json --allowed-sources registry.npmjs.org,npm.example.com --allow-unchecked-sources
@@ -73,7 +74,7 @@ npx @orvianlabs/cli init
 
 It looks at the project (lockfile, git repository, `.github/`, agent files) and shows one combined diff of everything it would add, then asks once:
 
-- **`.github/workflows/orvian.yml`**: runs the Orvian Action on every pull request, pinned to the full commit SHA of the release (`orvianhq/orvian@<sha> # v0.2.0`), with `fetch-depth: 0`, `persist-credentials: false` and read-only `permissions: contents: read`. It fails a pull request that adds a high or critical advisory (`fail-on-new: high`) and keeps the Action's default source and integrity checks. If another workflow already uses `orvianhq/orvian`, none is added. An `orvian.yml` that was edited by hand is left alone; one that only differs in its pin is moved to the new release.
+- **`.github/workflows/orvian.yml`**: runs the Orvian Action on every pull request, pinned to the full commit SHA of the release (`orvianhq/orvian@<sha> # v0.2.1`), with `fetch-depth: 0`, `persist-credentials: false` and read-only `permissions: contents: read`. It fails a pull request that adds a high or critical advisory (`fail-on-new: high`) and keeps the Action's default source and integrity checks. If another workflow already uses `orvianhq/orvian`, none is added. An `orvian.yml` that was edited by hand is left alone; one that only differs in its pin is moved to the new release.
 - **Agent instructions**: the same as `orvian init agents` (below), for the agent files that already exist, or for all three if none do.
 - **A Claude Code hook** in `.claude/settings.json`, only with `--hook` (never by default, also not with `--yes`, because it keeps Claude from finishing while the scan fails). It is a `Stop` hook: when Claude is about to finish and `package-lock.json` has uncommitted changes, it runs `npx --yes @orvianlabs/cli@<this version> scan --fail-on high`. If the scan fails, the hook exits `2`, which makes Claude keep working with the scan output. If Claude is already continuing because of a stop hook, the hook lets it stop, so a problem it cannot fix does not loop. Other settings and hooks stay as they were; a settings file Orvian cannot rewrite without changing other lines is left alone, and the hook to add by hand is printed. The hook needs git and a POSIX shell (macOS, Linux, WSL).
 

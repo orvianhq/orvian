@@ -8,7 +8,7 @@ branding:
 
 inputs:
   lockfile:
-    description: 'Relative path to package-lock.json (v2/v3), pnpm-lock.yaml (v6/v9), or yarn.lock (v1/Berry). Auto-detected from PR diff or workspace when omitted.'
+    description: 'Optional relative path to a single lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock). When omitted, automatically discovers and reviews all changed lockfiles in the PR diff (including nested workspace lockfiles), or all workspace lockfiles outside PRs.'
     required: false
     default: ''
   fail-on:

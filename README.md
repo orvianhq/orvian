@@ -14,6 +14,7 @@ Review npm, pnpm, and Yarn lockfile changes in every pull request—without inst
 
 Orvian statically analyzes `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6 and v9), and `yarn.lock` (Classic v1 and Berry YAML) lockfiles and compares pull requests or snapshots against a baseline:
 
+- **Zero-config monorepo discovery**: discovers `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` across the repository root and workspace subdirectories (skipping `node_modules`, `.git`, `dist`, and `vendor`). On pull requests, the Action automatically reviews all changed lockfiles and aggregates them into a single report; pass `--lockfile` or `lockfile` to target one file.
 - **Registry and source swaps**: flags dependencies added from or moved to hosts outside `allowed-sources` (default `registry.npmjs.org`), plain `http://`, git, or `file:` sources, and detects tarball paths that disagree with a package's locked name or version.
 - **Weakened or modified integrity hashes**: fails when a locked version's `integrity` changes, is removed, gains an alternate hash for the same algorithm, or downgrades to a weaker hash, and verifies public registry entries against npm's published `dist.integrity`.
 - **Informational npm metadata**: surfaces new install scripts, deprecations, and publisher maintainer changes (reported separately from security advisories as informational signals, not evidence of compromise).
@@ -50,26 +51,26 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.0
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.1
         with:
-          # Optional: auto-detects package-lock.json, pnpm-lock.yaml, or yarn.lock when omitted
+          # Optional: omit to auto-discover all changed lockfiles in the PR (including monorepo workspaces)
           compare-base: 'true'
           fail-on-new: high
 ```
 
-No GitHub token is required. Source and integrity checks fail closed by default on `pull_request` events and write a Markdown job summary (plus optional JSON and SARIF outputs). See [`action.yml`](action.yml) and [docs/checks-and-options.md](docs/checks-and-options.md) for all inputs, outputs, and comparison rules.
+No GitHub token is required. When `lockfile` is omitted on `pull_request` events, the Action detects every changed `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` in the PR diff (including nested workspace lockfiles) and aggregates them into one Markdown summary and Check Run report (plus optional JSON and SARIF outputs). Source and integrity checks fail closed by default. See [`action.yml`](action.yml) and [docs/checks-and-options.md](docs/checks-and-options.md) for all inputs, outputs, and comparison rules.
 
 ## CLI
 
 Requires Node.js 22 or newer. Install globally with `npm install --global @orvianlabs/cli`, or run directly with `npx`:
 
 ```bash
-# Scan an auto-detected lockfile (or pass --lockfile) and fail on high/critical OSV advisories
+# Discover and scan all lockfiles in the repo (or filter with --lockfile <path>)
 npx @orvianlabs/cli scan --fail-on high --prod-only
 
-# Capture a baseline snapshot and compare a later lockfile against it
+# Capture a baseline snapshot (single or multi-lockfile) and compare later (`diff` is an alias for `compare`)
 npx @orvianlabs/cli snapshot --output baseline.json
-npx @orvianlabs/cli compare baseline.json --fail-on-new high
+npx @orvianlabs/cli diff baseline.json --fail-on-new high
 
 # Set up the GitHub Action workflow and AI agent instructions
 npx @orvianlabs/cli init
