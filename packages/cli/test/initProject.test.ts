@@ -103,14 +103,30 @@ describe('orvian init', () => {
     await expect(read('CLAUDE.md')).rejects.toThrow();
   });
 
-  it('needs a package-lock.json', async () => {
+  it('needs a supported lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)', async () => {
     await fs.rm(p('package-lock.json'));
     for (const args of [[], ['github']]) {
       const { code, err } = await run([...args, '--yes']);
       expect(code).toBe(2);
-      expect(err).toMatch(/No package-lock.json/);
+      expect(err).toMatch(/No supported lockfile/);
     }
     await expect(read(WORKFLOW)).rejects.toThrow();
+  });
+
+  it.each([
+    ['pnpm-lock.yaml', "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\nsnapshots: {}\n"],
+    ['yarn.lock', '# yarn lockfile v1\n'],
+  ])('auto-detects %s in orvian init and sets workflow lockfile and paths triggers', async (lockfileName, content) => {
+    await fs.rm(p('package-lock.json'));
+    await write(lockfileName, content);
+    const { code, out } = await run(['github', '--yes']);
+    expect(code).toBe(0);
+    expect(out).toContain(WORKFLOW);
+    const yml = await read(WORKFLOW);
+    expect(yml).toContain(`lockfile: ${lockfileName}`);
+    expect(yml).toContain("**/package-lock.json");
+    expect(yml).toContain("**/pnpm-lock.yaml");
+    expect(yml).toContain("**/yarn.lock");
   });
 
   it('only updates agent files that already exist', async () => {

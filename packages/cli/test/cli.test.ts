@@ -385,4 +385,77 @@ describe('Orvian CLI', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('auto-detects pnpm-lock.yaml and yarn.lock in scan, snapshot, and diff/compare', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-cli-multi-'));
+    try {
+      // 1. pnpm-lock.yaml auto-detection + diff alias
+      const pnpmDir = path.join(tmpDir, 'pnpm-app');
+      await fs.mkdir(pnpmDir);
+      const pnpmLock = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-${'A'.repeat(86)}==}\nsnapshots:\n  lodash@4.17.21: {}\n`;
+      await fs.writeFile(path.join(pnpmDir, 'pnpm-lock.yaml'), pnpmLock);
+
+      let pnpmOut = '';
+      expect(
+        await runCli(['scan', '--local-only', '--format', 'json'], {
+          stdout: (t) => (pnpmOut += t),
+          stderr: () => {},
+          cwd: pnpmDir,
+        }),
+      ).toBe(0);
+      const pnpmJson = JSON.parse(pnpmOut);
+      expect(pnpmJson.scan.lockfileFormat).toBe('pnpm');
+      expect(pnpmJson.dependencies).toHaveLength(1);
+      expect(pnpmJson.dependencies[0].name).toBe('lodash');
+
+      const snapPath = path.join(pnpmDir, 'base.json');
+      expect(
+        await runCli(['snapshot', '--local-only', '--output', snapPath], {
+          stdout: () => {},
+          stderr: () => {},
+          cwd: pnpmDir,
+        }),
+      ).toBe(0);
+
+      // Tamper integrity -> `orvian diff` exits 1
+      await fs.writeFile(path.join(pnpmDir, 'pnpm-lock.yaml'), pnpmLock.replace('A'.repeat(86), 'B'.repeat(86)));
+      let diffErr = '';
+      expect(
+        await runCli(['diff', snapPath, '--local-only'], {
+          stdout: () => {},
+          stderr: (t) => (diffErr += t),
+          cwd: pnpmDir,
+        }),
+      ).toBe(1);
+      expect(diffErr).toMatch(/Integrity changed/i);
+
+      // 2. yarn.lock auto-detection + registry.yarnpkg.com default allowed source
+      const yarnDir = path.join(tmpDir, 'yarn-app');
+      await fs.mkdir(yarnDir);
+      const yarnBase = `# yarn lockfile v1\n\nlodash@^4.17.21:\n  version "4.17.21"\n  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz"\n  integrity sha512-${'A'.repeat(86)}==\n`;
+      await fs.writeFile(path.join(yarnDir, 'yarn.lock'), yarnBase);
+
+      const yarnSnap = path.join(yarnDir, 'base.json');
+      expect(
+        await runCli(['snapshot', '--local-only', '--output', yarnSnap], {
+          stdout: () => {},
+          stderr: () => {},
+          cwd: yarnDir,
+        }),
+      ).toBe(0);
+
+      // Adding a package from registry.yarnpkg.com exits 0 under Yarn Classic default allowed sources
+      const yarnHead = `${yarnBase}\nms@^2.1.3:\n  version "2.1.3"\n  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz"\n  integrity sha512-${'C'.repeat(86)}==\n`;
+      await fs.writeFile(path.join(yarnDir, 'yarn.lock'), yarnHead);
+      expect(
+        await runCli(['compare', yarnSnap, '--local-only'], {
+          stdout: () => {},
+          stderr: () => {},
+          cwd: yarnDir,
+        }),
+      ).toBe(0);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

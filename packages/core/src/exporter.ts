@@ -25,7 +25,8 @@ export interface ExportedJsonReport {
     sourceLabel?: string;
     localOnly?: boolean;
     excludedNamespaces?: string[];
-    lockfileVersion: 2 | 3;
+    lockfileFormat?: ScanSnapshot['lockfileFormat'];
+    lockfileVersion: number | string;
     createdAt: string;
     completedAt?: string;
     status: ScanSnapshot['status'];
@@ -81,6 +82,7 @@ export function exportSnapshotToJson(
       sourceLabel: snapshot.sourceLabel,
       localOnly: snapshot.localOnly,
       excludedNamespaces: snapshot.excludedNamespaces,
+      ...(snapshot.lockfileFormat ? { lockfileFormat: snapshot.lockfileFormat } : {}),
       lockfileVersion: snapshot.lockfileVersion,
       createdAt: snapshot.createdAt,
       completedAt: snapshot.completedAt,

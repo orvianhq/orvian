@@ -4,7 +4,7 @@ This policy covers the Orvian analysis core (`packages/core`), the CLI (`package
 
 ## Supported versions
 
-Orvian is in early development (`0.1.x`). Security fixes are made on the `main` branch and shipped in the latest `0.1.x` release.
+Orvian is in early development (`0.x`). Security fixes are made on the `main` branch and shipped in the latest release.
 
 ## Reporting a vulnerability
 
@@ -26,8 +26,9 @@ Orvian is maintained by a small team. We aim to acknowledge reports within 72 ho
 
 ## Security design
 
-- Lockfiles and upstream API responses are treated as untrusted input.
+- Lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`) and upstream API responses are treated as untrusted input.
 - Analyzed packages are never installed, imported or executed.
+- YAML and lockfile parsing in `packages/core` uses a pure-TypeScript, browser-safe parser with null-prototype objects and entry/depth limits (zero Node-only imports, zero shell execution).
 - Outbound requests are limited to an HTTPS origin allowlist in `packages/core/src/http.ts`.
 - Package names, versions and GitHub identifiers are validated before URLs are built (`packages/core/src/security.ts`).
 - Packages from non-public registries are excluded from external lookups, and URL credentials are stripped.
@@ -48,7 +49,7 @@ By default the CLI and Action send package names and versions to:
 
 ## Credentials in `resolved` URLs
 
-User names, passwords, query strings and fragments are removed from `resolved` values before anything is stored or printed. This works on the raw text, so a password that contains an unencoded `/`, `?`, `#` or `@` is removed whole, and forms that URL parsers accept, such as `https:/user:pass@host`, are covered.
+User names, passwords, query strings and fragments are removed from `resolved` values—as well as any URL or scp-style git remote embedded in pnpm or Yarn lockfile keys/specifiers—before anything is stored or printed. This works on the raw text, so a password that contains an unencoded `/`, `?`, `#` or `@` is removed whole, and forms that URL parsers accept, such as `https:/user:pass@host`, are covered.
 
 - **Ambiguous values are redacted whole.** Sometimes Orvian cannot tell where a credential ends. The value then becomes `https://[redacted]`, keeping only the scheme. This happens in two cases:
   - A password ends in `/` right before what looks like a scoped package path, as in `https://u:abc/@registry.example.com/pkg/-/pkg-1.0.0.tgz`.

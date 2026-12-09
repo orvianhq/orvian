@@ -34,14 +34,15 @@ export const AGENT_TARGETS: readonly AgentTarget[] = [
     label: 'Antigravity',
     file: '.agents/rules/orvian.md',
     newFilePrefix:
-      '---\ntrigger: always_on\ndescription: "Check npm dependency changes with Orvian before finishing"\n---\n\n',
+      '---\ntrigger: always_on\ndescription: "Check lockfile dependency changes with Orvian before finishing"\n---\n\n',
   },
 ];
 
 export const AGENT_INSTRUCTIONS = `## Dependency checks (Orvian)
 
-After any change to dependencies (package.json or package-lock.json: adding,
-removing, updating or reinstalling a package), run:
+After any change to dependencies (package.json, package-lock.json,
+pnpm-lock.yaml or yarn.lock: adding, removing, updating or reinstalling a
+package), run:
 
     npx @orvianlabs/cli scan --fail-on high
 
@@ -56,14 +57,14 @@ FIXED version and PATH (the chain from a direct dependency to the package).
 If the scan fails:
 - For each advisory, follow its PATH to the direct dependency that brings it in.
   Update that direct dependency (or the package itself, if it is direct) to a
-  release that resolves to the FIXED version or later, then run \`npm install\`
-  and scan again.
+  release that resolves to the FIXED version or later, then re-run your package
+  manager install (\`npm install\`, \`pnpm install\` or \`yarn install\`) and scan again.
 - Before you pick a version, check that it exists with
   \`npm view <package> versions\`; do not choose versions from memory.
 - If no fixed version exists, stop and report the advisory to the user instead
   of working around it.
 - For lockfile issues or exit code 2, report what the scan says; do not edit
-  package-lock.json by hand.
+  lockfiles (\`package-lock.json\`, \`pnpm-lock.yaml\`, \`yarn.lock\`) by hand.
 - Only if you need more detail after that run, use JSON through a filter,
   never the whole report (it can be over a megabyte):
   \`npx @orvianlabs/cli scan --format json | jq -c '.vulnerabilities[] | {id, severity, packageName, packageVersion, fixedVersions}'\`
