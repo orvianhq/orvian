@@ -147,6 +147,26 @@ describe('orvian init', () => {
     expect(await read(WORKFLOW)).toContain('lockfile: apps/web/package-lock.json');
   });
 
+  it('omits workflow lockfile input in a multi-lockfile monorepo so the Action auto-discovers PR changes', async () => {
+    await fs.rm(p('package-lock.json'));
+    await write('apps/web/package-lock.json', LOCKFILE);
+    await write(
+      'packages/api/pnpm-lock.yaml',
+      "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\npackages: {}\nsnapshots: {}\n",
+    );
+    const { code, out } = await run(['--dry-run', '--yes']);
+    expect(code).toBe(0);
+    expect(out).toContain('2 lockfiles (apps/web/package-lock.json, packages/api/pnpm-lock.yaml)');
+    const writeRes = await run(['github', '--yes']);
+    expect(writeRes.code).toBe(0);
+    const yml = await read(WORKFLOW);
+    expect(yml).not.toContain('lockfile:');
+    expect(yml).toContain('**/package-lock.json');
+    expect(yml).toContain('**/pnpm-lock.yaml');
+    expect(yml).toContain('**/yarn.lock');
+    expect(yml).toBe(workflowYaml(RELEASED_ACTION_PIN));
+  });
+
   describe('existing workflows', () => {
     it('leaves a hand-edited orvian.yml alone and says how to update the pin', async () => {
       const mine = workflowYaml(RELEASED_ACTION_PIN, 'package-lock.json').replace('fail-on-new: high', 'fail-on-new: critical');
@@ -346,6 +366,14 @@ describe('Claude Code hook command', () => {
     await fs.writeFile(p('package-lock.json'), `${LOCKFILE}\n`);
     expect(runHook(bin, '{"hook_event_name":"Stop","stop_hook_active": true}').status).toBe(0);
     expect(await called(bin)).toBeNull();
+  });
+
+  it.skipIf(!hasGit)('triggers on nested monorepo lockfile edits too', async () => {
+    const bin = await setupRepo(1);
+    await write('apps/web/pnpm-lock.yaml', "lockfileVersion: '9.0'\n");
+    const r = runHook(bin, '{"hook_event_name":"Stop","stop_hook_active":false}');
+    expect(r.status).toBe(2);
+    expect(await called(bin)).toBe('npx --yes @orvianlabs/cli@9.9.9 scan --fail-on high\n');
   });
 });
 

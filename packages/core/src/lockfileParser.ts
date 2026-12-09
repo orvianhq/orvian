@@ -2,9 +2,13 @@ import { BRAND } from './brand';
 import {
   assertLockfileByteSize,
   computeDependencyPaths,
+  filterAndSortLockfilePaths,
+  IGNORED_DISCOVERY_DIRS,
+  isSupportedLockfileName,
   LockfileParseError,
   MAX_LOCKFILE_BYTES,
   MAX_PACKAGE_ENTRIES,
+  shouldSkipDiscoveryDir,
   SUPPORTED_LOCKFILE_NAMES,
   type LockfileErrorCode,
   type ParsedLockfile,
@@ -33,9 +37,13 @@ import type {
 import { isYarnBerryContent, parseYarnLock } from './yarnLockfileParser';
 
 export {
+  filterAndSortLockfilePaths,
+  IGNORED_DISCOVERY_DIRS,
+  isSupportedLockfileName,
   LockfileParseError,
   MAX_LOCKFILE_BYTES,
   MAX_PACKAGE_ENTRIES,
+  shouldSkipDiscoveryDir,
   SUPPORTED_LOCKFILE_NAMES,
   parsePnpmLock,
   parseYarnLock,

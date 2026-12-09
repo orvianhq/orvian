@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BRAND } from '@orvianlabs/core/brand';
 import { SUPPORTED_LOCKFILE_NAMES, type SupportedLockfileName } from '@orvianlabs/core/lockfileParser';
+import { discoverLockfiles } from './discoverLockfiles';
 import {
   AGENT_TARGETS,
   BLOCK_END,
@@ -38,8 +39,8 @@ export interface ActionPin {
  * release, so a published CLI pins its own release.
  */
 export const RELEASED_ACTION_PIN: ActionPin = {
-  sha: '47d12c392efbb60ce401f4e32fc99c373c10f91a',
-  tag: 'v0.1.3',
+  sha: '765401e0eed2cfa4612baedd3224bd3cfb2433a2',
+  tag: 'v0.2.0',
 };
 
 declare const __ORVIAN_ACTION_PIN__: ActionPin | null | undefined;
@@ -54,7 +55,8 @@ const CHECKOUT_PIN = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 
 
 const ACTION_USES = /orvianhq\/orvian@[0-9a-f]{40} # v[0-9A-Za-z.-]+/;
 
-export function workflowYaml(pin: ActionPin, lockfile: string): string {
+export function workflowYaml(pin: ActionPin, lockfile?: string): string {
+  const lockfileLine = lockfile ? `\n          lockfile: ${lockfile}` : '';
   return `# Written by \`npx @orvianlabs/cli init\`. Running it again only moves the
 # orvianhq/orvian pin below to a newer release, and only while the rest of
 # this file is unchanged. Docs: https://orvianlabs.dev/docs
@@ -82,8 +84,7 @@ jobs:
           fetch-depth: 0 # required: the base branch must be in the checkout
           persist-credentials: false
       - uses: orvianhq/orvian@${pin.sha} # ${pin.tag}
-        with:
-          lockfile: ${lockfile}
+        with:${lockfileLine}
           fail-on-new: high
 `;
 }
@@ -106,7 +107,7 @@ export function hookCommand(version: string): string {
   return [
     'cd "$CLAUDE_PROJECT_DIR" || exit 0',
     `grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && exit 0`,
-    '[ -n "$(git status --porcelain -- package-lock.json pnpm-lock.yaml yarn.lock 2>/dev/null)" ] || exit 0',
+    `[ -n "$(git status --porcelain -- package-lock.json pnpm-lock.yaml yarn.lock '**/package-lock.json' '**/pnpm-lock.yaml' '**/yarn.lock' 2>/dev/null)" ] || exit 0`,
     `npx --yes @orvianlabs/cli@${version} scan --fail-on high >&2 || exit 2 # ${HOOK_ID}`,
   ].join('; ');
 }
@@ -207,8 +208,10 @@ export interface ProjectInfo {
   /** The folder init runs in */
   dir: string;
   hasLockfile: boolean;
-  /** Detected lockfile filename in dir, or null if none */
+  /** Detected lockfile filename in dir, or null if none at dir root */
   lockfileName: SupportedLockfileName | null;
+  /** All discovered lockfiles under dir (relative POSIX paths) */
+  lockfiles: string[];
   /** Repository root (the nearest folder with .git), or null outside git */
   gitRoot: string | null;
   hasGithubDir: boolean;
@@ -261,10 +264,12 @@ export async function detectProject(dir: string): Promise<ProjectInfo> {
       break;
     }
   }
+  const lockfiles = await discoverLockfiles(dir);
   return {
     dir,
-    hasLockfile: lockfileName !== null,
+    hasLockfile: lockfileName !== null || lockfiles.length > 0,
     lockfileName,
+    lockfiles,
     gitRoot,
     hasGithubDir: await exists(path.join(gitRoot ?? dir, '.github')),
     agentFiles,
@@ -275,7 +280,9 @@ export async function detectProject(dir: string): Promise<ProjectInfo> {
 export function describeProject(info: ProjectInfo): string {
   const found: string[] = [];
   const missing: string[] = [];
-  if (info.lockfileName) found.push(info.lockfileName);
+  if (info.lockfiles.length > 1) found.push(`${info.lockfiles.length} lockfiles (${info.lockfiles.join(', ')})`);
+  else if (info.lockfileName) found.push(info.lockfileName);
+  else if (info.lockfiles.length === 1) found.push(info.lockfiles[0]!);
   else missing.push('lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)');
   if (info.gitRoot === null) missing.push('git repository');
   else found.push(info.gitRoot === path.resolve(info.dir) ? 'git repository' : 'git repository (in a parent folder)');
@@ -293,14 +300,22 @@ const toPosix = (p: string) => p.split(path.sep).join('/');
 
 export async function planWorkflow(info: ProjectInfo, pin: ActionPin = ACTION_PIN): Promise<PlannedChange> {
   const repoRoot = info.gitRoot ?? path.resolve(info.dir);
-  const lockfile = toPosix(
-    path.relative(repoRoot, path.join(path.resolve(info.dir), info.lockfileName ?? 'package-lock.json')),
-  );
+  // In a multi-lockfile monorepo, omit `lockfile:` so the Action auto-discovers all changed
+  // lockfiles per PR. For a single lockfile, pin its path explicitly.
+  const singleTarget =
+    info.lockfiles.length > 1
+      ? undefined
+      : toPosix(
+          path.relative(
+            repoRoot,
+            path.join(path.resolve(info.dir), info.lockfiles[0] ?? info.lockfileName ?? 'package-lock.json'),
+          ),
+        );
   const relFromRoot = '.github/workflows/orvian.yml';
   const file = toPosix(path.relative(path.resolve(info.dir), path.join(repoRoot, relFromRoot)));
   const absPath = path.join(repoRoot, relFromRoot);
   const label = 'GitHub Action';
-  const after = workflowYaml(pin, lockfile);
+  const after = workflowYaml(pin, singleTarget);
   const before = await readFileIfExists(repoRoot, relFromRoot);
   const base = { file, label, root: repoRoot, rel: relFromRoot, absPath, before, after };
 

@@ -477,3 +477,145 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
   return JSON.stringify(sarif, (_key, value: unknown) =>
     typeof value === 'string' ? sanitizeText(value) : value, 2);
 }
+
+export interface MultiLockfileReportItem {
+  /** Workspace-relative POSIX path of the lockfile, e.g. `apps/web/pnpm-lock.yaml` */
+  path: string;
+  snapshot: ScanSnapshot;
+  diff?: SnapshotDiff | null;
+}
+
+export interface ExportedMultiJsonReport {
+  kind: 'orvian-multi-scan';
+  tool: string;
+  toolVersion: string;
+  exportedAt: string;
+  disclaimer: string;
+  summary: {
+    lockfileCount: number;
+    totalDependencies: number;
+    totalVulnerabilities: number;
+    newAdvisories: number;
+    sourceChanges: number;
+    lockfileIssues: number;
+    status: 'complete' | 'partial';
+  };
+  lockfiles: Array<{ path: string } & ExportedJsonReport>;
+}
+
+export function exportMultiLockfileToJson(
+  items: readonly MultiLockfileReportItem[],
+  exportedAt = new Date().toISOString(),
+): string {
+  const lockfiles = items.map((item) => ({
+    path: item.path,
+    ...(JSON.parse(exportSnapshotToJson(item.snapshot, item.diff, exportedAt)) as ExportedJsonReport),
+  }));
+
+  const payload: ExportedMultiJsonReport = {
+    kind: 'orvian-multi-scan',
+    tool: BRAND.name,
+    toolVersion: BRAND.version,
+    exportedAt,
+    disclaimer: REPORT_DISCLAIMER,
+    summary: {
+      lockfileCount: items.length,
+      totalDependencies: items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0),
+      totalVulnerabilities: items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0),
+      newAdvisories: items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0),
+      sourceChanges: items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0),
+      lockfileIssues: items.reduce((sum, i) => sum + (i.snapshot.lockfileIssues?.length ?? 0), 0),
+      status: items.some((i) => i.snapshot.status === 'partial') ? 'partial' : 'complete',
+    },
+    lockfiles,
+  };
+
+  return JSON.stringify(payload, null, 2);
+}
+
+export function exportMultiLockfileToMarkdown(items: readonly MultiLockfileReportItem[]): string {
+  const lines: string[] = [];
+  const totalDeps = items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0);
+  const totalVulns = items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0);
+  const totalNew = items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0);
+  const totalSourceChanges = items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0);
+  const hasDiff = items.some((i) => Boolean(i.diff));
+
+  lines.push(`# ${BRAND.name} Dependency Report (${items.length} lockfiles)`);
+  lines.push('');
+  lines.push(
+    `- Lockfiles reviewed: **${items.length}** | Total dependencies: **${totalDeps}** | Total OSV advisories: **${totalVulns}**${
+      hasDiff ? ` | New advisories: **${totalNew}** | Source/integrity changes: **${totalSourceChanges}**` : ''
+    }`,
+  );
+  lines.push('');
+  lines.push(
+    hasDiff
+      ? '| Lockfile | Format | Dependencies | Advisories | New Advisories | Source/Integrity Changes | Status |'
+      : '| Lockfile | Format | Dependencies | Advisories | Lockfile Findings | Status |',
+  );
+  lines.push(
+    hasDiff
+      ? '| --- | --- | ---: | ---: | ---: | ---: | --- |'
+      : '| --- | --- | ---: | ---: | ---: | --- |',
+  );
+
+  for (const item of items) {
+    const safePath = sanitizeText(item.path).replace(/\|/g, '\\|');
+    const format = item.snapshot.lockfileFormat ?? 'npm';
+    const deps = item.snapshot.stats.totalDependencies;
+    const vulns = item.snapshot.stats.totalVulnerabilities;
+    const status = describeStatus(item.snapshot);
+    if (hasDiff) {
+      const newAdv = item.diff?.summary.newAdvisories ?? 0;
+      const srcChg = item.diff?.summary.sourceChanges ?? 0;
+      lines.push(`| \`${safePath}\` | ${format} | ${deps} | ${vulns} | ${newAdv} | ${srcChg} | ${status} |`);
+    } else {
+      const issues = item.snapshot.lockfileIssues?.length ?? 0;
+      lines.push(`| \`${safePath}\` | ${format} | ${deps} | ${vulns} | ${issues} | ${status} |`);
+    }
+  }
+
+  for (const item of items) {
+    const safePath = sanitizeText(item.path);
+    lines.push('');
+    lines.push('---');
+    lines.push('');
+    lines.push(`## \`${safePath}\``);
+    lines.push('');
+    // Demote top-level headings inside each per-lockfile section so the document hierarchy stays clean.
+    const body = exportSnapshotToMarkdown(item.snapshot, item.diff)
+      .split('\n')
+      .map((line) => (line.startsWith('#') ? `##${line}` : line))
+      .join('\n');
+    lines.push(body);
+  }
+
+  return lines.join('\n');
+}
+
+export function exportMultiLockfileToSarif(items: readonly MultiLockfileReportItem[]): string {
+  const runs = items.map((item) => {
+    const single = JSON.parse(exportSnapshotToSarif(item.snapshot)) as {
+      runs: Array<Record<string, unknown>>;
+    };
+    const run = single.runs[0]!;
+    return {
+      ...run,
+      automationDetails: { id: sanitizeText(item.path) },
+      properties: {
+        ...(run.properties as Record<string, unknown>),
+        lockfilePath: sanitizeText(item.path),
+      },
+    };
+  });
+
+  const sarif = {
+    $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+    version: '2.1.0',
+    runs,
+  };
+
+  return JSON.stringify(sarif, (_key, value: unknown) =>
+    typeof value === 'string' ? sanitizeText(value) : value, 2);
+}

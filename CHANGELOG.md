@@ -4,6 +4,25 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
+Smart zero-config multi-lockfile discovery across the CLI and GitHub Action for monorepos and multi-package repositories, while keeping explicit `--lockfile` / `lockfile` single-file filtering and single-lockfile output formats backwards-compatible.
+
+- **Recursive monorepo discovery in CLI (`orvian scan`, `orvian diff` / `compare`, `orvian snapshot`, `orvian init`):**
+  - When `--lockfile` is omitted, recursively discovers all supported lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`) in the repository root and workspace/package subdirectories (skipping `node_modules`, `.git`, `dist`, `vendor`, and symlinks; bounded depth 6 / max 50 files).
+  - Scans and compares all discovered lockfiles in a single run with a shared request cache, grouping output by lockfile path in `table` (`=== <path> ===`), `markdown`, `json`, and `sarif`, prefixing diagnostics with `[<path>]`, and aggregating exit codes fail-closed.
+  - `orvian snapshot` writes a `kind: "orvian-multi-snapshot"` envelope for multi-lockfile repositories, consumed directly by `orvian compare` / `orvian diff`.
+  - `orvian init` detects nested monorepo lockfiles, omits `lockfile:` from `.github/workflows/orvian.yml` when multiple lockfiles exist so the Action auto-discovers changed lockfiles per PR, and expands the Claude Code `Stop` hook pathspecs to catch nested lockfile edits.
+  - Explicit `--lockfile <path>` remains a single-file filter preserving the single-lockfile output format.
+- **GitHub Action multi-lockfile PR discovery (`action/src/index.ts`, `action.yml`):**
+  - When `lockfile` is omitted on `pull_request` / `pull_request_target` events, inspects `git diff --name-only <base>...HEAD` to detect and review all changed lockfiles across the PR (including nested workspace lockfiles, excluding ignored dirs, deleted files, and symlinks).
+  - Compares each changed lockfile against the base branch and aggregates all findings into one unified `markdown-report` / `GITHUB_STEP_SUMMARY` (used by the `Orvian Lockfile Review` Check Run), `json-report`, and `sarif-report`, with `[<path>]`-prefixed annotations and summed advisory counts.
+  - Outside PR events (or when no lockfile changed in the diff), discovers all workspace lockfiles automatically.
+- **Browser-safe core discovery & multi-lockfile exporters (`packages/core`):**
+  - Added shared `IGNORED_DISCOVERY_DIRS`, `isSupportedLockfileName`, `shouldSkipDiscoveryDir`, and `filterAndSortLockfilePaths` helpers (`packages/core/src/lockfileCommon.ts`) and `exportMultiLockfileToJson` (`kind: "orvian-multi-scan"`), `exportMultiLockfileToMarkdown`, and `exportMultiLockfileToSarif` (`packages/core/src/exporter.ts`), keeping `packages/core` free of Node-only imports.
+- **Release pin:**
+  - Updated `RELEASED_ACTION_PIN` fallback for local builds to `v0.2.0`.
+
 ## [0.2.0] - 2026-12-09
 
 Multi-lockfile static analysis and pull request comparison for **`pnpm-lock.yaml`** (v6 & v9) and **`yarn.lock`** (Classic v1 & Berry YAML) alongside `package-lock.json` (v2 & v3), keeping `packages/core` browser-compatible with zero Node-only imports and zero added runtime dependencies.

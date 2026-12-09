@@ -1172,4 +1172,195 @@ describe('Orvian Node 24 GitHub Action', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('reviews all changed nested monorepo lockfiles in a PR diff and aggregates them into one report', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-monorepo-'));
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], {
+          cwd: tmpDir,
+          stdio: 'ignore',
+        });
+
+      const writeRel = async (rel: string, content: string) => {
+        const full = path.join(tmpDir, rel);
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, content);
+      };
+
+      const npmBase = JSON.stringify({
+        name: 'web',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'web', dependencies: { chalk: '5.3.0' } },
+          'node_modules/chalk': {
+            version: '5.3.0',
+            resolved: 'https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz',
+            integrity: `sha512-${'A'.repeat(86)}==`,
+          },
+        },
+      });
+      const npmHead = JSON.stringify({
+        name: 'web',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'web', dependencies: { chalk: '5.3.0', ms: '2.1.3' } },
+          'node_modules/chalk': {
+            version: '5.3.0',
+            resolved: 'https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz',
+            integrity: `sha512-${'A'.repeat(86)}==`,
+          },
+          'node_modules/ms': {
+            version: '2.1.3',
+            resolved: 'https://registry.npmjs.org/ms/-/ms-2.1.3.tgz',
+            integrity: `sha512-${'E'.repeat(86)}==`,
+          },
+        },
+      });
+      const pnpmBase = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-${'B'.repeat(86)}==}\nsnapshots:\n  lodash@4.17.21: {}\n`;
+      const pnpmHead = pnpmBase.replace('B'.repeat(86), 'D'.repeat(86));
+      const yarnUntouched = `# yarn lockfile v1\n\nms@^2.1.3:\n  version "2.1.3"\n  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz"\n  integrity sha512-${'C'.repeat(86)}==\n`;
+
+      git('init', '-q', '-b', 'main');
+      await writeRel('apps/web/package-lock.json', npmBase);
+      await writeRel('packages/api/pnpm-lock.yaml', pnpmBase);
+      await writeRel('tools/cli/yarn.lock', yarnUntouched);
+      git('add', '.');
+      git('commit', '-qm', 'base monorepo');
+
+      git('checkout', '-qb', 'pr-monorepo');
+      await writeRel('apps/web/package-lock.json', npmHead);
+      await writeRel('packages/api/pnpm-lock.yaml', pnpmHead);
+      // Ignored dir lockfile changed in PR must not be scanned
+      await writeRel('dist/package-lock.json', '{not valid json');
+      git('add', '.');
+      git('commit', '-qm', 'update web and tamper api');
+
+      const summaryFile = path.join(tmpDir, 'summary.md');
+      const outputFile = path.join(tmpDir, 'outputs.txt');
+      const jsonOut = path.join(tmpDir, 'report.json');
+      const mdOut = path.join(tmpDir, 'report.md');
+      const sarifOut = path.join(tmpDir, 'report.sarif.json');
+      await fs.writeFile(summaryFile, '');
+      await fs.writeFile(outputFile, '');
+
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: tmpDir,
+        log: (m) => logs.push(m),
+        env: {
+          GITHUB_WORKSPACE: tmpDir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          GITHUB_STEP_SUMMARY: summaryFile,
+          GITHUB_OUTPUT: outputFile,
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+          'INPUT_GENERATE-SARIF': 'true',
+          'INPUT_JSON-OUTPUT': jsonOut,
+          'INPUT_MARKDOWN-OUTPUT': mdOut,
+          'INPUT_SARIF-OUTPUT': sarifOut,
+        },
+      });
+
+      expect(code).toBe(1);
+      expect(logs.some((l) => l.includes('Orvian scanned 2 lockfiles'))).toBe(true);
+      expect(logs.some((l) => /::error::\[packages\/api\/pnpm-lock\.yaml\].*integrity.*lodash@4\.17\.21/i.test(l))).toBe(true);
+
+      const reportJson = JSON.parse(await fs.readFile(jsonOut, 'utf8'));
+      expect(reportJson.kind).toBe('orvian-multi-scan');
+      expect(reportJson.lockfiles.map((l: { path: string }) => l.path)).toEqual([
+        'apps/web/package-lock.json',
+        'packages/api/pnpm-lock.yaml',
+      ]);
+
+      const reportMd = await fs.readFile(mdOut, 'utf8');
+      expect(reportMd).toContain('# Orvian Dependency Report (2 lockfiles)');
+      expect(reportMd).toContain('`apps/web/package-lock.json`');
+      expect(reportMd).toContain('`packages/api/pnpm-lock.yaml`');
+      expect(reportMd).not.toContain('tools/cli/yarn.lock');
+      expect(await fs.readFile(summaryFile, 'utf8')).toContain(reportMd);
+
+      const reportSarif = JSON.parse(await fs.readFile(sarifOut, 'utf8'));
+      expect(reportSarif.runs).toHaveLength(2);
+
+      const outputs = await fs.readFile(outputFile, 'utf8');
+      expect(outputs).toContain('base-compared=true');
+      expect(outputs).toContain('scan-status=complete');
+
+      // Explicit lockfile input filters strictly to the clean npm lockfile -> exit 0
+      const singleLogs: string[] = [];
+      const singleCode = await runGitHubAction({
+        cwd: tmpDir,
+        log: (m) => singleLogs.push(m),
+        env: {
+          GITHUB_WORKSPACE: tmpDir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          INPUT_LOCKFILE: 'apps/web/package-lock.json',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+          'INPUT_WRITE-SUMMARY': 'false',
+        },
+      });
+      expect(singleCode).toBe(0);
+      expect(singleLogs.some((l) => l.includes('Orvian scanned 2 dependencies'))).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers all workspace lockfiles outside pull_request events when lockfile input is omitted', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-ws-discover-'));
+    try {
+      const writeRel = async (rel: string, content: string) => {
+        const full = path.join(tmpDir, rel);
+        await fs.mkdir(path.dirname(full), { recursive: true });
+        await fs.writeFile(full, content);
+      };
+
+      await writeRel(
+        'apps/web/package-lock.json',
+        JSON.stringify({
+          name: 'web',
+          lockfileVersion: 3,
+          packages: {
+            '': { name: 'web', dependencies: { chalk: '5.3.0' } },
+            'node_modules/chalk': { version: '5.3.0', resolved: 'https://registry.npmjs.org/chalk/-/chalk-5.3.0.tgz' },
+          },
+        }),
+      );
+      await writeRel(
+        'packages/api/yarn.lock',
+        `# yarn lockfile v1\n\nms@^2.1.3:\n  version "2.1.3"\n  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.3.tgz"\n  integrity sha512-${'C'.repeat(86)}==\n`,
+      );
+      await writeRel('node_modules/ignored/package-lock.json', '{invalid');
+      await writeRel('vendor/ignored/yarn.lock', 'invalid');
+
+      const jsonOut = path.join(tmpDir, 'report.json');
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: tmpDir,
+        log: (m) => logs.push(m),
+        env: {
+          GITHUB_WORKSPACE: tmpDir,
+          GITHUB_EVENT_NAME: 'workflow_dispatch',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'false',
+          'INPUT_WRITE-SUMMARY': 'false',
+          'INPUT_JSON-OUTPUT': jsonOut,
+        },
+      });
+      expect(code).toBe(0);
+      expect(logs.some((l) => l.includes('Orvian scanned 2 lockfiles'))).toBe(true);
+      const reportJson = JSON.parse(await fs.readFile(jsonOut, 'utf8'));
+      expect(reportJson.kind).toBe('orvian-multi-scan');
+      expect(reportJson.lockfiles.map((l: { path: string }) => l.path)).toEqual([
+        'apps/web/package-lock.json',
+        'packages/api/yarn.lock',
+      ]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
