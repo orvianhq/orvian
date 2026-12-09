@@ -4,7 +4,7 @@
   <img alt="Orvian" src=".github/assets/orvian-wordmark-light.svg" height="36">
 </picture>
 
-Review npm lockfile changes in every pull request—without installing or running packages.
+Review npm, pnpm, and Yarn lockfile changes in every pull request—without installing or running packages.
 
 [Website](https://orvianlabs.dev) · [GitHub Marketplace](https://github.com/marketplace/actions/orvian-dependency-check) · [npm (`@orvianlabs/cli`)](https://www.npmjs.com/package/@orvianlabs/cli) · [License (Apache-2.0)](LICENSE)
 
@@ -12,7 +12,7 @@ Review npm lockfile changes in every pull request—without installing or runnin
 
 ## What it catches
 
-Orvian statically analyzes npm `package-lock.json` (v2 and v3) lockfiles and compares pull requests or snapshots against a baseline:
+Orvian statically analyzes `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6 and v9), and `yarn.lock` (Classic v1 and Berry YAML) lockfiles and compares pull requests or snapshots against a baseline:
 
 - **Registry and source swaps**: flags dependencies added from or moved to hosts outside `allowed-sources` (default `registry.npmjs.org`), plain `http://`, git, or `file:` sources, and detects tarball paths that disagree with a package's locked name or version.
 - **Weakened or modified integrity hashes**: fails when a locked version's `integrity` changes, is removed, gains an alternate hash for the same algorithm, or downgrades to a weaker hash, and verifies public registry entries against npm's published `dist.integrity`.
@@ -26,7 +26,7 @@ An absence of findings does not prove a dependency is safe, and advisory severit
 
 ### One-step setup (CLI)
 
-Run in the directory containing your `package-lock.json` (requires Node.js 22+):
+Run in the directory containing your `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` (requires Node.js 22+):
 
 ```bash
 npx @orvianlabs/cli init
@@ -50,9 +50,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.3
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.0
         with:
-          lockfile: package-lock.json
+          # Optional: auto-detects package-lock.json, pnpm-lock.yaml, or yarn.lock when omitted
           compare-base: 'true'
           fail-on-new: high
 ```
@@ -64,12 +64,12 @@ No GitHub token is required. Source and integrity checks fail closed by default 
 Requires Node.js 22 or newer. Install globally with `npm install --global @orvianlabs/cli`, or run directly with `npx`:
 
 ```bash
-# Scan a lockfile and fail on high/critical OSV advisories in production deps
-npx @orvianlabs/cli scan --lockfile ./package-lock.json --fail-on high --prod-only
+# Scan an auto-detected lockfile (or pass --lockfile) and fail on high/critical OSV advisories
+npx @orvianlabs/cli scan --fail-on high --prod-only
 
 # Capture a baseline snapshot and compare a later lockfile against it
 npx @orvianlabs/cli snapshot --output baseline.json
-npx @orvianlabs/cli compare baseline.json --lockfile ./package-lock.json --fail-on-new high
+npx @orvianlabs/cli compare baseline.json --fail-on-new high
 
 # Set up the GitHub Action workflow and AI agent instructions
 npx @orvianlabs/cli init

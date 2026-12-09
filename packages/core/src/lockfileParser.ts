@@ -1,5 +1,17 @@
 import { BRAND } from './brand';
+import {
+  assertLockfileByteSize,
+  computeDependencyPaths,
+  LockfileParseError,
+  MAX_LOCKFILE_BYTES,
+  MAX_PACKAGE_ENTRIES,
+  SUPPORTED_LOCKFILE_NAMES,
+  type LockfileErrorCode,
+  type ParsedLockfile,
+  type SupportedLockfileName,
+} from './lockfileCommon';
 import { rememberRawResolved } from './lockfileEntries';
+import { parsePnpmLock } from './pnpmLockfileParser';
 import {
   extractLicenseString,
   isPublicNpmRegistryUrl,
@@ -14,43 +26,23 @@ import type {
   DependencyRecord,
   DependencySourceType,
   LockfileEntry,
+  LockfileFormat,
   LockfileIssue,
   UnresolvedKind,
 } from './types';
+import { isYarnBerryContent, parseYarnLock } from './yarnLockfileParser';
 
-export const MAX_LOCKFILE_BYTES = 15 * 1024 * 1024; // 15 MB
-export const MAX_PACKAGE_ENTRIES = 15_000;
-
-export type LockfileErrorCode =
-  | 'FILE_TOO_LARGE'
-  | 'INVALID_JSON'
-  | 'UNSUPPORTED_VERSION'
-  | 'INVALID_STRUCTURE'
-  | 'TOO_MANY_DEPENDENCIES';
-
-export class LockfileParseError extends Error {
-  readonly code: LockfileErrorCode;
-
-  constructor(code: LockfileErrorCode, message: string) {
-    super(message);
-    this.name = 'LockfileParseError';
-    this.code = code;
-  }
-}
-
-export interface ParsedLockfile {
-  projectName: string;
-  projectVersion?: string;
-  lockfileVersion: 2 | 3;
-  fileName: string;
-  dependencies: DependencyRecord[];
-  /** Every entry by lockfile path, including copies that share a name@version */
-  entries: LockfileEntry[];
-  dependencyEdges: DependencyEdge[];
-  /** Entries whose name or version disagree with their resolved registry tarball */
-  issues: LockfileIssue[];
-  warnings: string[];
-}
+export {
+  LockfileParseError,
+  MAX_LOCKFILE_BYTES,
+  MAX_PACKAGE_ENTRIES,
+  SUPPORTED_LOCKFILE_NAMES,
+  parsePnpmLock,
+  parseYarnLock,
+  type LockfileErrorCode,
+  type ParsedLockfile,
+  type SupportedLockfileName,
+};
 
 interface RawLockfilePackage {
   name?: unknown;
@@ -229,77 +221,48 @@ function resolveChildPath(
 }
 
 /**
- * Computes shortest deterministic dependency chains from direct dependencies to each
- * transitive dependency using breadth-first traversal.
+ * Detects whether a lockfile is npm (`package-lock.json`), pnpm (`pnpm-lock.yaml`),
+ * Yarn Classic v1, or Yarn Berry YAML from its filename and content.
  */
-function computeDependencyPaths(
-  dependencies: DependencyRecord[],
-  adjacency: ReadonlyMap<string, Set<string>>,
-): void {
-  const maxDepth = 50;
-  const maxPathsPerNode = 3;
+export function detectLockfileFormat(rawText: string, fileName = 'package-lock.json'): LockfileFormat {
+  const base = fileName.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  const cleaned = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+  const trimmed = cleaned.trimStart();
 
-  const pathsByKey = new Map<string, string[][]>();
-  const queue: Array<{ key: string; chain: string[] }> = [];
-
-  for (const dep of dependencies) {
-    if (dep.direct) {
-      pathsByKey.set(dep.key, [[dep.key]]);
-      queue.push({ key: dep.key, chain: [dep.key] });
-    }
+  if (base === 'pnpm-lock.yaml' || base.endsWith('.yaml') || base.endsWith('.yml')) {
+    return 'pnpm';
+  }
+  if (base === 'yarn.lock' || base.endsWith('.lock')) {
+    return isYarnBerryContent(cleaned) ? 'yarn-berry' : 'yarn-classic';
   }
 
-  let head = 0;
-  while (head < queue.length) {
-    const current = queue[head++]!;
-    if (current.chain.length >= maxDepth) continue;
+  // Content-based detection when filename is generic or omitted
+  if (trimmed.startsWith('{')) return 'npm';
+  if (isYarnBerryContent(cleaned)) return 'yarn-berry';
+  if (/(?:^|\r?\n)#\s*yarn lockfile v1\b/i.test(cleaned.slice(0, 1024))) return 'yarn-classic';
+  if (/^(?:#[^\n]*\n|\s*\n)*lockfileVersion\s*:/m.test(cleaned.slice(0, 2048))) return 'pnpm';
 
-    const children = adjacency.get(current.key);
-    if (!children) continue;
-
-    for (const childKey of children) {
-      if (current.chain.includes(childKey)) continue; // Avoid cycles
-      const nextChain = [...current.chain, childKey];
-      const existing = pathsByKey.get(childKey);
-
-      if (!existing) {
-        pathsByKey.set(childKey, [nextChain]);
-        queue.push({ key: childKey, chain: nextChain });
-      } else {
-        const minLen = existing[0]!.length;
-        if (existing.length < maxPathsPerNode && nextChain.length <= minLen + 1) {
-          const serialized = nextChain.join('>');
-          if (!existing.some((c) => c.join('>') === serialized)) {
-            existing.push(nextChain);
-          }
-        }
-      }
-    }
-  }
-
-  for (const dep of dependencies) {
-    const chains = pathsByKey.get(dep.key);
-    if (chains && !dep.direct) {
-      dep.introducedBy = chains;
-    } else if (dep.direct) {
-      dep.introducedBy = [[dep.key]];
-    }
-  }
+  return 'npm';
 }
 
+/**
+ * Parses an npm (`package-lock.json` v2/v3), pnpm (`pnpm-lock.yaml` v6/v9), or
+ * Yarn (`yarn.lock` Classic v1 or Berry YAML) lockfile into a normalized ParsedLockfile.
+ */
+export function parseLockfile(rawText: string, fileName = 'package-lock.json'): ParsedLockfile {
+  const format = detectLockfileFormat(rawText, fileName);
+  if (format === 'pnpm') return parsePnpmLock(rawText, fileName);
+  if (format === 'yarn-classic' || format === 'yarn-berry') return parseYarnLock(rawText, fileName);
+  return parseNpmPackageLock(rawText, fileName);
+}
+
+/** Alias kept for backwards compatibility; auto-detects npm, pnpm and Yarn lockfiles. */
 export function parsePackageLock(rawText: string, fileName = 'package-lock.json'): ParsedLockfile {
-  // UTF-8 needs at least one byte and at most three per UTF-16 code unit, so the string
-  // length usually settles the question without encoding a full copy.
-  const byteSize =
-    rawText.length > MAX_LOCKFILE_BYTES || rawText.length * 3 <= MAX_LOCKFILE_BYTES
-      ? rawText.length
-      : new TextEncoder().encode(rawText).byteLength;
-  if (byteSize > MAX_LOCKFILE_BYTES) {
-    throw new LockfileParseError(
-      'FILE_TOO_LARGE',
-      `File exceeds the 15 MB size limit (${(byteSize / (1024 * 1024)).toFixed(1)} MB).`,
-    );
-  }
+  return parseLockfile(rawText, fileName);
+}
+
+function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): ParsedLockfile {
+  assertLockfileByteSize(rawText);
 
   let parsed: unknown;
   try {
@@ -689,6 +652,7 @@ export function parsePackageLock(rawText: string, fileName = 'package-lock.json'
   return {
     projectName,
     projectVersion,
+    lockfileFormat: 'npm',
     lockfileVersion,
     fileName,
     dependencies,

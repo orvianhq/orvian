@@ -7,6 +7,7 @@ import {
   type DependencyRecord,
   type DependencySourceType,
   type LockfileEntry,
+  type LockfileFormat,
   type LockfileIssue,
   type PackageMetadata,
   type ScanSnapshot,
@@ -23,6 +24,7 @@ export class SnapshotValidationError extends Error {
 }
 
 const MAX_ITEMS = 100_000;
+const LOCKFILE_FORMATS: readonly LockfileFormat[] = ['npm', 'pnpm', 'yarn-classic', 'yarn-berry'];
 const SOURCE_TYPES: readonly DependencySourceType[] = [
   'registry', 'private-registry', 'local', 'git', 'file', 'unknown',
 ];
@@ -238,14 +240,23 @@ export function validateSnapshot(raw: unknown): ScanSnapshot {
           const edge = obj(e, `dependencyEdges[${i}]`);
           return { from: str(edge.from, `dependencyEdges[${i}].from`), to: str(edge.to, `dependencyEdges[${i}].to`) };
         });
-  const lockfileVersion = s.lockfileVersion === undefined ? 3 : num(s.lockfileVersion, 'lockfileVersion');
-  if (lockfileVersion !== 2 && lockfileVersion !== 3) {
-    throw new SnapshotValidationError('lockfileVersion', 'must be 2 or 3');
+  let lockfileVersion: number | string;
+  if (s.lockfileVersion === undefined) {
+    lockfileVersion = 3;
+  } else if (typeof s.lockfileVersion === 'number' && Number.isFinite(s.lockfileVersion) && s.lockfileVersion >= 1) {
+    lockfileVersion = s.lockfileVersion;
+  } else if (typeof s.lockfileVersion === 'string' && s.lockfileVersion.trim().length > 0 && s.lockfileVersion.length <= 40) {
+    lockfileVersion = s.lockfileVersion.trim();
+  } else {
+    throw new SnapshotValidationError('lockfileVersion', 'must be a valid version number or string');
   }
+  const lockfileFormat =
+    s.lockfileFormat === undefined ? undefined : oneOf(s.lockfileFormat, LOCKFILE_FORMATS, 'lockfileFormat');
   return {
     id: optStr(s.id, 'id') ?? 'baseline',
     projectName: optStr(s.projectName, 'projectName') ?? 'baseline',
     projectVersion: optStr(s.projectVersion, 'projectVersion'),
+    ...(lockfileFormat ? { lockfileFormat } : {}),
     lockfileVersion,
     fileName: optStr(s.fileName, 'fileName') ?? 'package-lock.json',
     sourceLabel: optStr(s.sourceLabel, 'sourceLabel'),

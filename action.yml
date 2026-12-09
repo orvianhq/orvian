@@ -1,5 +1,5 @@
 name: 'Orvian Dependency Check'
-description: 'Review npm lockfile changes in pull requests: source hosts, integrity, tarball mismatches and OSV advisories.'
+description: 'Review npm, pnpm and Yarn lockfile changes in PRs: source hosts, integrity, tarball mismatches and OSV advisories.'
 author: 'Orvian'
 
 branding:
@@ -8,9 +8,9 @@ branding:
 
 inputs:
   lockfile:
-    description: 'Relative path to npm package-lock.json (versions 2 or 3)'
+    description: 'Relative path to package-lock.json (v2/v3), pnpm-lock.yaml (v6/v9), or yarn.lock (v1/Berry). Auto-detected from PR diff or workspace when omitted.'
     required: false
-    default: 'package-lock.json'
+    default: ''
   fail-on:
     description: 'Exit 1 if any advisory meets or exceeds severity (critical, high, medium, low, none)'
     required: false
@@ -56,9 +56,9 @@ inputs:
     required: false
     default: 'false'
   allowed-sources:
-    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. On pull_request events, a package whose resolved source changes to a host not in this list, or a newly added dependency resolved from such a host, fails the action (exit 1), also with allow-unchecked-sources. Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, file:, plain http:// (insecure transport, even on a listed host) and missing resolved sources are never in this list; new workspace links are not checked. Requires actions/checkout with fetch-depth: 0 (see fail-on-source-change).'
+    description: 'Comma-separated hosts (host or host:port, no scheme) that packages may resolve from. Default: registry.npmjs.org (plus registry.yarnpkg.com for Yarn Classic yarn.lock). On pull_request events, a package whose resolved source changes to a host not in this list, or a newly added dependency resolved from such a host, fails the action (exit 1), also with allow-unchecked-sources. Add your registry mirror here, e.g. registry.npmjs.org,npm.example.com. Git, file:, plain http:// (insecure transport, even on a listed host) and missing resolved sources are never in this list; new workspace links are not checked. Requires actions/checkout with fetch-depth: 0 (see fail-on-source-change).'
     required: false
-    default: 'registry.npmjs.org'
+    default: ''
   fail-on-source-change:
     description: 'Exit 1 when a pull request changes a resolved source to, or adds a dependency from, a host not in allowed-sources. Set to false to only warn. Requires the base branch in the checkout (actions/checkout with fetch-depth: 0); if the base lockfile cannot be read while this is true, the action exits 2.'
     required: false

@@ -16,12 +16,16 @@ import {
 } from '@orvianlabs/core/exporter';
 import { ACTION_GUIDANCE, notCheckedMessage } from '@orvianlabs/core/coverage';
 import {
-  DEFAULT_ALLOWED_SOURCES,
+  defaultAllowedSourcesFor,
   parseAllowedSources,
   runSourceGate,
   type SourceGateWording,
 } from '@orvianlabs/core/gate';
-import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
+import {
+  LockfileParseError,
+  MAX_LOCKFILE_BYTES,
+  SUPPORTED_LOCKFILE_NAMES,
+} from '@orvianlabs/core/lockfileParser';
 import { runLockfileScan } from '@orvianlabs/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
 import type { SnapshotDiff } from '@orvianlabs/core/types';
@@ -113,6 +117,73 @@ function readGitBaseLockfile(
   }
 }
 
+const SUPPORTED_LOCKFILE_BASENAMES = new Set<string>(SUPPORTED_LOCKFILE_NAMES);
+
+/**
+ * Auto-detects a lockfile when the `lockfile` input is omitted:
+ * 1. On PR events with a readable base ref, checks `git diff --name-only <ref>...HEAD` for
+ *    changed supported lockfiles that exist in the workspace (preferring root-level ones).
+ * 2. Otherwise checks root `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` in order.
+ */
+async function autoDetectActionLockfile(
+  cwd: string,
+  baseRef: string | undefined,
+  eventName: string | undefined,
+): Promise<string> {
+  if (
+    (eventName === 'pull_request' || eventName === 'pull_request_target') &&
+    baseRef &&
+    SAFE_GIT_REF_RE.test(baseRef) &&
+    !baseRef.startsWith('-') &&
+    !baseRef.includes('..')
+  ) {
+    const ref = [`origin/${baseRef}`, baseRef].find((candidate) =>
+      gitSucceeds(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], cwd),
+    );
+    if (ref) {
+      try {
+        const diffOut = execFileSync('git', ['diff', '--name-only', `${ref}...HEAD`], {
+          cwd,
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        const changed = diffOut
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && SUPPORTED_LOCKFILE_BASENAMES.has(path.posix.basename(line)))
+          .sort((a, b) => {
+            const depthDiff = a.split('/').length - b.split('/').length;
+            if (depthDiff !== 0) return depthDiff;
+            return a.localeCompare(b);
+          });
+        for (const rel of changed) {
+          try {
+            const cleaned = validateSafeRelativePath(rel);
+            const stat = await fs.lstat(path.resolve(cwd, cleaned));
+            if (stat.isFile() && !stat.isSymbolicLink()) return cleaned;
+          } catch {
+            // deleted or unsafe; skip
+          }
+        }
+      } catch {
+        // Fall through to workspace detection.
+      }
+    }
+  }
+
+  for (const name of SUPPORTED_LOCKFILE_NAMES) {
+    try {
+      const stat = await fs.lstat(path.resolve(cwd, name));
+      if (stat.isFile() || stat.isSymbolicLink()) return name;
+    } catch {
+      // try next supported lockfile
+    }
+  }
+
+  return 'package-lock.json';
+}
+
 const EMPTY_LOCKFILE = JSON.stringify({ lockfileVersion: 3, packages: { '': {} } });
 
 async function appendOutput(filePath: string | undefined, key: string, value: string): Promise<void> {
@@ -169,7 +240,10 @@ async function runGitHubActionUnchecked(
   const command = (kind: CommandKind, message: string) =>
     log(`::${kind}::${escapeCommandData(message)}`);
 
-  const lockfileInput = getInput(env, 'lockfile', 'package-lock.json');
+  const explicitLockfileInput = getInput(env, 'lockfile', '');
+  const baseRef = env.GITHUB_BASE_REF?.trim();
+  const eventName = env.GITHUB_EVENT_NAME?.trim();
+  const lockfileInput = explicitLockfileInput || (await autoDetectActionLockfile(cwd, baseRef, eventName));
   const failOnRaw = getInput(env, 'fail-on', 'none').toLowerCase();
   const failOnNewRaw = getInput(env, 'fail-on-new', 'none').toLowerCase();
   const prodOnly = getBoolInput(env, 'prod-only', false);
@@ -185,12 +259,15 @@ async function runGitHubActionUnchecked(
   const failOnSourceChange = getBoolInput(env, 'fail-on-source-change', true);
   const failOnUnverifiedIntegrity = getBoolInput(env, 'fail-on-unverified-integrity', false);
   const failOnUncheckedAdvisory = getBoolInput(env, 'fail-on-unchecked-advisory', true);
-  let allowedSources: Set<string>;
-  try {
-    allowedSources = parseAllowedSources(getInput(env, 'allowed-sources', DEFAULT_ALLOWED_SOURCES));
-  } catch (err) {
-    command('error', err instanceof Error ? err.message : String(err));
-    return 2;
+  const explicitAllowedSourcesRaw = getInput(env, 'allowed-sources', '');
+  let explicitAllowedSources: Set<string> | undefined;
+  if (explicitAllowedSourcesRaw) {
+    try {
+      explicitAllowedSources = parseAllowedSources(explicitAllowedSourcesRaw);
+    } catch (err) {
+      command('error', err instanceof Error ? err.message : String(err));
+      return 2;
+    }
   }
 
   if (!isValidFailThreshold(failOnRaw)) {
@@ -269,10 +346,11 @@ async function runGitHubActionUnchecked(
     assumePublicUnresolved,
   });
 
+  const allowedSources =
+    explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
+
   let diff: SnapshotDiff | null = null;
   let baseUnreadableReason: string | undefined;
-  const baseRef = env.GITHUB_BASE_REF?.trim();
-  const eventName = env.GITHUB_EVENT_NAME?.trim();
 
   // Without a readable base lockfile these checks cannot run, so they fail closed.
   const needsBase =
@@ -295,7 +373,7 @@ async function runGitHubActionUnchecked(
       try {
         const baseline = await runLockfileScan(
           base.kind === 'ok' ? base.text : EMPTY_LOCKFILE,
-          path.basename(relLockfile),
+          base.kind === 'ok' ? path.basename(relLockfile) : 'package-lock.json',
           {
             cache,
             fetchImpl: options?.fetchImpl,

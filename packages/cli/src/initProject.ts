@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BRAND } from '@orvianlabs/core/brand';
+import { SUPPORTED_LOCKFILE_NAMES, type SupportedLockfileName } from '@orvianlabs/core/lockfileParser';
 import {
   AGENT_TARGETS,
   BLOCK_END,
@@ -37,8 +38,8 @@ export interface ActionPin {
  * release, so a published CLI pins its own release.
  */
 export const RELEASED_ACTION_PIN: ActionPin = {
-  sha: 'aed8b068d82b00bbba2aa1d7325c3a396be56a60',
-  tag: 'v0.1.2',
+  sha: '47d12c392efbb60ce401f4e32fc99c373c10f91a',
+  tag: 'v0.1.3',
 };
 
 declare const __ORVIAN_ACTION_PIN__: ActionPin | null | undefined;
@@ -61,6 +62,10 @@ name: Orvian
 
 on:
   pull_request:
+    paths:
+      - '**/package-lock.json'
+      - '**/pnpm-lock.yaml'
+      - '**/yarn.lock'
   workflow_dispatch:
 
 # Read-only: the check needs no write access and posts no comments.
@@ -101,7 +106,7 @@ export function hookCommand(version: string): string {
   return [
     'cd "$CLAUDE_PROJECT_DIR" || exit 0',
     `grep -Eq '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && exit 0`,
-    '[ -n "$(git status --porcelain -- package-lock.json 2>/dev/null)" ] || exit 0',
+    '[ -n "$(git status --porcelain -- package-lock.json pnpm-lock.yaml yarn.lock 2>/dev/null)" ] || exit 0',
     `npx --yes @orvianlabs/cli@${version} scan --fail-on high >&2 || exit 2 # ${HOOK_ID}`,
   ].join('; ');
 }
@@ -202,6 +207,8 @@ export interface ProjectInfo {
   /** The folder init runs in */
   dir: string;
   hasLockfile: boolean;
+  /** Detected lockfile filename in dir, or null if none */
+  lockfileName: SupportedLockfileName | null;
   /** Repository root (the nearest folder with .git), or null outside git */
   gitRoot: string | null;
   hasGithubDir: boolean;
@@ -247,9 +254,17 @@ export async function detectProject(dir: string): Promise<ProjectInfo> {
   for (const target of AGENT_TARGETS) {
     if (await exists(path.join(dir, target.file))) agentFiles.push(target);
   }
+  let lockfileName: SupportedLockfileName | null = null;
+  for (const candidate of SUPPORTED_LOCKFILE_NAMES) {
+    if (await exists(path.join(dir, candidate))) {
+      lockfileName = candidate;
+      break;
+    }
+  }
   return {
     dir,
-    hasLockfile: await exists(path.join(dir, 'package-lock.json')),
+    hasLockfile: lockfileName !== null,
+    lockfileName,
     gitRoot,
     hasGithubDir: await exists(path.join(gitRoot ?? dir, '.github')),
     agentFiles,
@@ -260,7 +275,8 @@ export async function detectProject(dir: string): Promise<ProjectInfo> {
 export function describeProject(info: ProjectInfo): string {
   const found: string[] = [];
   const missing: string[] = [];
-  (info.hasLockfile ? found : missing).push('package-lock.json');
+  if (info.lockfileName) found.push(info.lockfileName);
+  else missing.push('lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)');
   if (info.gitRoot === null) missing.push('git repository');
   else found.push(info.gitRoot === path.resolve(info.dir) ? 'git repository' : 'git repository (in a parent folder)');
   (info.hasGithubDir ? found : missing).push('.github/');
@@ -277,7 +293,9 @@ const toPosix = (p: string) => p.split(path.sep).join('/');
 
 export async function planWorkflow(info: ProjectInfo, pin: ActionPin = ACTION_PIN): Promise<PlannedChange> {
   const repoRoot = info.gitRoot ?? path.resolve(info.dir);
-  const lockfile = toPosix(path.relative(repoRoot, path.join(path.resolve(info.dir), 'package-lock.json')));
+  const lockfile = toPosix(
+    path.relative(repoRoot, path.join(path.resolve(info.dir), info.lockfileName ?? 'package-lock.json')),
+  );
   const relFromRoot = '.github/workflows/orvian.yml';
   const file = toPosix(path.relative(path.resolve(info.dir), path.join(repoRoot, relFromRoot)));
   const absPath = path.join(repoRoot, relFromRoot);

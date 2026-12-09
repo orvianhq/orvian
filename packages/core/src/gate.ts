@@ -2,10 +2,18 @@
 import { dependencySource } from './diffEngine';
 import { snapshotEntries } from './lockfileEntries';
 import { sanitizeText } from './security';
-import type { ScanSnapshot, SnapshotDiff } from './types';
+import type { LockfileFormat, ScanSnapshot, SnapshotDiff } from './types';
 
 /** Default for allowed-sources (Action) and --allowed-sources (CLI). */
 export const DEFAULT_ALLOWED_SOURCES = 'registry.npmjs.org';
+
+/** Default allowed sources by lockfile format (Yarn Classic resolves from registry.yarnpkg.com). */
+export function defaultAllowedSourcesFor(lockfileFormat?: LockfileFormat): string {
+  if (lockfileFormat === 'yarn-classic') {
+    return 'registry.npmjs.org,registry.yarnpkg.com';
+  }
+  return DEFAULT_ALLOWED_SOURCES;
+}
 
 const ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
 const MAX_LISTED_CHANGES = 10;

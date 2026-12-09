@@ -110,7 +110,12 @@ function appendIntegrityIssues(
   warnings: string[],
   entries: readonly LockfileEntry[],
   metadataByKey: Readonly<Record<string, PackageMetadata>>,
+  lockfileFormat?: ScanSnapshot['lockfileFormat'],
 ): void {
+  // Yarn Berry checksums hash Yarn's .zip cache archive rather than npm's .tgz tarball,
+  // so comparing them against npm dist.integrity would always disagree. PR diffs still
+  // compare Yarn Berry checksums between baseline and head lockfiles.
+  if (lockfileFormat === 'yarn-berry') return;
   for (const dep of entries) {
     if (dep.sourceType !== 'registry') continue;
     const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
@@ -212,6 +217,7 @@ export async function runLockfileScan(
     id,
     projectName: parsed.projectName,
     projectVersion: parsed.projectVersion,
+    lockfileFormat: parsed.lockfileFormat,
     lockfileVersion: parsed.lockfileVersion,
     fileName: parsed.fileName,
     sourceLabel,
@@ -368,7 +374,13 @@ export async function runLockfileScan(
     return cancelledSnapshot;
   }
 
-  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.entries, state.metadataByKey);
+  appendIntegrityIssues(
+    state.lockfileIssues,
+    warnings,
+    parsed.entries,
+    state.metadataByKey,
+    parsed.lockfileFormat,
+  );
 
   const finalStats = computeScanStats(
     parsed.dependencies,
@@ -462,6 +474,7 @@ export async function rescanSnapshotDependencies(
     id,
     projectName: sourceSnapshot.projectName,
     projectVersion: sourceSnapshot.projectVersion,
+    ...(sourceSnapshot.lockfileFormat ? { lockfileFormat: sourceSnapshot.lockfileFormat } : {}),
     lockfileVersion: sourceSnapshot.lockfileVersion,
     fileName: sourceSnapshot.fileName,
     sourceLabel: options.sourceLabel ?? sourceSnapshot.sourceLabel,
@@ -600,6 +613,7 @@ export async function rescanSnapshotDependencies(
     warnings,
     snapshotEntries(sourceSnapshot),
     state.metadataByKey,
+    sourceSnapshot.lockfileFormat,
   );
 
   const finalStats = computeScanStats(

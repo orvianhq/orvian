@@ -4,6 +4,26 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
+Multi-lockfile static analysis and pull request comparison for **`pnpm-lock.yaml`** (v6 & v9) and **`yarn.lock`** (Classic v1 & Berry YAML) alongside `package-lock.json` (v2 & v3), keeping `packages/core` browser-compatible with zero Node-only imports and zero added runtime dependencies.
+
+- **`pnpm-lock.yaml` support (versions 6 and 9):**
+  - Parses `importers`, `packages`, and `snapshots` (v9), peer-dependency suffixes (`(...)` and v6 `_`), `resolution` (`integrity`, `tarball`, `git`, `directory`), `requiresBuild` lifecycle indicators, `workspace:`/`link:`/`file:`/`git:`/private-registry specifiers, aliases, and prod/dev/optional reachability for `--prod-only`.
+  - Pure-TypeScript, browser-safe YAML parser (`packages/core/src/yamlParser.ts`) using null-prototype objects, nesting/line limits, inline flow collections, explicit `?` mapping keys (>1024 chars), and multi-document YAML streams (`---`, selecting the main project lockfile document in pnpm v10+ lockfiles).
+  - Handles direct public-registry tarball alias keys (e.g. `zod443@https://registry.npmjs.org/zod/-/zod-4.4.3.tgz`) without false tarball-name mismatches.
+- **`yarn.lock` support (Classic v1 and Berry YAML):**
+  - **Yarn Classic v1:** Parses multi-descriptor blocks, `resolved` URLs, `integrity` hashes (with pure-JS hex→SRI SHA-1 fallback from `#<40-hex>` URL fragments when `integrity` is omitted), aliases, git/file/private-registry entries, and dependency graph introduction paths. Default `allowed-sources` includes `registry.yarnpkg.com` alongside `registry.npmjs.org` for Yarn Classic.
+  - **Yarn Berry (v2+ YAML):** Parses `__metadata`, workspace entries (`@workspace:...`) for direct dependency attribution, protocols (`npm:`, `https:`, `http:`, `git+`, `github:`, `file:`, `portal:`, `link:`, `virtual:`, `patch:` with built-in compat shims `#~builtin<...>` / `#optional!builtin<...>` recognized as registry and custom local patches kept unchecked as `file`), and Berry `checksum` (`<cacheKey>/<128-hex>`) for PR tampering detection without false `integrity_mismatch` errors against npm `.tgz` `dist.integrity`.
+- **Shared hardening & real-world corpus verification (40 public pnpm & Yarn repos, 79,013 entries):**
+  - All npm, pnpm, and Yarn parsers share the v0.1.3 hardening pipeline (`packages/core/src/lockfileCommon.ts`): least-provable multi-path source precedence, key-order-independent deterministic parsing, depth-50 BFS `introducedBy` resolution, tarball identity and unsupported integrity algorithm checks, and credential stripping on `resolved` URLs as well as URLs/SCP remotes embedded in lockfile keys and specifiers (`sanitizeLocatorText`).
+  - Fails closed (`UNSUPPORTED_VERSION`) on unsupported lockfile versions (including unreleased pnpm v13 alpha lockfiles).
+- **CLI & GitHub Action auto-detection:**
+  - `orvian scan`, `orvian snapshot`, `orvian compare` (plus new `orvian diff` alias), and `orvian init` automatically detect `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` when `--lockfile` is omitted.
+  - `orvian init` generates workflow `paths:` triggers, Claude Code `Stop` hooks, and `CLAUDE.md`/`AGENTS.md`/Antigravity rule templates covering all three lockfiles.
+  - The GitHub Action (`action.yml` / `action/src/index.ts`) auto-detects changed lockfiles from `git diff --name-only <base>...HEAD` on pull requests (falling back to workspace detection) when `lockfile` is omitted.
+  - Updated `RELEASED_ACTION_PIN` fallback for local builds to `v0.1.3`.
+
 ## [0.1.3] - 2026-12-09
 
 - **Parser hardening (differential testing across 63 real-world lockfiles):**

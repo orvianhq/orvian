@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.1.3",
+  version: "0.2.0",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -650,6 +650,7 @@ function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new 
       sourceLabel: snapshot.sourceLabel,
       localOnly: snapshot.localOnly,
       excludedNamespaces: snapshot.excludedNamespaces,
+      ...snapshot.lockfileFormat ? { lockfileFormat: snapshot.lockfileFormat } : {},
       lockfileVersion: snapshot.lockfileVersion,
       createdAt: snapshot.createdAt,
       completedAt: snapshot.completedAt,
@@ -1819,6 +1820,12 @@ function compareSnapshots(previous, current) {
 
 // packages/core/src/gate.ts
 var DEFAULT_ALLOWED_SOURCES = "registry.npmjs.org";
+function defaultAllowedSourcesFor(lockfileFormat) {
+  if (lockfileFormat === "yarn-classic") {
+    return "registry.npmjs.org,registry.yarnpkg.com";
+  }
+  return DEFAULT_ALLOWED_SOURCES;
+}
 var ALLOWED_SOURCE_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
 var MAX_LISTED_CHANGES = 10;
 function parseAllowedSources(raw, settingName = "allowed-sources") {
@@ -1923,9 +1930,14 @@ function runSourceGate(diff, current, options, wording) {
   return { failed, messages, ...unchecked ? { unchecked: true } : {} };
 }
 
-// packages/core/src/lockfileParser.ts
+// packages/core/src/lockfileCommon.ts
 var MAX_LOCKFILE_BYTES = 15 * 1024 * 1024;
 var MAX_PACKAGE_ENTRIES = 15e3;
+var SUPPORTED_LOCKFILE_NAMES = [
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock"
+];
 var LockfileParseError = class extends Error {
   code;
   constructor(code, message) {
@@ -1934,6 +1946,1838 @@ var LockfileParseError = class extends Error {
     this.code = code;
   }
 };
+function assertLockfileByteSize(rawText) {
+  const byteSize = rawText.length > MAX_LOCKFILE_BYTES || rawText.length * 3 <= MAX_LOCKFILE_BYTES ? rawText.length : new TextEncoder().encode(rawText).byteLength;
+  if (byteSize > MAX_LOCKFILE_BYTES) {
+    throw new LockfileParseError(
+      "FILE_TOO_LARGE",
+      `File exceeds the 15 MB size limit (${(byteSize / (1024 * 1024)).toFixed(1)} MB).`
+    );
+  }
+}
+var BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function hexToBase64(hex) {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += BASE64_CHARS[b0 >> 2];
+    out += BASE64_CHARS[(b0 & 3) << 4 | b1 >> 4];
+    out += i + 1 < bytes.length ? BASE64_CHARS[(b1 & 15) << 2 | b2 >> 6] : "=";
+    out += i + 2 < bytes.length ? BASE64_CHARS[b2 & 63] : "=";
+  }
+  return out;
+}
+function hexSha1ToSri(hex) {
+  const trimmed = hex.trim();
+  if (!/^[0-9a-f]{40}$/i.test(trimmed)) return void 0;
+  return `sha1-${hexToBase64(trimmed)}`;
+}
+function hexSha512ToSri(hex) {
+  const trimmed = hex.trim();
+  if (!/^[0-9a-f]{128}$/i.test(trimmed)) return void 0;
+  return `sha512-${hexToBase64(trimmed)}`;
+}
+function canonicalRegistryTarballUrl(name, version) {
+  const base = name.startsWith("@") ? name.slice(name.indexOf("/") + 1) : name;
+  return `https://registry.npmjs.org/${name}/-/${base}-${version}.tgz`;
+}
+function classifyResolvedUrl(resolved) {
+  const trimmed = resolved.trim();
+  if (!trimmed) return "unknown";
+  if (trimmed.startsWith("file:") || trimmed.startsWith("portal:")) return "file";
+  if (trimmed.startsWith("link:") || trimmed.startsWith("workspace:")) return "local";
+  if (trimmed.startsWith("git+") || trimmed.startsWith("git://") || trimmed.startsWith("github:") || trimmed.startsWith("ssh://") || trimmed.endsWith(".git") || /\.git(?:#|$)/i.test(trimmed)) {
+    return "git";
+  }
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return isPublicNpmRegistryUrl(trimmed) ? "registry" : "private-registry";
+  }
+  return "unknown";
+}
+var UNRESOLVED_RANK = {
+  "bundled-public": 0,
+  alias: 1,
+  "no-resolved": 2,
+  "bundled-unknown": 3,
+  "bundled-nonpublic": 4
+};
+function sourceEntryRank(entry, unresolvedKind) {
+  if (entry.sourceType === "local") return { rank: -1 };
+  if (entry.sourceType === "registry") return { rank: 0 };
+  if (entry.sourceType === "unknown" && !entry.resolvedUrl) {
+    const kind = unresolvedKind ?? "no-resolved";
+    if (kind === "bundled-public") return { rank: 0, unresolvedKind: kind };
+    return { rank: 1 + UNRESOLVED_RANK[kind], unresolvedKind: kind };
+  }
+  if (entry.sourceType === "unknown") return { rank: 6 };
+  if (entry.sourceType === "private-registry") return { rank: 7 };
+  if (entry.sourceType === "git") return { rank: 8 };
+  return { rank: 9 };
+}
+function computeDependencyPaths(dependencies, adjacency) {
+  const maxDepth = 50;
+  const maxPathsPerNode = 3;
+  const pathsByKey = /* @__PURE__ */ new Map();
+  const queue = [];
+  for (const dep of dependencies) {
+    if (dep.direct) {
+      pathsByKey.set(dep.key, [[dep.key]]);
+      queue.push({ key: dep.key, chain: [dep.key] });
+    }
+  }
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++];
+    if (current.chain.length >= maxDepth) continue;
+    const children = adjacency.get(current.key);
+    if (!children) continue;
+    const sortedChildren = Array.from(children).sort();
+    for (const childKey of sortedChildren) {
+      if (current.chain.includes(childKey)) continue;
+      const nextChain = [...current.chain, childKey];
+      const existing = pathsByKey.get(childKey);
+      if (!existing) {
+        pathsByKey.set(childKey, [nextChain]);
+        queue.push({ key: childKey, chain: nextChain });
+      } else {
+        const minLen = existing[0].length;
+        if (existing.length < maxPathsPerNode && nextChain.length <= minLen + 1) {
+          const serialized = nextChain.join(">");
+          if (!existing.some((c) => c.join(">") === serialized)) {
+            existing.push(nextChain);
+          }
+        }
+      }
+    }
+  }
+  for (const dep of dependencies) {
+    const chains = pathsByKey.get(dep.key);
+    if (chains && !dep.direct) {
+      dep.introducedBy = chains;
+    } else if (dep.direct) {
+      dep.introducedBy = [[dep.key]];
+    }
+  }
+}
+var SCP_DOTTED_HOST_RE = /^[^/@\s]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+:(?![/\\])/;
+function sanitizeLocatorText(value) {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  if (/^(?:[a-z][a-z0-9+.-]+:[/\\]|\/\/)/i.test(trimmed)) {
+    return stripUrlCredentials(trimmed) ?? trimmed;
+  }
+  if (SCP_DOTTED_HOST_RE.test(trimmed)) {
+    return stripUrlCredentials(trimmed) ?? "[redacted]";
+  }
+  let atIdx;
+  if (trimmed.startsWith("@")) {
+    const slashIdx = trimmed.indexOf("/");
+    atIdx = slashIdx !== -1 ? trimmed.indexOf("@", slashIdx + 1) : -1;
+  } else {
+    atIdx = trimmed.indexOf("@");
+  }
+  if (atIdx > 0) {
+    const prefix = trimmed.slice(0, atIdx + 1);
+    const ref = trimmed.slice(atIdx + 1);
+    if (/^(?:[a-z][a-z0-9+.-]+:[/\\]|\/\/)/i.test(ref) || SCP_DOTTED_HOST_RE.test(ref)) {
+      return `${prefix}${stripUrlCredentials(ref) ?? "[redacted]"}`;
+    }
+  }
+  return trimmed;
+}
+function finalizeNormalizedLockfile(input) {
+  const sortedInputs = [...input.rawEntries].sort((a, b) => a.path.localeCompare(b.path));
+  const byKey = /* @__PURE__ */ new Map();
+  const pathToKey = /* @__PURE__ */ new Map();
+  const entries = [];
+  const unresolvedKindByPath = /* @__PURE__ */ new Map();
+  const issues = [];
+  const warnings = [...input.warnings ?? []];
+  for (const item of sortedInputs) {
+    const safePath = sanitizeLocatorText(item.path);
+    const safeSpecifier = item.specifier ? sanitizeLocatorText(item.specifier) : void 0;
+    let actualName = item.claimedName;
+    let version = item.claimedVersion;
+    let sourceType = item.sourceType;
+    let pendingIssue;
+    if (sourceType === "registry" && item.verifyTarballUrl !== false && item.rawResolved) {
+      const tarball = parseRegistryTarballUrl(item.rawResolved.trim());
+      const claimed = `${item.claimedName}@${item.claimedVersion || "(no version)"}`;
+      if (!tarball) {
+        sourceType = "unknown";
+        pendingIssue = {
+          kind: "unrecognized_registry_tarball",
+          path: safePath,
+          claimed,
+          actual: stripUrlCredentials(item.rawResolved) ?? "",
+          message: `${safePath}: resolved URL is on a public registry but is not a recognisable tarball path, so the installed package cannot be identified. Not checked.`
+        };
+      } else if (tarball.name !== item.claimedName || tarball.version !== item.claimedVersion) {
+        const kind = tarball.name !== item.claimedName ? "tarball_name_mismatch" : "tarball_version_mismatch";
+        actualName = tarball.name;
+        version = tarball.version;
+        pendingIssue = {
+          kind,
+          path: safePath,
+          claimed,
+          actual: `${tarball.name}@${tarball.version}`,
+          message: `${safePath}: lockfile entry says ${claimed} but its resolved tarball is ${tarball.name}@${tarball.version}. Package managers install the tarball; reporting ${tarball.name}@${tarball.version}.`
+        };
+      }
+    }
+    const resolvedVersion = version || "unknown";
+    const sanitizedResolved = stripUrlCredentials(item.rawResolved);
+    const key = sourceType === "local" || sourceType === "file" || resolvedVersion === "unknown" ? `${actualName}@${resolvedVersion}#${safePath}` : `${actualName}@${resolvedVersion}`;
+    pathToKey.set(item.path, key);
+    if (pendingIssue) issues.push({ ...pendingIssue, packageKey: key });
+    const rawIntegrity = item.integrity ?? "";
+    const unsupported = unsupportedIntegrityAlgorithms(rawIntegrity);
+    if (unsupported.length > 0) {
+      issues.push({
+        kind: "unsupported_integrity_algorithm",
+        path: safePath,
+        packageKey: key,
+        claimed: rawIntegrity.slice(0, 120),
+        actual: unsupported.join(", ").slice(0, 120),
+        message: `${safePath}: integrity of ${actualName}@${resolvedVersion} uses a hash algorithm other than sha1, sha256, sha384 or sha512 (${unsupported.join(", ").slice(0, 120)}). Orvian cannot compare or verify such a hash, and a client that prefers that algorithm would check the tarball against it.`
+      });
+    }
+    const lockfileEntry = {
+      path: safePath,
+      key,
+      name: actualName,
+      version: resolvedVersion,
+      sourceType,
+      resolvedUrl: sanitizedResolved,
+      integrity: item.integrity
+    };
+    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && item.rawResolved) {
+      rememberRawResolved(lockfileEntry, item.rawResolved.trim());
+    }
+    entries.push(lockfileEntry);
+    if (item.unresolvedKind) unresolvedKindByPath.set(safePath, item.unresolvedKind);
+    const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: item.claimedName, version: item.claimedVersion } : void 0;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.paths.includes(safePath)) existing.paths.push(safePath);
+      for (const alias of item.aliasNames ?? []) {
+        if (alias && alias !== actualName && !existing.aliasNames.includes(alias)) {
+          existing.aliasNames.push(alias);
+        }
+      }
+      if (item.direct) {
+        existing.direct = true;
+        if (safeSpecifier && !existing.specifier) existing.specifier = safeSpecifier;
+      }
+      if (item.dev !== true) existing.dev = false;
+      if (item.optional !== true) existing.optional = false;
+      if (item.devOptional !== true) existing.devOptional = false;
+      if (item.peer !== true) existing.peer = false;
+      if (item.bundled !== true) existing.bundled = false;
+      if (item.extraneous !== true) existing.extraneous = false;
+      if (item.hasInstallScriptInLockfile === true) existing.hasInstallScriptInLockfile = true;
+      if (!existing.licenseFromLockfile && item.licenseFromLockfile) {
+        existing.licenseFromLockfile = item.licenseFromLockfile;
+      }
+    } else {
+      const aliases = (item.aliasNames ?? []).filter((a) => a && a !== actualName);
+      byKey.set(key, {
+        key,
+        name: actualName,
+        resolvedVersion,
+        specifier: item.direct ? safeSpecifier : void 0,
+        direct: item.direct === true,
+        dev: item.dev === true,
+        optional: item.optional === true,
+        devOptional: item.devOptional === true,
+        peer: item.peer === true,
+        bundled: item.bundled === true,
+        extraneous: item.extraneous === true,
+        aliasNames: Array.from(new Set(aliases)),
+        sourceType,
+        resolvedUrl: sanitizedResolved,
+        integrity: item.integrity,
+        paths: [safePath],
+        introducedBy: [],
+        dependsOnKeys: [],
+        versionCountForPackage: 1,
+        hasInstallScriptInLockfile: item.hasInstallScriptInLockfile === true,
+        licenseFromLockfile: item.licenseFromLockfile,
+        ...lockfileClaim ? { lockfileClaim } : {}
+      });
+    }
+  }
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  const entriesByKey = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    let list = entriesByKey.get(entry.key);
+    if (!list) {
+      list = [];
+      entriesByKey.set(entry.key, list);
+    }
+    list.push(entry);
+  }
+  for (const [recordKey, record] of byKey) {
+    const keyEntries = entriesByKey.get(recordKey);
+    if (!keyEntries || keyEntries.length === 0) continue;
+    let chosenEntry = keyEntries[0];
+    let chosen = sourceEntryRank(chosenEntry, unresolvedKindByPath.get(chosenEntry.path));
+    for (let i = 1; i < keyEntries.length; i++) {
+      const candidate = keyEntries[i];
+      const ranked = sourceEntryRank(candidate, unresolvedKindByPath.get(candidate.path));
+      if (ranked.rank > chosen.rank || ranked.rank === chosen.rank && chosenEntry.sourceType !== "registry" && candidate.sourceType === "registry") {
+        chosenEntry = candidate;
+        chosen = ranked;
+      }
+    }
+    record.sourceType = chosenEntry.sourceType;
+    record.resolvedUrl = chosenEntry.resolvedUrl;
+    record.integrity = chosenEntry.integrity;
+    record.unresolvedKind = chosen.unresolvedKind;
+  }
+  const adjacency = /* @__PURE__ */ new Map();
+  const edgeSeen = /* @__PURE__ */ new Set();
+  const dependencyEdges = [];
+  for (const [fromPath, toPath] of input.pathEdges) {
+    const fromKey = pathToKey.get(fromPath);
+    const toKey = pathToKey.get(toPath);
+    if (!fromKey || !toKey || fromKey === toKey) continue;
+    let set = adjacency.get(fromKey);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      adjacency.set(fromKey, set);
+    }
+    set.add(toKey);
+    const edgeId = `${fromKey}=>${toKey}`;
+    if (!edgeSeen.has(edgeId)) {
+      edgeSeen.add(edgeId);
+      dependencyEdges.push({ from: fromKey, to: toKey });
+    }
+  }
+  const versionsByName = /* @__PURE__ */ new Map();
+  for (const dep of byKey.values()) {
+    let set = versionsByName.get(dep.name);
+    if (!set) {
+      set = /* @__PURE__ */ new Set();
+      versionsByName.set(dep.name, set);
+    }
+    set.add(dep.resolvedVersion);
+  }
+  const dependencies = Array.from(byKey.values()).map((dep) => ({
+    ...dep,
+    paths: dep.paths.sort(),
+    aliasNames: dep.aliasNames.sort(),
+    dependsOnKeys: Array.from(adjacency.get(dep.key) ?? []).sort(),
+    versionCountForPackage: versionsByName.get(dep.name)?.size ?? 1
+  }));
+  dependencies.sort((a, b) => {
+    if (a.direct !== b.direct) return a.direct ? -1 : 1;
+    const nameCmp = a.name.localeCompare(b.name);
+    if (nameCmp !== 0) return nameCmp;
+    return a.resolvedVersion.localeCompare(b.resolvedVersion);
+  });
+  computeDependencyPaths(dependencies, adjacency);
+  dependencyEdges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+  return {
+    projectName: input.projectName,
+    projectVersion: input.projectVersion,
+    lockfileFormat: input.lockfileFormat,
+    lockfileVersion: input.lockfileVersion,
+    fileName: input.fileName,
+    dependencies,
+    entries,
+    dependencyEdges,
+    issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
+    warnings
+  };
+}
+
+// packages/core/src/yamlParser.ts
+var MAX_YAML_LINES = 5e5;
+var MAX_YAML_DEPTH = 64;
+var YamlParseError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "YamlParseError";
+  }
+};
+function stripInlineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (line[i + 1] === "'") {
+          i++;
+        } else {
+          quote = null;
+        }
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+function unescapeDoubleQuoted(raw) {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch !== "\\" || i + 1 >= raw.length) {
+      out += ch;
+      continue;
+    }
+    const next = raw[++i];
+    switch (next) {
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "	";
+        break;
+      case "\\":
+        out += "\\";
+        break;
+      case '"':
+        out += '"';
+        break;
+      case "/":
+        out += "/";
+        break;
+      case "0":
+        out += "\0";
+        break;
+      case "x": {
+        const hex = raw.slice(i + 1, i + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 2;
+        } else {
+          out += `\\x`;
+        }
+        break;
+      }
+      case "u": {
+        const hex = raw.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        } else {
+          out += `\\u`;
+        }
+        break;
+      }
+      default:
+        out += next;
+        break;
+    }
+  }
+  return out;
+}
+function parseQuotedKeyOrScalar(text) {
+  const quote = text[0];
+  if (quote !== '"' && quote !== "'") return void 0;
+  let i = 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (text[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        const value = text.slice(1, i).replace(/''/g, "'");
+        return { value, rest: text.slice(i + 1) };
+      }
+      i++;
+    } else {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        const value = unescapeDoubleQuoted(text.slice(1, i));
+        return { value, rest: text.slice(i + 1) };
+      }
+      i++;
+    }
+  }
+  throw new YamlParseError("Unterminated quoted string in YAML.");
+}
+function splitMappingLine(content) {
+  if (!content) return void 0;
+  if (content[0] === '"' || content[0] === "'") {
+    const parsed = parseQuotedKeyOrScalar(content);
+    if (!parsed) return void 0;
+    const trimmedRest = parsed.rest.trimStart();
+    if (!trimmedRest.startsWith(":")) return void 0;
+    const afterColon = trimmedRest.slice(1);
+    if (afterColon.length > 0 && !/^\s/.test(afterColon)) return void 0;
+    return { key: parsed.value, valueRaw: afterColon.trim() };
+  }
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (content[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") i++;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "{" || ch === "[") {
+      depth++;
+    } else if (ch === "}" || ch === "]") {
+      depth = Math.max(0, depth - 1);
+    } else if (ch === ":" && depth === 0) {
+      const next = content[i + 1];
+      if (next === void 0 || next === " " || next === "	") {
+        const key = content.slice(0, i).trim();
+        if (!key) return void 0;
+        return { key, valueRaw: content.slice(i + 1).trim() };
+      }
+    }
+  }
+  return void 0;
+}
+function splitFlowItems(inner) {
+  const items = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        if (inner[i + 1] === "'") i++;
+        else quote = null;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") i++;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "{" || ch === "[") depth++;
+    else if (ch === "}" || ch === "]") depth--;
+    else if (ch === "," && depth === 0) {
+      const part = inner.slice(start, i).trim();
+      if (part) items.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+function parseScalar(raw, depth) {
+  if (depth > MAX_YAML_DEPTH) throw new YamlParseError("YAML nesting depth exceeded.");
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed === "{}") return /* @__PURE__ */ Object.create(null);
+  if (trimmed === "[]") return [];
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const obj = /* @__PURE__ */ Object.create(null);
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return obj;
+    for (const part of splitFlowItems(inner)) {
+      const split = splitMappingLine(part);
+      if (!split) throw new YamlParseError(`Invalid flow mapping entry: ${part.slice(0, 60)}`);
+      obj[split.key] = parseScalar(split.valueRaw, depth + 1);
+    }
+    return obj;
+  }
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitFlowItems(inner).map((item) => parseScalar(item, depth + 1));
+  }
+  if (trimmed[0] === '"' || trimmed[0] === "'") {
+    const parsed = parseQuotedKeyOrScalar(trimmed);
+    if (parsed && parsed.rest.trim() === "") return parsed.value;
+  }
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null" || trimmed === "~") return null;
+  if (/^-?(?:0|[1-9][0-9]*)$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n)) return n;
+  }
+  return trimmed;
+}
+function tokenize(text) {
+  const cleaned = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const rawLines = cleaned.split(/\r?\n/);
+  if (rawLines.length > MAX_YAML_LINES) {
+    throw new YamlParseError(`YAML exceeds ${MAX_YAML_LINES} lines.`);
+  }
+  const lines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    if (!raw.trim()) continue;
+    let indent = 0;
+    while (indent < raw.length && raw[indent] === " ") indent++;
+    if (raw[indent] === "	") {
+      throw new YamlParseError(`Tab indentation is not allowed in YAML (line ${i + 1}).`);
+    }
+    const stripped = stripInlineComment(raw.slice(indent));
+    if (!stripped) continue;
+    if (indent === 0 && (stripped === "---" || stripped === "...")) continue;
+    lines.push({ indent, content: stripped, raw, lineNo: i + 1 });
+  }
+  return lines;
+}
+function stripTrailingCommasJson(text) {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[++i];
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === "}" || text[j] === "]") continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+function toNullProtoDeep(val, depth = 0) {
+  if (depth > MAX_YAML_DEPTH) throw new YamlParseError("YAML nesting depth exceeded.");
+  if (Array.isArray(val)) return val.map((item) => toNullProtoDeep(item, depth + 1));
+  if (val && typeof val === "object") {
+    const out = /* @__PURE__ */ Object.create(null);
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = toNullProtoDeep(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+function splitYamlDocuments(text) {
+  const cleaned = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const rawLines = cleaned.split(/\r?\n/);
+  if (rawLines.length > MAX_YAML_LINES) {
+    throw new YamlParseError(`YAML exceeds ${MAX_YAML_LINES} lines.`);
+  }
+  const docs = [];
+  let current = [];
+  for (const line of rawLines) {
+    if (line === "---" || /^---\s*(?:#.*)?$/.test(line)) {
+      if (current.some((l) => l.trim() && !l.trim().startsWith("#"))) {
+        docs.push(current.join("\n"));
+      }
+      current = [];
+      continue;
+    }
+    if (line === "..." || /^\.\.\.\s*(?:#.*)?$/.test(line)) {
+      if (current.some((l) => l.trim() && !l.trim().startsWith("#"))) {
+        docs.push(current.join("\n"));
+      }
+      current = [];
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.some((l) => l.trim() && !l.trim().startsWith("#"))) {
+    docs.push(current.join("\n"));
+  }
+  return docs;
+}
+function parseSingleYamlDocument(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return /* @__PURE__ */ Object.create(null);
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      return toNullProtoDeep(JSON.parse(stripTrailingCommasJson(trimmed)));
+    } catch (err) {
+      throw new YamlParseError(
+        `Invalid JSON-style YAML document (${err instanceof Error ? err.message : "syntax error"}).`
+      );
+    }
+  }
+  const lines = tokenize(text);
+  if (lines.length === 0) return /* @__PURE__ */ Object.create(null);
+  let pos = 0;
+  function readBlockScalar(parentIndent, indicator) {
+    const folded = indicator.startsWith(">");
+    const stripTrailing = indicator.endsWith("-");
+    const chunks = [];
+    let blockIndent = -1;
+    while (pos < lines.length) {
+      const line = lines[pos];
+      if (line.indent <= parentIndent) break;
+      if (blockIndent === -1) blockIndent = line.indent;
+      chunks.push(line.raw.slice(Math.min(blockIndent, line.raw.length)));
+      pos++;
+    }
+    const joined = folded ? chunks.join(" ") : chunks.join("\n");
+    return stripTrailing ? joined : `${joined}
+`;
+  }
+  function parseBlock(minIndent, depth) {
+    if (depth > MAX_YAML_DEPTH) throw new YamlParseError("YAML nesting depth exceeded.");
+    if (pos >= lines.length) return null;
+    const first = lines[pos];
+    if (first.indent < minIndent) return null;
+    const blockIndent = first.indent;
+    if (first.content === "-" || first.content.startsWith("- ")) {
+      return parseSequence(blockIndent, depth);
+    }
+    if (first.content === "?" || first.content.startsWith("? ") || splitMappingLine(first.content)) {
+      return parseMapping(blockIndent, depth);
+    }
+    pos++;
+    return parseScalar(first.content, depth);
+  }
+  function parseSequence(seqIndent, depth) {
+    const result = [];
+    while (pos < lines.length) {
+      const line = lines[pos];
+      if (line.indent < seqIndent) break;
+      if (line.indent > seqIndent) {
+        throw new YamlParseError(`Unexpected indentation at line ${line.lineNo}.`);
+      }
+      if (line.content !== "-" && !line.content.startsWith("- ")) break;
+      const rest = line.content.slice(1).trim();
+      pos++;
+      if (!rest) {
+        if (pos < lines.length && lines[pos].indent > seqIndent) {
+          result.push(parseBlock(seqIndent + 1, depth + 1));
+        } else {
+          result.push(null);
+        }
+        continue;
+      }
+      const inlineMap = splitMappingLine(rest);
+      if (inlineMap) {
+        const obj = /* @__PURE__ */ Object.create(null);
+        const itemIndent = seqIndent + 2;
+        if (inlineMap.valueRaw === "|" || inlineMap.valueRaw === "|-" || inlineMap.valueRaw === ">" || inlineMap.valueRaw === ">-") {
+          obj[inlineMap.key] = readBlockScalar(itemIndent, inlineMap.valueRaw);
+        } else if (inlineMap.valueRaw) {
+          obj[inlineMap.key] = parseScalar(inlineMap.valueRaw, depth + 1);
+        } else if (pos < lines.length && lines[pos].indent > itemIndent) {
+          obj[inlineMap.key] = parseBlock(itemIndent + 1, depth + 1);
+        } else {
+          obj[inlineMap.key] = null;
+        }
+        if (pos < lines.length && lines[pos].indent >= itemIndent) {
+          const extra = parseMapping(lines[pos].indent, depth + 1);
+          Object.assign(obj, extra);
+        }
+        result.push(obj);
+      } else {
+        result.push(parseScalar(rest, depth + 1));
+      }
+    }
+    return result;
+  }
+  function parseMapping(mapIndent, depth) {
+    const result = /* @__PURE__ */ Object.create(null);
+    while (pos < lines.length) {
+      const line = lines[pos];
+      if (line.indent < mapIndent) break;
+      if (line.indent > mapIndent) {
+        throw new YamlParseError(`Unexpected indentation at line ${line.lineNo}.`);
+      }
+      if (line.content === "-" || line.content.startsWith("- ")) break;
+      if (line.content === "?" || line.content.startsWith("? ")) {
+        let keyRaw = line.content.slice(1).trim();
+        pos++;
+        while (pos < lines.length && lines[pos].indent > mapIndent) {
+          keyRaw = keyRaw ? `${keyRaw} ${lines[pos].content}` : lines[pos].content;
+          pos++;
+        }
+        const keyScalar = parseScalar(keyRaw, depth + 1);
+        const key2 = typeof keyScalar === "string" ? keyScalar : String(keyScalar ?? "");
+        if (pos < lines.length && lines[pos].indent === mapIndent && (lines[pos].content === ":" || lines[pos].content.startsWith(": "))) {
+          const valLine = lines[pos];
+          const afterColon = valLine.content.slice(1).trim();
+          pos++;
+          if (!afterColon) {
+            if (pos < lines.length && lines[pos].indent > mapIndent) {
+              result[key2] = parseBlock(mapIndent + 1, depth + 1);
+            } else {
+              result[key2] = null;
+            }
+          } else {
+            const inlineMap = splitMappingLine(afterColon);
+            if (inlineMap) {
+              const obj = /* @__PURE__ */ Object.create(null);
+              const subIndent = mapIndent + 2;
+              if (inlineMap.valueRaw) {
+                obj[inlineMap.key] = parseScalar(inlineMap.valueRaw, depth + 1);
+              } else if (pos < lines.length && lines[pos].indent > subIndent) {
+                obj[inlineMap.key] = parseBlock(subIndent + 1, depth + 1);
+              } else {
+                obj[inlineMap.key] = null;
+              }
+              if (pos < lines.length && lines[pos].indent >= subIndent) {
+                const extra = parseMapping(lines[pos].indent, depth + 1);
+                Object.assign(obj, extra);
+              }
+              result[key2] = obj;
+            } else {
+              result[key2] = parseScalar(afterColon, depth + 1);
+            }
+          }
+        } else {
+          result[key2] = null;
+        }
+        continue;
+      }
+      const split = splitMappingLine(line.content);
+      if (!split) {
+        throw new YamlParseError(`Expected YAML mapping entry at line ${line.lineNo}.`);
+      }
+      pos++;
+      const { key, valueRaw } = split;
+      if (valueRaw === "|" || valueRaw === "|-" || valueRaw === ">" || valueRaw === ">-") {
+        result[key] = readBlockScalar(mapIndent, valueRaw);
+      } else if (valueRaw) {
+        let combined = valueRaw;
+        if (combined.startsWith("{") && !combined.endsWith("}") || combined.startsWith("[") && !combined.endsWith("]")) {
+          const closer = combined.startsWith("{") ? "}" : "]";
+          while (pos < lines.length && !combined.endsWith(closer)) {
+            combined = `${combined} ${lines[pos].content}`;
+            pos++;
+          }
+        }
+        result[key] = parseScalar(combined, depth + 1);
+      } else if (pos < lines.length && lines[pos].indent > mapIndent) {
+        result[key] = parseBlock(mapIndent + 1, depth + 1);
+      } else if (pos < lines.length && lines[pos].indent === mapIndent && (lines[pos].content === "-" || lines[pos].content.startsWith("- "))) {
+        result[key] = parseSequence(mapIndent, depth + 1);
+      } else {
+        result[key] = null;
+      }
+    }
+    return result;
+  }
+  return parseBlock(0, 0);
+}
+function parseYamlDocuments(text) {
+  const docTexts = splitYamlDocuments(text);
+  if (docTexts.length === 0) return [/* @__PURE__ */ Object.create(null)];
+  return docTexts.map(parseSingleYamlDocument);
+}
+function parseYaml(text) {
+  return parseYamlDocuments(text)[0] ?? /* @__PURE__ */ Object.create(null);
+}
+
+// packages/core/src/pnpmLockfileParser.ts
+function isObj(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function asStr(v) {
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t || void 0;
+  }
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return void 0;
+}
+function stripPeerSuffix(key) {
+  const parenIdx = key.indexOf("(");
+  const withoutParens = parenIdx !== -1 ? key.slice(0, parenIdx) : key;
+  const noSlash = withoutParens.startsWith("/") ? withoutParens.slice(1) : withoutParens;
+  const searchFrom = noSlash.startsWith("@") ? noSlash.indexOf("/") + 1 : 0;
+  const atIdx = searchFrom >= 0 ? noSlash.indexOf("@", searchFrom) : -1;
+  if (atIdx === -1) return withoutParens;
+  const verPart = noSlash.slice(atIdx + 1);
+  if (!verPart.startsWith("http://") && !verPart.startsWith("https://") && !verPart.startsWith("file:") && !verPart.startsWith("git")) {
+    const underIdx = verPart.indexOf("_");
+    if (underIdx !== -1) {
+      const prefix = withoutParens.startsWith("/") ? "/" : "";
+      return `${prefix}${noSlash.slice(0, atIdx + 1)}${verPart.slice(0, underIdx)}`;
+    }
+  }
+  return withoutParens;
+}
+function parsePnpmKey(rawKey) {
+  const stripped = stripPeerSuffix(rawKey.trim());
+  const noSlash = stripped.startsWith("/") ? stripped.slice(1) : stripped;
+  if (noSlash.startsWith("https://") || noSlash.startsWith("http://") || noSlash.startsWith("git+") || noSlash.startsWith("git://") || noSlash.startsWith("github:") || noSlash.startsWith("ssh://") || noSlash.startsWith("file:") || noSlash.startsWith("github.com/")) {
+    return { bareRef: noSlash };
+  }
+  let atIdx;
+  if (noSlash.startsWith("@")) {
+    const slashIdx = noSlash.indexOf("/");
+    if (slashIdx === -1) return { name: noSlash };
+    atIdx = noSlash.indexOf("@", slashIdx + 1);
+  } else {
+    atIdx = noSlash.indexOf("@");
+  }
+  if (atIdx === -1) return { name: noSlash };
+  return {
+    name: noSlash.slice(0, atIdx),
+    versionOrRef: noSlash.slice(atIdx + 1)
+  };
+}
+function looksLikeNonRegistryRef(ref) {
+  if (!ref) return false;
+  return ref.startsWith("https://") || ref.startsWith("http://") || ref.startsWith("git+") || ref.startsWith("git://") || ref.startsWith("github:") || ref.startsWith("ssh://") || ref.startsWith("file:") || ref.startsWith("link:") || ref.startsWith("workspace:") || ref.startsWith("patch:") || ref.startsWith("github.com/");
+}
+function classifyPnpmResolution(pkgKey, pkgObj, claimedName, claimedVersion, parsedKey) {
+  const res = isObj(pkgObj.resolution) ? pkgObj.resolution : void 0;
+  const integrity = res ? asStr(res.integrity) : void 0;
+  const resType = res ? asStr(res.type) : void 0;
+  const tarball = res ? asStr(res.tarball) : void 0;
+  const repo = res ? asStr(res.repo) : void 0;
+  const commit = res ? asStr(res.commit) : void 0;
+  const directory = res ? asStr(res.directory) : void 0;
+  if (resType === "git" || repo) {
+    const rawResolved = repo ? commit ? `${repo}#${commit}` : repo : parsedKey.bareRef ?? pkgKey;
+    return { sourceType: "git", rawResolved, integrity };
+  }
+  if (resType === "directory" || directory) {
+    const rawResolved = directory ? directory.startsWith("file:") ? directory : `file:${directory}` : void 0;
+    return { sourceType: "file", rawResolved, integrity };
+  }
+  if (tarball) {
+    const sourceType = classifyResolvedUrl(tarball);
+    return {
+      sourceType,
+      rawResolved: tarball,
+      integrity,
+      verifyTarballUrl: sourceType === "registry"
+    };
+  }
+  const keyRef = parsedKey.bareRef ?? (looksLikeNonRegistryRef(parsedKey.versionOrRef) ? parsedKey.versionOrRef : void 0);
+  if (keyRef) {
+    const normalizedRef = keyRef.startsWith("github.com/") ? `https://${keyRef}` : keyRef;
+    const sourceType = classifyResolvedUrl(normalizedRef);
+    return {
+      sourceType,
+      rawResolved: normalizedRef,
+      integrity,
+      verifyTarballUrl: sourceType === "registry"
+    };
+  }
+  if (integrity && isValidNpmPackageName(claimedName) && isValidPackageVersion(claimedVersion)) {
+    return {
+      sourceType: "registry",
+      rawResolved: canonicalRegistryTarballUrl(claimedName, claimedVersion),
+      integrity,
+      verifyTarballUrl: false
+    };
+  }
+  return { sourceType: "unknown", integrity };
+}
+function collectImporterSections(importer) {
+  const out = [];
+  if (isObj(importer.dependencies)) out.push({ section: "prod", deps: importer.dependencies });
+  if (isObj(importer.optionalDependencies)) out.push({ section: "optional", deps: importer.optionalDependencies });
+  if (isObj(importer.devDependencies)) out.push({ section: "dev", deps: importer.devDependencies });
+  return out;
+}
+function parseImporterDepValue(rawVal) {
+  if (isObj(rawVal)) {
+    return {
+      specifier: asStr(rawVal.specifier),
+      version: asStr(rawVal.version)
+    };
+  }
+  const strVal = asStr(rawVal);
+  return { version: strVal };
+}
+function resolvePnpmChildKey(childName, childVal, knownKeys, major) {
+  if (knownKeys.has(childVal)) return childVal;
+  if (major === 6) {
+    const withSlash = `/${childName}@${childVal}`;
+    if (knownKeys.has(withSlash)) return withSlash;
+    if (childVal.startsWith("/") && knownKeys.has(childVal)) return childVal;
+    const stripped = stripPeerSuffix(withSlash);
+    if (knownKeys.has(stripped)) return stripped;
+  } else {
+    const combined = `${childName}@${childVal}`;
+    if (knownKeys.has(combined)) return combined;
+    const stripped = stripPeerSuffix(combined);
+    if (knownKeys.has(stripped)) return stripped;
+  }
+  const strippedDirect = stripPeerSuffix(childVal);
+  if (knownKeys.has(strippedDirect)) return strippedDirect;
+  return void 0;
+}
+function parsePnpmLock(rawText, fileName = "pnpm-lock.yaml") {
+  assertLockfileByteSize(rawText);
+  let docs;
+  try {
+    docs = parseYamlDocuments(rawText);
+  } catch (err) {
+    throw new LockfileParseError(
+      "INVALID_YAML",
+      `Could not parse pnpm lockfile as valid YAML (${err instanceof YamlParseError ? err.message : "syntax error"}).`
+    );
+  }
+  const objDocs = docs.filter(isObj);
+  if (objDocs.length === 0) {
+    throw new LockfileParseError("INVALID_STRUCTURE", "pnpm lockfile root must be a YAML mapping.");
+  }
+  const parsed = objDocs[objDocs.length - 1];
+  const rawVersion = parsed.lockfileVersion;
+  const versionStr = typeof rawVersion === "string" ? rawVersion.trim() : typeof rawVersion === "number" && Number.isFinite(rawVersion) ? String(rawVersion) : "";
+  let major;
+  if (/^6(?:\.\d+)*$/.test(versionStr)) {
+    major = 6;
+  } else if (/^9(?:\.\d+)*$/.test(versionStr)) {
+    major = 9;
+  } else {
+    const found = versionStr ? `version ${sanitizeText(versionStr).slice(0, 40)}` : "an unrecognized format";
+    throw new LockfileParseError(
+      "UNSUPPORTED_VERSION",
+      `Unsupported pnpm lockfile format (${found}). ${BRAND.name} supports pnpm-lock.yaml versions 6 and 9.`
+    );
+  }
+  const rawPackages = isObj(parsed.packages) ? parsed.packages : /* @__PURE__ */ Object.create(null);
+  const rawSnapshots = major === 9 && isObj(parsed.snapshots) ? parsed.snapshots : void 0;
+  const packageKeys = Object.keys(rawPackages).sort();
+  const snapshotKeys = rawSnapshots ? Object.keys(rawSnapshots).sort() : [];
+  const totalCount = Math.max(packageKeys.length, snapshotKeys.length);
+  if (totalCount > MAX_PACKAGE_ENTRIES) {
+    throw new LockfileParseError(
+      "TOO_MANY_DEPENDENCIES",
+      `Lockfile contains ${totalCount.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`
+    );
+  }
+  const importers = /* @__PURE__ */ Object.create(null);
+  if (isObj(parsed.importers)) {
+    for (const impKey of Object.keys(parsed.importers).sort()) {
+      const imp = parsed.importers[impKey];
+      if (isObj(imp)) importers[impKey] = imp;
+    }
+  } else if (isObj(parsed.dependencies) || isObj(parsed.devDependencies) || isObj(parsed.optionalDependencies)) {
+    importers["."] = parsed;
+  }
+  const nodeMap = /* @__PURE__ */ new Map();
+  if (major === 9 && rawSnapshots) {
+    const matchedPkgKeys = /* @__PURE__ */ new Set();
+    for (const snapKey of snapshotKeys) {
+      const snapVal = rawSnapshots[snapKey];
+      const snapObj = isObj(snapVal) ? snapVal : /* @__PURE__ */ Object.create(null);
+      const basePkgKey = rawPackages[snapKey] !== void 0 ? snapKey : stripPeerSuffix(snapKey);
+      const pkgVal = rawPackages[basePkgKey];
+      const pkgObj = isObj(pkgVal) ? pkgVal : /* @__PURE__ */ Object.create(null);
+      if (pkgVal !== void 0) matchedPkgKeys.add(basePkgKey);
+      nodeMap.set(snapKey, { pkgKey: basePkgKey, pkgObj, snapObj });
+    }
+    for (const pkgKey of packageKeys) {
+      if (matchedPkgKeys.has(pkgKey)) continue;
+      const pkgVal = rawPackages[pkgKey];
+      if (!isObj(pkgVal)) continue;
+      nodeMap.set(pkgKey, { pkgKey, pkgObj: pkgVal });
+    }
+  } else {
+    for (const pkgKey of packageKeys) {
+      const pkgVal = rawPackages[pkgKey];
+      if (!isObj(pkgVal)) continue;
+      nodeMap.set(pkgKey, { pkgKey, pkgObj: pkgVal, snapObj: pkgVal });
+    }
+  }
+  const knownNodeKeys = new Set(nodeMap.keys());
+  const rawEntries = [];
+  const pathEdges = [];
+  const warnings = [];
+  const directByNode = /* @__PURE__ */ new Map();
+  const prodRoots = /* @__PURE__ */ new Set();
+  const optRoots = /* @__PURE__ */ new Set();
+  const devRoots = /* @__PURE__ */ new Set();
+  const workspacePaths = /* @__PURE__ */ new Set();
+  for (const impPath of Object.keys(importers).sort()) {
+    if (impPath !== ".") {
+      workspacePaths.add(impPath);
+      rawEntries.push({
+        path: impPath,
+        claimedName: impPath,
+        claimedVersion: "local",
+        sourceType: "local"
+      });
+    }
+  }
+  for (const impPath of Object.keys(importers).sort()) {
+    const importer = importers[impPath];
+    for (const { section, deps } of collectImporterSections(importer)) {
+      for (const depName of Object.keys(deps).sort()) {
+        const { specifier, version } = parseImporterDepValue(deps[depName]);
+        if (!version) continue;
+        if (version.startsWith("link:")) {
+          const linkTarget = version.slice("link:".length);
+          const linkPath = impPath === "." ? `link:${depName}` : `${impPath}/link:${depName}`;
+          rawEntries.push({
+            path: linkPath,
+            claimedName: depName,
+            claimedVersion: "local",
+            sourceType: "local",
+            rawResolved: version,
+            direct: true,
+            specifier,
+            dev: section === "dev",
+            optional: section === "optional"
+          });
+          if (impPath !== ".") pathEdges.push([impPath, linkPath]);
+          const normalizedTarget = linkTarget.replace(/^\.\//, "");
+          if (workspacePaths.has(normalizedTarget)) {
+            pathEdges.push([linkPath, normalizedTarget]);
+          }
+          continue;
+        }
+        const targetNode = resolvePnpmChildKey(depName, version, knownNodeKeys, major);
+        if (!targetNode) continue;
+        let info = directByNode.get(targetNode);
+        if (!info) {
+          info = { specifier, aliases: /* @__PURE__ */ new Set() };
+          directByNode.set(targetNode, info);
+        } else if (!info.specifier && specifier) {
+          info.specifier = specifier;
+        }
+        info.aliases.add(depName);
+        if (section === "prod") prodRoots.add(targetNode);
+        else if (section === "optional") optRoots.add(targetNode);
+        else devRoots.add(targetNode);
+        if (impPath !== ".") pathEdges.push([impPath, targetNode]);
+      }
+    }
+  }
+  const nodeProdChildren = /* @__PURE__ */ new Map();
+  const nodeOptChildren = /* @__PURE__ */ new Map();
+  const aliasesByNode = /* @__PURE__ */ new Map();
+  for (const [nodeKey, { snapObj }] of nodeMap) {
+    const prodKids = [];
+    const optKids = [];
+    const depsObj = snapObj && isObj(snapObj.dependencies) ? snapObj.dependencies : void 0;
+    const optObj = snapObj && isObj(snapObj.optionalDependencies) ? snapObj.optionalDependencies : void 0;
+    if (depsObj) {
+      for (const childName of Object.keys(depsObj).sort()) {
+        const childVal = asStr(depsObj[childName]);
+        if (!childVal || childVal.startsWith("link:")) continue;
+        const target = resolvePnpmChildKey(childName, childVal, knownNodeKeys, major);
+        if (!target) continue;
+        prodKids.push(target);
+        pathEdges.push([nodeKey, target]);
+        let al = aliasesByNode.get(target);
+        if (!al) {
+          al = /* @__PURE__ */ new Set();
+          aliasesByNode.set(target, al);
+        }
+        al.add(childName);
+      }
+    }
+    if (optObj) {
+      for (const childName of Object.keys(optObj).sort()) {
+        const childVal = asStr(optObj[childName]);
+        if (!childVal || childVal.startsWith("link:")) continue;
+        const target = resolvePnpmChildKey(childName, childVal, knownNodeKeys, major);
+        if (!target) continue;
+        optKids.push(target);
+        pathEdges.push([nodeKey, target]);
+        let al = aliasesByNode.get(target);
+        if (!al) {
+          al = /* @__PURE__ */ new Set();
+          aliasesByNode.set(target, al);
+        }
+        al.add(childName);
+      }
+    }
+    if (prodKids.length > 0) nodeProdChildren.set(nodeKey, prodKids);
+    if (optKids.length > 0) nodeOptChildren.set(nodeKey, optKids);
+  }
+  const reachableProd = /* @__PURE__ */ new Set();
+  const reachableOpt = /* @__PURE__ */ new Set();
+  const reachableDev = /* @__PURE__ */ new Set();
+  if (major === 9) {
+    const walk = (seeds, visited, followOptInto) => {
+      const queue = Array.from(seeds);
+      for (const s of queue) visited.add(s);
+      let head = 0;
+      while (head < queue.length) {
+        const cur = queue[head++];
+        for (const next of nodeProdChildren.get(cur) ?? []) {
+          if (!visited.has(next)) {
+            visited.add(next);
+            queue.push(next);
+          }
+        }
+        const optTarget = followOptInto ?? visited;
+        for (const next of nodeOptChildren.get(cur) ?? []) {
+          if (!optTarget.has(next)) {
+            optTarget.add(next);
+            if (!followOptInto) queue.push(next);
+          }
+        }
+      }
+    };
+    walk(prodRoots, reachableProd, reachableOpt);
+    walk(/* @__PURE__ */ new Set([...optRoots, ...reachableOpt]), reachableOpt);
+    walk(devRoots, reachableDev);
+  }
+  for (const [nodeKey, { pkgKey, pkgObj, snapObj }] of nodeMap) {
+    const parsedKey = parsePnpmKey(pkgKey);
+    const explicitName = asStr(pkgObj.name);
+    const explicitVersion = asStr(pkgObj.version);
+    let claimedName = explicitName ?? parsedKey.name ?? pkgKey;
+    const claimedVersion = explicitVersion ?? (parsedKey.versionOrRef && !looksLikeNonRegistryRef(parsedKey.versionOrRef) ? parsedKey.versionOrRef : "");
+    const { sourceType, rawResolved, integrity, verifyTarballUrl } = classifyPnpmResolution(
+      pkgKey,
+      pkgObj,
+      claimedName,
+      claimedVersion,
+      parsedKey
+    );
+    const extraAliases = [];
+    if (!explicitName && sourceType === "registry" && rawResolved && looksLikeNonRegistryRef(parsedKey.versionOrRef)) {
+      const tarball = parseRegistryTarballUrl(rawResolved);
+      if (tarball && tarball.name !== claimedName) {
+        extraAliases.push(claimedName);
+        claimedName = tarball.name;
+      }
+    }
+    const directInfo = directByNode.get(nodeKey);
+    const allReferencedNames = /* @__PURE__ */ new Set([
+      ...directInfo?.aliases ?? [],
+      ...aliasesByNode.get(nodeKey) ?? [],
+      ...extraAliases
+    ]);
+    const aliasNames = Array.from(allReferencedNames).filter((n) => n !== claimedName);
+    let dev = false;
+    let optional = false;
+    let devOptional = false;
+    if (major === 6) {
+      dev = pkgObj.dev === true;
+      optional = pkgObj.optional === true;
+      devOptional = dev && optional;
+    } else {
+      const inProd = reachableProd.has(nodeKey);
+      const inOpt = reachableOpt.has(nodeKey) || snapObj?.optional === true || pkgObj.optional === true;
+      const inDev = reachableDev.has(nodeKey);
+      if (!inProd && !inOpt && inDev) {
+        dev = true;
+      } else if (!inProd && inOpt) {
+        optional = true;
+        if (inDev && !reachableOpt.has(nodeKey)) devOptional = true;
+      }
+    }
+    const hasInstallScript = pkgObj.requiresBuild === true || snapObj?.requiresBuild === true;
+    rawEntries.push({
+      path: nodeKey,
+      claimedName,
+      claimedVersion,
+      sourceType,
+      rawResolved,
+      integrity,
+      verifyTarballUrl,
+      direct: directInfo !== void 0,
+      specifier: directInfo?.specifier,
+      dev,
+      optional,
+      devOptional,
+      aliasNames,
+      hasInstallScriptInLockfile: hasInstallScript,
+      unresolvedKind: sourceType === "unknown" && !rawResolved ? aliasNames.length > 0 ? "alias" : "no-resolved" : void 0
+    });
+  }
+  const projectName = fileName.replace(/\.(?:ya?ml|json)$/i, "") || "pnpm-project";
+  return finalizeNormalizedLockfile({
+    projectName,
+    lockfileFormat: "pnpm",
+    lockfileVersion: versionStr,
+    fileName,
+    rawEntries,
+    pathEdges,
+    warnings
+  });
+}
+
+// packages/core/src/yarnLockfileParser.ts
+function isObj2(v) {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+function asStr2(v) {
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t || void 0;
+  }
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return void 0;
+}
+function splitYarnDescriptors(raw) {
+  const out = [];
+  let start = 0;
+  let quote = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ",") {
+      const part = unquoteYarnToken(raw.slice(start, i).trim());
+      if (part) out.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = unquoteYarnToken(raw.slice(start).trim());
+  if (tail) out.push(tail);
+  return out;
+}
+function unquoteYarnToken(token) {
+  const t = token.trim();
+  if (t.length >= 2 && t[0] === '"' && t[t.length - 1] === '"') {
+    try {
+      return JSON.parse(t);
+    } catch {
+      return t.slice(1, -1);
+    }
+  }
+  if (t.length >= 2 && t[0] === "'" && t[t.length - 1] === "'") {
+    return t.slice(1, -1).replace(/''/g, "'");
+  }
+  return t;
+}
+function parseYarnDescriptor(descriptor) {
+  const trimmed = descriptor.trim();
+  let atIdx;
+  if (trimmed.startsWith("@")) {
+    const slashIdx = trimmed.indexOf("/");
+    atIdx = slashIdx !== -1 ? trimmed.indexOf("@", slashIdx + 1) : -1;
+  } else {
+    atIdx = trimmed.indexOf("@");
+  }
+  if (atIdx === -1) {
+    return { depName: trimmed, actualName: trimmed, range: "" };
+  }
+  const depName = trimmed.slice(0, atIdx);
+  const range = trimmed.slice(atIdx + 1);
+  if (range.startsWith("npm:")) {
+    const inner = range.slice("npm:".length);
+    let innerAt;
+    if (inner.startsWith("@")) {
+      const slash = inner.indexOf("/");
+      innerAt = slash !== -1 ? inner.indexOf("@", slash + 1) : -1;
+    } else {
+      innerAt = inner.indexOf("@");
+    }
+    if (innerAt > 0) {
+      const targetName = inner.slice(0, innerAt);
+      if (targetName && targetName !== depName) {
+        return { depName, actualName: targetName, range, aliasName: depName };
+      }
+    }
+  }
+  return { depName, actualName: depName, range };
+}
+function inferDirectEntries(entries, pathEdges, rootCandidatePaths) {
+  const nonLocalPaths = entries.filter((e) => e.sourceType !== "local").map((e) => e.path).sort();
+  const inDegree = /* @__PURE__ */ new Map();
+  const adj = /* @__PURE__ */ new Map();
+  for (const p of nonLocalPaths) {
+    inDegree.set(p, 0);
+    adj.set(p, []);
+  }
+  for (const [from, to] of pathEdges) {
+    if (from === to || !inDegree.has(to)) continue;
+    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+    adj.get(from)?.push(to);
+  }
+  const entryByPath = new Map(entries.map((e) => [e.path, e]));
+  const directPaths = /* @__PURE__ */ new Set();
+  for (const p of nonLocalPaths) {
+    if ((inDegree.get(p) ?? 0) === 0 || rootCandidatePaths.has(p)) {
+      directPaths.add(p);
+      entryByPath.get(p).direct = true;
+    }
+  }
+  const reachable = /* @__PURE__ */ new Set();
+  const bfs = (seeds) => {
+    const q = Array.from(seeds);
+    for (const s of q) reachable.add(s);
+    let head = 0;
+    while (head < q.length) {
+      const cur = q[head++];
+      for (const next of adj.get(cur) ?? []) {
+        if (!reachable.has(next)) {
+          reachable.add(next);
+          q.push(next);
+        }
+      }
+    }
+  };
+  bfs(directPaths);
+  for (const p of nonLocalPaths) {
+    if (!reachable.has(p)) {
+      entryByPath.get(p).direct = true;
+      bfs([p]);
+    }
+  }
+}
+function parseYarnV1KeyVal(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return void 0;
+  if (trimmed[0] === '"') {
+    let i = 1;
+    while (i < trimmed.length) {
+      if (trimmed[i] === "\\") i += 2;
+      else if (trimmed[i] === '"') break;
+      else i++;
+    }
+    if (i >= trimmed.length) return void 0;
+    const key2 = unquoteYarnToken(trimmed.slice(0, i + 1));
+    const rest = trimmed.slice(i + 1).trim();
+    if (!rest) return void 0;
+    return [key2, unquoteYarnToken(rest)];
+  }
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx === -1) return void 0;
+  const key = trimmed.slice(0, spaceIdx);
+  const val = unquoteYarnToken(trimmed.slice(spaceIdx + 1).trim());
+  return [key, val];
+}
+function parseYarnV1Blocks(rawText) {
+  const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+  const lines = cleaned.split(/\r?\n/);
+  const blocks = [];
+  let current = null;
+  let subSection = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      if (!trimmed) {
+        current = null;
+        subSection = null;
+      }
+      continue;
+    }
+    let indent = 0;
+    while (indent < line.length && line[indent] === " ") indent++;
+    if (indent === 0) {
+      if (!trimmed.endsWith(":")) {
+        throw new LockfileParseError(
+          "INVALID_STRUCTURE",
+          `Invalid Yarn v1 lockfile header at line ${i + 1}.`
+        );
+      }
+      const header = trimmed.slice(0, -1).trim();
+      const descriptors = splitYarnDescriptors(header);
+      if (descriptors.length === 0) {
+        throw new LockfileParseError(
+          "INVALID_STRUCTURE",
+          `Empty Yarn v1 lockfile descriptor header at line ${i + 1}.`
+        );
+      }
+      current = {
+        descriptors,
+        dependencies: /* @__PURE__ */ Object.create(null),
+        optionalDependencies: /* @__PURE__ */ Object.create(null)
+      };
+      subSection = null;
+      blocks.push(current);
+      if (blocks.length > MAX_PACKAGE_ENTRIES) {
+        throw new LockfileParseError(
+          "TOO_MANY_DEPENDENCIES",
+          `Lockfile exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`
+        );
+      }
+      continue;
+    }
+    if (!current) {
+      throw new LockfileParseError(
+        "INVALID_STRUCTURE",
+        `Unexpected indented line ${i + 1} outside Yarn v1 entry.`
+      );
+    }
+    if (indent <= 2) {
+      subSection = null;
+      if (trimmed === "dependencies:") {
+        subSection = "dependencies";
+        continue;
+      }
+      if (trimmed === "optionalDependencies:") {
+        subSection = "optionalDependencies";
+        continue;
+      }
+      const kv = parseYarnV1KeyVal(trimmed);
+      if (!kv) continue;
+      const [k, v] = kv;
+      if (k === "version") current.version = v;
+      else if (k === "resolved") current.resolved = v;
+      else if (k === "integrity") current.integrity = v;
+    } else if (subSection) {
+      const kv = parseYarnV1KeyVal(trimmed);
+      if (kv) current[subSection][kv[0]] = kv[1];
+    }
+  }
+  return blocks;
+}
+function parseYarnClassic(rawText, fileName) {
+  const blocks = parseYarnV1Blocks(rawText);
+  const rawEntries = [];
+  const pathEdges = [];
+  const descriptorToPath = /* @__PURE__ */ new Map();
+  const referencedDescriptors = /* @__PURE__ */ new Set();
+  const blockPathList = [];
+  const versionCounts = /* @__PURE__ */ new Map();
+  const parsedBlocks = blocks.map((block) => {
+    const sortedDescriptors = [...block.descriptors].sort();
+    const parsedDescs = sortedDescriptors.map(parseYarnDescriptor);
+    const primary = parsedDescs[0];
+    const claimedName = primary.actualName;
+    const claimedVersion = block.version?.trim() || "unknown";
+    const baseId = `${claimedName}@${claimedVersion}`;
+    versionCounts.set(baseId, (versionCounts.get(baseId) ?? 0) + 1);
+    return { block, sortedDescriptors, parsedDescs, claimedName, claimedVersion, baseId };
+  });
+  for (const item of parsedBlocks) {
+    const { block, sortedDescriptors, parsedDescs, claimedName, claimedVersion, baseId } = item;
+    const needsDisambig = (versionCounts.get(baseId) ?? 0) > 1;
+    const entryPath = needsDisambig ? `yarn:${baseId}#${sortedDescriptors[0]}` : `yarn:${baseId}`;
+    for (const d of sortedDescriptors) descriptorToPath.set(d, entryPath);
+    blockPathList.push({ block, path: entryPath });
+    let integrity = block.integrity?.trim() || void 0;
+    const rawResolved = block.resolved?.trim() || void 0;
+    if (!integrity && rawResolved) {
+      const hashIdx = rawResolved.lastIndexOf("#");
+      if (hashIdx !== -1) {
+        const sri = hexSha1ToSri(rawResolved.slice(hashIdx + 1));
+        if (sri) integrity = sri;
+      }
+    }
+    let sourceType;
+    if (rawResolved) {
+      sourceType = classifyResolvedUrl(rawResolved);
+    } else {
+      const range = parsedDescs[0]?.range ?? "";
+      if (range.startsWith("workspace:") || range.startsWith("link:")) sourceType = "local";
+      else if (range.startsWith("file:")) sourceType = "file";
+      else if (range.startsWith("git+") || range.startsWith("git://") || range.startsWith("github:") || range.startsWith("ssh://")) {
+        sourceType = "git";
+      } else {
+        sourceType = "unknown";
+      }
+    }
+    const aliasNames = Array.from(
+      new Set(parsedDescs.map((d) => d.aliasName).filter((a) => Boolean(a)))
+    );
+    rawEntries.push({
+      path: entryPath,
+      claimedName,
+      claimedVersion,
+      sourceType,
+      rawResolved,
+      integrity,
+      verifyTarballUrl: sourceType === "registry",
+      aliasNames,
+      specifier: parsedDescs[0]?.range || void 0,
+      unresolvedKind: sourceType === "unknown" && !rawResolved ? aliasNames.length > 0 ? "alias" : "no-resolved" : void 0
+    });
+  }
+  for (const { block, path: fromPath } of blockPathList) {
+    for (const depMap of [block.dependencies, block.optionalDependencies]) {
+      for (const childName of Object.keys(depMap).sort()) {
+        const range = depMap[childName];
+        const desc = `${childName}@${range}`;
+        referencedDescriptors.add(desc);
+        const toPath = descriptorToPath.get(desc);
+        if (toPath) pathEdges.push([fromPath, toPath]);
+      }
+    }
+  }
+  const rootCandidates = /* @__PURE__ */ new Set();
+  for (const { block, path: entryPath } of blockPathList) {
+    if (block.descriptors.some((d) => !referencedDescriptors.has(d))) {
+      rootCandidates.add(entryPath);
+    }
+  }
+  inferDirectEntries(rawEntries, pathEdges, rootCandidates);
+  return finalizeNormalizedLockfile({
+    projectName: fileName.replace(/\.lock$/i, "") || "yarn-project",
+    lockfileFormat: "yarn-classic",
+    lockfileVersion: 1,
+    fileName,
+    rawEntries,
+    pathEdges
+  });
+}
+function splitBerryLocator(resolution) {
+  const trimmed = resolution.trim();
+  let atIdx;
+  if (trimmed.startsWith("@")) {
+    const slashIdx = trimmed.indexOf("/");
+    atIdx = slashIdx !== -1 ? trimmed.indexOf("@", slashIdx + 1) : -1;
+  } else {
+    atIdx = trimmed.indexOf("@");
+  }
+  if (atIdx === -1) return { name: trimmed, locator: "" };
+  return { name: trimmed.slice(0, atIdx), locator: trimmed.slice(atIdx + 1) };
+}
+function classifyBerryResolution(resolution, claimedName, claimedVersion, linkType) {
+  let { locator } = splitBerryLocator(resolution);
+  if (locator.startsWith("virtual:")) {
+    const hashIdx = locator.indexOf("#");
+    if (hashIdx !== -1) locator = locator.slice(hashIdx + 1);
+  }
+  if (locator.startsWith("workspace:") || locator.startsWith("link:") || linkType === "soft") {
+    return { sourceType: "local", rawResolved: locator || void 0 };
+  }
+  if (locator.startsWith("patch:")) {
+    const hashIdx = locator.indexOf("#");
+    const encodedInner = hashIdx !== -1 ? locator.slice("patch:".length, hashIdx) : locator.slice("patch:".length);
+    const patchTarget = hashIdx !== -1 ? locator.slice(hashIdx + 1) : "";
+    if (patchTarget.startsWith("~builtin<") || patchTarget.startsWith("optional!builtin<") || patchTarget.startsWith("builtin<")) {
+      let decodedInner = encodedInner;
+      try {
+        decodedInner = decodeURIComponent(encodedInner);
+      } catch {
+      }
+      const inner = splitBerryLocator(decodedInner);
+      if (inner.locator.startsWith("npm:") && isValidNpmPackageName(claimedName) && isValidPackageVersion(claimedVersion)) {
+        return {
+          sourceType: "registry",
+          rawResolved: canonicalRegistryTarballUrl(claimedName, claimedVersion),
+          verifyTarballUrl: false
+        };
+      }
+    }
+    return { sourceType: "file", rawResolved: `file:${patchTarget || locator}` };
+  }
+  if (locator.startsWith("file:") || locator.startsWith("portal:")) {
+    return { sourceType: "file", rawResolved: locator };
+  }
+  if (locator.startsWith("git+") || locator.startsWith("git://") || locator.startsWith("github:") || locator.startsWith("ssh://") || locator.includes("#commit=") || /\.git(?:#|$)/i.test(locator)) {
+    return { sourceType: "git", rawResolved: locator };
+  }
+  if (locator.startsWith("https://") || locator.startsWith("http://")) {
+    const sourceType = classifyResolvedUrl(locator);
+    return {
+      sourceType,
+      rawResolved: locator,
+      verifyTarballUrl: sourceType === "registry"
+    };
+  }
+  if (locator.startsWith("npm:")) {
+    const npmVer = locator.slice("npm:".length);
+    const ver = npmVer || claimedVersion;
+    if (isValidNpmPackageName(claimedName) && isValidPackageVersion(ver)) {
+      return {
+        sourceType: "registry",
+        rawResolved: canonicalRegistryTarballUrl(claimedName, ver),
+        verifyTarballUrl: false
+      };
+    }
+    return { sourceType: "unknown" };
+  }
+  if (!locator) return { sourceType: "unknown" };
+  return { sourceType: classifyResolvedUrl(locator), rawResolved: locator };
+}
+function parseBerryChecksum(raw) {
+  if (!raw) return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  const slashIdx = trimmed.indexOf("/");
+  const hexPart = slashIdx !== -1 ? trimmed.slice(slashIdx + 1) : trimmed;
+  const sri = hexSha512ToSri(hexPart);
+  if (sri) return sri;
+  if (trimmed.includes("-")) return trimmed;
+  return void 0;
+}
+function parseYarnBerry(rawText, fileName) {
+  let parsed;
+  try {
+    parsed = parseYaml(rawText);
+  } catch (err) {
+    throw new LockfileParseError(
+      "INVALID_YAML",
+      `Could not parse Yarn Berry lockfile as valid YAML (${err instanceof YamlParseError ? err.message : "syntax error"}).`
+    );
+  }
+  if (!isObj2(parsed) || !isObj2(parsed.__metadata)) {
+    throw new LockfileParseError(
+      "INVALID_STRUCTURE",
+      'Yarn Berry lockfile is missing the "__metadata" object.'
+    );
+  }
+  const metaVersion = asStr2(parsed.__metadata.version);
+  if (!metaVersion) {
+    throw new LockfileParseError(
+      "UNSUPPORTED_VERSION",
+      'Yarn Berry lockfile is missing "__metadata.version".'
+    );
+  }
+  const topKeys = Object.keys(parsed).filter((k) => k !== "__metadata").sort();
+  if (topKeys.length > MAX_PACKAGE_ENTRIES) {
+    throw new LockfileParseError(
+      "TOO_MANY_DEPENDENCIES",
+      `Lockfile contains ${topKeys.length.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`
+    );
+  }
+  const rawEntries = [];
+  const pathEdges = [];
+  const descriptorToPath = /* @__PURE__ */ new Map();
+  const referencedDescriptors = /* @__PURE__ */ new Set();
+  const berryItems = [];
+  let projectName = fileName.replace(/\.lock$/i, "") || "yarn-project";
+  let projectVersion;
+  for (const rawKey of topKeys) {
+    const val = parsed[rawKey];
+    if (!isObj2(val)) continue;
+    const descriptors = splitYarnDescriptors(rawKey).sort();
+    if (descriptors.length === 0) continue;
+    const resolution = asStr2(val.resolution) ?? descriptors[0];
+    const { name: resName, locator } = splitBerryLocator(resolution);
+    const parsedDescs = descriptors.map(parseYarnDescriptor);
+    const claimedName = resName || parsedDescs[0].actualName;
+    const claimedVersion = asStr2(val.version) ?? "unknown";
+    const linkType = asStr2(val.linkType);
+    const { sourceType, rawResolved, verifyTarballUrl } = classifyBerryResolution(
+      resolution,
+      claimedName,
+      claimedVersion,
+      linkType
+    );
+    const isRootWorkspace = locator === "workspace:.";
+    if (isRootWorkspace && claimedName) {
+      projectName = claimedName;
+      if (claimedVersion !== "0.0.0-use.local" && claimedVersion !== "unknown") {
+        projectVersion = claimedVersion;
+      }
+    }
+    const entryPath = resolution;
+    for (const d of descriptors) descriptorToPath.set(d, entryPath);
+    berryItems.push({ descriptors, obj: val, path: entryPath, isWorkspace: sourceType === "local" });
+    const integrity = parseBerryChecksum(asStr2(val.checksum));
+    const aliasNames = Array.from(
+      new Set(
+        parsedDescs.map((d) => d.aliasName ?? (d.depName !== claimedName ? d.depName : void 0)).filter((a) => Boolean(a))
+      )
+    );
+    rawEntries.push({
+      path: entryPath,
+      claimedName,
+      claimedVersion: sourceType === "local" && claimedVersion === "0.0.0-use.local" ? "local" : claimedVersion,
+      sourceType,
+      rawResolved,
+      integrity,
+      verifyTarballUrl,
+      aliasNames,
+      unresolvedKind: sourceType === "unknown" && !rawResolved ? aliasNames.length > 0 ? "alias" : "no-resolved" : void 0
+    });
+  }
+  const entryByPath = new Map(rawEntries.map((e) => [e.path, e]));
+  let hasWorkspaceEntries = false;
+  const resolveBerryChild = (childName, childRange) => {
+    const candidates = [
+      `${childName}@${childRange}`,
+      childRange.includes(":") ? "" : `${childName}@npm:${childRange}`
+    ].filter(Boolean);
+    for (const cand of candidates) {
+      const hit = descriptorToPath.get(cand);
+      if (hit) {
+        referencedDescriptors.add(cand);
+        return hit;
+      }
+    }
+    return void 0;
+  };
+  for (const item of berryItems) {
+    if (item.isWorkspace) hasWorkspaceEntries = true;
+    const sections = [item.obj.dependencies, item.obj.optionalDependencies, item.obj.peerDependencies];
+    for (const sec of sections) {
+      if (!isObj2(sec)) continue;
+      for (const childName of Object.keys(sec).sort()) {
+        const range = asStr2(sec[childName]);
+        if (!range) continue;
+        const toPath = resolveBerryChild(childName, range);
+        if (!toPath) continue;
+        if (item.isWorkspace) {
+          const targetEntry = entryByPath.get(toPath);
+          if (targetEntry && targetEntry.sourceType !== "local") {
+            targetEntry.direct = true;
+            targetEntry.specifier ??= range;
+          }
+        }
+        pathEdges.push([item.path, toPath]);
+      }
+    }
+  }
+  if (!hasWorkspaceEntries) {
+    const rootCandidates = /* @__PURE__ */ new Set();
+    for (const item of berryItems) {
+      if (item.descriptors.some((d) => !referencedDescriptors.has(d))) {
+        rootCandidates.add(item.path);
+      }
+    }
+    inferDirectEntries(rawEntries, pathEdges, rootCandidates);
+  }
+  return finalizeNormalizedLockfile({
+    projectName,
+    projectVersion,
+    lockfileFormat: "yarn-berry",
+    lockfileVersion: /^\d+$/.test(metaVersion) ? Number(metaVersion) : sanitizeText(metaVersion).slice(0, 40),
+    fileName,
+    rawEntries,
+    pathEdges
+  });
+}
+function isYarnBerryContent(rawText) {
+  const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+  return /(?:^|\r?\n)__metadata:\s*(?:\r?\n|$)/.test(cleaned);
+}
+function parseYarnLock(rawText, fileName = "yarn.lock") {
+  assertLockfileByteSize(rawText);
+  if (isYarnBerryContent(rawText)) {
+    return parseYarnBerry(rawText, fileName);
+  }
+  return parseYarnClassic(rawText, fileName);
+}
+
+// packages/core/src/lockfileParser.ts
 function extractNameFromPath(pkgPath) {
   const marker = "node_modules/";
   const idx = pkgPath.lastIndexOf(marker);
@@ -1973,7 +3817,7 @@ function parentPath(pkgPath) {
 function isBundledEntry(entry) {
   return entry?.inBundle === true || entry?.bundled === true;
 }
-var UNRESOLVED_RANK = {
+var UNRESOLVED_RANK2 = {
   "bundled-public": 0,
   alias: 1,
   "no-resolved": 2,
@@ -2045,58 +3889,33 @@ function resolveChildPath(parentPath2, childName, pathToKey) {
     }
   }
 }
-function computeDependencyPaths(dependencies, adjacency) {
-  const maxDepth = 50;
-  const maxPathsPerNode = 3;
-  const pathsByKey = /* @__PURE__ */ new Map();
-  const queue = [];
-  for (const dep of dependencies) {
-    if (dep.direct) {
-      pathsByKey.set(dep.key, [[dep.key]]);
-      queue.push({ key: dep.key, chain: [dep.key] });
-    }
+function detectLockfileFormat(rawText, fileName = "package-lock.json") {
+  const base = fileName.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
+  const trimmed = cleaned.trimStart();
+  if (base === "pnpm-lock.yaml" || base.endsWith(".yaml") || base.endsWith(".yml")) {
+    return "pnpm";
   }
-  let head = 0;
-  while (head < queue.length) {
-    const current = queue[head++];
-    if (current.chain.length >= maxDepth) continue;
-    const children = adjacency.get(current.key);
-    if (!children) continue;
-    for (const childKey of children) {
-      if (current.chain.includes(childKey)) continue;
-      const nextChain = [...current.chain, childKey];
-      const existing = pathsByKey.get(childKey);
-      if (!existing) {
-        pathsByKey.set(childKey, [nextChain]);
-        queue.push({ key: childKey, chain: nextChain });
-      } else {
-        const minLen = existing[0].length;
-        if (existing.length < maxPathsPerNode && nextChain.length <= minLen + 1) {
-          const serialized = nextChain.join(">");
-          if (!existing.some((c) => c.join(">") === serialized)) {
-            existing.push(nextChain);
-          }
-        }
-      }
-    }
+  if (base === "yarn.lock" || base.endsWith(".lock")) {
+    return isYarnBerryContent(cleaned) ? "yarn-berry" : "yarn-classic";
   }
-  for (const dep of dependencies) {
-    const chains = pathsByKey.get(dep.key);
-    if (chains && !dep.direct) {
-      dep.introducedBy = chains;
-    } else if (dep.direct) {
-      dep.introducedBy = [[dep.key]];
-    }
-  }
+  if (trimmed.startsWith("{")) return "npm";
+  if (isYarnBerryContent(cleaned)) return "yarn-berry";
+  if (/(?:^|\r?\n)#\s*yarn lockfile v1\b/i.test(cleaned.slice(0, 1024))) return "yarn-classic";
+  if (/^(?:#[^\n]*\n|\s*\n)*lockfileVersion\s*:/m.test(cleaned.slice(0, 2048))) return "pnpm";
+  return "npm";
+}
+function parseLockfile(rawText, fileName = "package-lock.json") {
+  const format = detectLockfileFormat(rawText, fileName);
+  if (format === "pnpm") return parsePnpmLock(rawText, fileName);
+  if (format === "yarn-classic" || format === "yarn-berry") return parseYarnLock(rawText, fileName);
+  return parseNpmPackageLock(rawText, fileName);
 }
 function parsePackageLock(rawText, fileName = "package-lock.json") {
-  const byteSize = rawText.length > MAX_LOCKFILE_BYTES || rawText.length * 3 <= MAX_LOCKFILE_BYTES ? rawText.length : new TextEncoder().encode(rawText).byteLength;
-  if (byteSize > MAX_LOCKFILE_BYTES) {
-    throw new LockfileParseError(
-      "FILE_TOO_LARGE",
-      `File exceeds the 15 MB size limit (${(byteSize / (1024 * 1024)).toFixed(1)} MB).`
-    );
-  }
+  return parseLockfile(rawText, fileName);
+}
+function parseNpmPackageLock(rawText, fileName = "package-lock.json") {
+  assertLockfileByteSize(rawText);
   let parsed;
   try {
     parsed = JSON.parse(rawText);
@@ -2292,7 +4111,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     if (entry.sourceType === "unknown" && !entry.resolvedUrl) {
       const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
       if (kind === "bundled-public") return { rank: 0, unresolvedKind: kind };
-      return { rank: 1 + UNRESOLVED_RANK[kind], unresolvedKind: kind };
+      return { rank: 1 + UNRESOLVED_RANK2[kind], unresolvedKind: kind };
     }
     if (entry.sourceType === "unknown") return { rank: 6 };
     if (entry.sourceType === "private-registry") return { rank: 7 };
@@ -2397,6 +4216,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
   return {
     projectName,
     projectVersion,
+    lockfileFormat: "npm",
     lockfileVersion,
     fileName,
     dependencies,
@@ -3283,7 +5103,8 @@ async function parseLockfileOffThread(rawText, fileName) {
   }
   return parsePackageLock(rawText, fileName);
 }
-function appendIntegrityIssues(issues, warnings, entries, metadataByKey) {
+function appendIntegrityIssues(issues, warnings, entries, metadataByKey, lockfileFormat) {
+  if (lockfileFormat === "yarn-berry") return;
   for (const dep of entries) {
     if (dep.sourceType !== "registry") continue;
     const registryIntegrity = metadataByKey[dep.key]?.registryIntegrity;
@@ -3354,6 +5175,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     id,
     projectName: parsed.projectName,
     projectVersion: parsed.projectVersion,
+    lockfileFormat: parsed.lockfileFormat,
     lockfileVersion: parsed.lockfileVersion,
     fileName: parsed.fileName,
     sourceLabel,
@@ -3500,7 +5322,13 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     });
     return cancelledSnapshot;
   }
-  appendIntegrityIssues(state.lockfileIssues, warnings, parsed.entries, state.metadataByKey);
+  appendIntegrityIssues(
+    state.lockfileIssues,
+    warnings,
+    parsed.entries,
+    state.metadataByKey,
+    parsed.lockfileFormat
+  );
   const finalStats = computeScanStats(
     parsed.dependencies,
     state.metadataByKey,
@@ -3587,6 +5415,46 @@ function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
     };
   }
 }
+var SUPPORTED_LOCKFILE_BASENAMES = new Set(SUPPORTED_LOCKFILE_NAMES);
+async function autoDetectActionLockfile(cwd, baseRef, eventName) {
+  if ((eventName === "pull_request" || eventName === "pull_request_target") && baseRef && SAFE_GIT_REF_RE.test(baseRef) && !baseRef.startsWith("-") && !baseRef.includes("..")) {
+    const ref = [`origin/${baseRef}`, baseRef].find(
+      (candidate) => gitSucceeds(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], cwd)
+    );
+    if (ref) {
+      try {
+        const diffOut = execFileSync("git", ["diff", "--name-only", `${ref}...HEAD`], {
+          cwd,
+          encoding: "utf8",
+          maxBuffer: 4 * 1024 * 1024,
+          stdio: ["ignore", "pipe", "ignore"]
+        });
+        const changed = diffOut.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && SUPPORTED_LOCKFILE_BASENAMES.has(path.posix.basename(line))).sort((a, b) => {
+          const depthDiff = a.split("/").length - b.split("/").length;
+          if (depthDiff !== 0) return depthDiff;
+          return a.localeCompare(b);
+        });
+        for (const rel of changed) {
+          try {
+            const cleaned = validateSafeRelativePath(rel);
+            const stat = await fs.lstat(path.resolve(cwd, cleaned));
+            if (stat.isFile() && !stat.isSymbolicLink()) return cleaned;
+          } catch {
+          }
+        }
+      } catch {
+      }
+    }
+  }
+  for (const name of SUPPORTED_LOCKFILE_NAMES) {
+    try {
+      const stat = await fs.lstat(path.resolve(cwd, name));
+      if (stat.isFile() || stat.isSymbolicLink()) return name;
+    } catch {
+    }
+  }
+  return "package-lock.json";
+}
 var EMPTY_LOCKFILE = JSON.stringify({ lockfileVersion: 3, packages: { "": {} } });
 async function appendOutput(filePath, key, value) {
   if (!filePath) return;
@@ -3621,7 +5489,10 @@ async function runGitHubActionUnchecked(options, log) {
   const env = options?.env ?? process.env;
   const cwd = options?.cwd ?? process.cwd();
   const command = (kind, message) => log(`::${kind}::${escapeCommandData(message)}`);
-  const lockfileInput = getInput(env, "lockfile", "package-lock.json");
+  const explicitLockfileInput = getInput(env, "lockfile", "");
+  const baseRef = env.GITHUB_BASE_REF?.trim();
+  const eventName = env.GITHUB_EVENT_NAME?.trim();
+  const lockfileInput = explicitLockfileInput || await autoDetectActionLockfile(cwd, baseRef, eventName);
   const failOnRaw = getInput(env, "fail-on", "none").toLowerCase();
   const failOnNewRaw = getInput(env, "fail-on-new", "none").toLowerCase();
   const prodOnly = getBoolInput(env, "prod-only", false);
@@ -3637,12 +5508,15 @@ async function runGitHubActionUnchecked(options, log) {
   const failOnSourceChange = getBoolInput(env, "fail-on-source-change", true);
   const failOnUnverifiedIntegrity = getBoolInput(env, "fail-on-unverified-integrity", false);
   const failOnUncheckedAdvisory = getBoolInput(env, "fail-on-unchecked-advisory", true);
-  let allowedSources;
-  try {
-    allowedSources = parseAllowedSources(getInput(env, "allowed-sources", DEFAULT_ALLOWED_SOURCES));
-  } catch (err) {
-    command("error", err instanceof Error ? err.message : String(err));
-    return 2;
+  const explicitAllowedSourcesRaw = getInput(env, "allowed-sources", "");
+  let explicitAllowedSources;
+  if (explicitAllowedSourcesRaw) {
+    try {
+      explicitAllowedSources = parseAllowedSources(explicitAllowedSourcesRaw);
+    } catch (err) {
+      command("error", err instanceof Error ? err.message : String(err));
+      return 2;
+    }
   }
   if (!isValidFailThreshold(failOnRaw)) {
     command("error", `Invalid fail-on threshold "${failOnRaw}". Use critical, high, medium, low or none.`);
@@ -3710,10 +5584,9 @@ async function runGitHubActionUnchecked(options, log) {
     allowUncheckedSources,
     assumePublicUnresolved
   });
+  const allowedSources = explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
   let diff = null;
   let baseUnreadableReason;
-  const baseRef = env.GITHUB_BASE_REF?.trim();
-  const eventName = env.GITHUB_EVENT_NAME?.trim();
   const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity || failOnUncheckedAdvisory;
   if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
     const base = readGitBaseLockfile(baseRef, relLockfile, cwd);
@@ -3728,7 +5601,7 @@ async function runGitHubActionUnchecked(options, log) {
       try {
         const baseline = await runLockfileScan(
           base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
-          path.basename(relLockfile),
+          base.kind === "ok" ? path.basename(relLockfile) : "package-lock.json",
           {
             cache,
             fetchImpl: options?.fetchImpl,

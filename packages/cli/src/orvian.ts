@@ -18,7 +18,11 @@ import {
   writeChanges,
   type PlannedChange,
 } from './initProject';
-import { LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
+import {
+  LockfileParseError,
+  MAX_LOCKFILE_BYTES,
+  SUPPORTED_LOCKFILE_NAMES,
+} from '@orvianlabs/core/lockfileParser';
 
 const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 import { runLockfileScan } from '@orvianlabs/core/scanner';
@@ -27,7 +31,7 @@ import { normalizeStoredSnapshot } from '@orvianlabs/core/storage';
 import { validateSnapshot } from '@orvianlabs/core/snapshotSchema';
 import { CLI_GUIDANCE, notCheckedMessage } from '@orvianlabs/core/coverage';
 import {
-  DEFAULT_ALLOWED_SOURCES,
+  defaultAllowedSourcesFor,
   parseAllowedSources,
   runSourceGate,
   type SourceGateWording,
@@ -67,17 +71,20 @@ Usage:
   orvian scan [options]
   orvian snapshot [options]
   orvian compare <baseline.json> [current.json | --lockfile <path>] [options]
+  orvian diff <baseline.json> [current.json | --lockfile <path>] [options]
   orvian init [--dry-run] [--yes]
   orvian init github | agents [--dry-run] [--yes]
   orvian --help | --version
 
 Commands:
-  scan       Parse a lockfile, match OSV advisories and inspect npm metadata
+  scan       Parse a lockfile (package-lock.json, pnpm-lock.yaml, yarn.lock),
+             match OSV advisories and inspect npm metadata
   snapshot   Capture a full JSON snapshot file for deterministic comparison
   compare    Compare a baseline snapshot against a newer snapshot or lockfile
+             (alias: diff)
   init       Set up a project in one step: a GitHub workflow running the Orvian
              Action and instructions for AI coding agents; with --hook, also a
-             Claude Code hook that scans when package-lock.json changes. Shows
+             Claude Code hook that scans when lockfiles change. Shows
              one combined diff and asks once; changes nothing already set up
   init github
              Only the workflow: .github/workflows/orvian.yml, pinned to a release
@@ -88,7 +95,8 @@ Commands:
              section is changed
 
 Options:
-  --lockfile <path>          Path to package-lock.json (default: ./package-lock.json)
+  --lockfile <path>          Path to package-lock.json, pnpm-lock.yaml or yarn.lock
+                             (default: auto-detected in current directory)
   --format <fmt>             Output format: table | json | markdown | sarif (scan)
                              or table | json | markdown (compare)
   --output <file>            Write output to file instead of stdout
@@ -273,12 +281,36 @@ function readSwitch(flags: ParsedArgs['flags'], name: string, fallback = true): 
   throw new Error(`Invalid value for --${name}: "${on}". Use true or false.`);
 }
 
+async function detectDefaultLockfile(cwd: string): Promise<string | undefined> {
+  for (const name of SUPPORTED_LOCKFILE_NAMES) {
+    const candidate = path.resolve(cwd, name);
+    try {
+      await fs.access(candidate);
+      return candidate;
+    } catch {
+      // try next supported lockfile
+    }
+  }
+  return undefined;
+}
+
 async function readLockfileText(lockfileFlag: string | undefined, cwd: string): Promise<{
   rawText: string;
   fileName: string;
   resolvedPath: string;
 }> {
-  const target = path.resolve(cwd, lockfileFlag || 'package-lock.json');
+  let target: string;
+  if (lockfileFlag) {
+    target = path.resolve(cwd, lockfileFlag);
+  } else {
+    const detected = await detectDefaultLockfile(cwd);
+    if (!detected) {
+      throw new Error(
+        `Could not read lockfile: no supported lockfile (${SUPPORTED_LOCKFILE_NAMES.join(', ')}) found in "${cwd}". Specify one with --lockfile <path>.`,
+      );
+    }
+    target = detected;
+  }
   // Check the size before reading so an oversized file is never loaded into memory.
   const size = await fs.stat(target).then((st) => st.size).catch(() => undefined);
   if (size !== undefined && size > MAX_LOCKFILE_BYTES) {
@@ -493,7 +525,7 @@ export async function runCli(
       return 0;
     }
 
-    if (parsed.command === 'compare') {
+    if (parsed.command === 'compare' || parsed.command === 'diff') {
       const baselineArg = parsed.positionals[0];
       if (!baselineArg) {
         io.stderr(
@@ -523,17 +555,14 @@ export async function runCli(
       }
 
       const allowedSourcesFlag = parsed.flags['allowed-sources'];
-      const gateOptions = {
-        allowedSources: parseAllowedSources(
-          typeof allowedSourcesFlag === 'string' ? allowedSourcesFlag : DEFAULT_ALLOWED_SOURCES,
-          '--allowed-sources',
-        ),
-        failOnIntegrityChange: readSwitch(parsed.flags, 'fail-on-integrity-change'),
-        failOnSourceChange: readSwitch(parsed.flags, 'fail-on-source-change'),
-        failOnUnverifiedIntegrity: readSwitch(parsed.flags, 'fail-on-unverified-integrity', false),
-        failOnUncheckedAdvisory: readSwitch(parsed.flags, 'fail-on-unchecked-advisory'),
-        allowUncheckedSources,
-      };
+      const explicitAllowedSources =
+        typeof allowedSourcesFlag === 'string'
+          ? parseAllowedSources(allowedSourcesFlag, '--allowed-sources')
+          : undefined;
+      const failOnIntegrityChange = readSwitch(parsed.flags, 'fail-on-integrity-change');
+      const failOnSourceChange = readSwitch(parsed.flags, 'fail-on-source-change');
+      const failOnUnverifiedIntegrity = readSwitch(parsed.flags, 'fail-on-unverified-integrity', false);
+      const failOnUncheckedAdvisory = readSwitch(parsed.flags, 'fail-on-unchecked-advisory');
 
       const baseline = await readSnapshotFile(baselineArg, cwd);
       const currentSnapshotArg = parsed.positionals[1];
@@ -552,6 +581,17 @@ export async function runCli(
           assumePublicUnresolved,
         });
       }
+
+      const gateOptions = {
+        allowedSources:
+          explicitAllowedSources ??
+          parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat), '--allowed-sources'),
+        failOnIntegrityChange,
+        failOnSourceChange,
+        failOnUnverifiedIntegrity,
+        failOnUncheckedAdvisory,
+        allowUncheckedSources,
+      };
 
       const diff = compareSnapshots(baseline, current);
 
@@ -659,7 +699,7 @@ async function runInit(parsed: ParsedArgs, cwd: string, io: CliIo): Promise<numb
     } else {
       if (!info.hasLockfile) {
         io.stderr(
-          'Error: No package-lock.json in this folder. Orvian checks npm lockfiles (v2 and v3); run this in the folder that has one.\n',
+          'Error: No supported lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock) in this folder. Run this in the folder that has one.\n',
         );
         return 2;
       }

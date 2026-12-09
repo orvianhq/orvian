@@ -1131,4 +1131,45 @@ describe('Orvian Node 24 GitHub Action', () => {
     expect(code).toBe(2);
     expect(logs.some((l) => l.includes('Unsafe or invalid lockfile path'))).toBe(true);
   });
+
+  it('auto-detects pnpm-lock.yaml and yarn.lock in pull_request diffs and catches integrity tampering', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orvian-action-multi-'));
+    try {
+      const git = (...args: string[]) =>
+        execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], {
+          cwd: tmpDir,
+          stdio: 'ignore',
+        });
+
+      const pnpmBase = `lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.17.21\npackages:\n  lodash@4.17.21:\n    resolution: {integrity: sha512-${'A'.repeat(86)}==}\nsnapshots:\n  lodash@4.17.21: {}\n`;
+      const pnpmHead = pnpmBase.replace('A'.repeat(86), 'B'.repeat(86));
+
+      git('init', '-q', '-b', 'main');
+      await fs.writeFile(path.join(tmpDir, 'pnpm-lock.yaml'), pnpmBase);
+      git('add', 'pnpm-lock.yaml');
+      git('commit', '-qm', 'base');
+      git('checkout', '-qb', 'pr-branch');
+      await fs.writeFile(path.join(tmpDir, 'pnpm-lock.yaml'), pnpmHead);
+      git('add', 'pnpm-lock.yaml');
+      git('commit', '-qm', 'tamper pnpm');
+
+      const logs: string[] = [];
+      const code = await runGitHubAction({
+        cwd: tmpDir,
+        log: (m) => logs.push(m),
+        env: {
+          GITHUB_WORKSPACE: tmpDir,
+          GITHUB_EVENT_NAME: 'pull_request',
+          GITHUB_BASE_REF: 'main',
+          'INPUT_LOCAL-ONLY': 'true',
+          'INPUT_COMPARE-BASE': 'true',
+          'INPUT_WRITE-SUMMARY': 'false',
+        },
+      });
+      expect(code).toBe(1);
+      expect(logs.some((l) => /::error::.*integrity.*lodash@4\.17\.21/i.test(l))).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

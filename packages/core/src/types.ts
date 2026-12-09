@@ -1,3 +1,5 @@
+export type LockfileFormat = 'npm' | 'pnpm' | 'yarn-classic' | 'yarn-berry';
+
 export type DependencySourceType =
   | 'registry'
   | 'private-registry'
@@ -251,7 +253,8 @@ export interface ScanSnapshot {
   id: string;
   projectName: string;
   projectVersion?: string;
-  lockfileVersion: 2 | 3;
+  lockfileFormat?: LockfileFormat;
+  lockfileVersion: number | string;
   fileName: string;
   /** Optional origin label such as "Example project" or "GitHub: owner/repo" */
   sourceLabel?: string;

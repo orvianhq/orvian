@@ -4,8 +4,11 @@ This document covers the technical details of Orvian's lockfile checks, CLI and 
 
 ## Supported input
 
-- npm `package-lock.json` lockfile versions 2 and 3.
-- Not supported: lockfile v1, Yarn, pnpm, Bun, and other ecosystems.
+- **npm:** `package-lock.json` lockfile versions 2 and 3.
+- **pnpm:** `pnpm-lock.yaml` lockfile versions 6 and 9 (including multi-document pnpm v10+ lockfiles whose primary project lockfile is v9).
+- **Yarn:** `yarn.lock` Classic (v1) and Berry (v2+ YAML).
+- **Auto-detection:** when `--lockfile` (CLI) or `lockfile` (Action) is omitted, Orvian checks the PR diff (Action) or working directory for `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock`.
+- **Not supported:** npm lockfile v1, Bun lockfiles, and non-JavaScript ecosystems.
 
 ## Pull request and snapshot comparison checks
 
@@ -22,7 +25,7 @@ The Action needs no token. It reads the lockfile from the workspace, reads the b
 When comparing against a base branch or baseline snapshot, Orvian exits `1` by default if:
 
 - A package keeps its version but its `integrity` changes, is removed, or is downgraded to a weaker hash algorithm only (for example `sha512` to `sha1`). A second hash added for an algorithm the entry already had (`sha512-A` to `sha512-A sha512-B`) also counts as a change, because npm accepts a tarball that matches either hash. A published npm version cannot change, so the lockfile no longer pins the same content. This is checked whether or not the package's source also changes, including a move between two allowed hosts. Adding integrity where there was none is not reported. A hash added for a stronger algorithm is covered below. Set `--no-fail-on-integrity-change` / `fail-on-integrity-change: 'false'` to only warn.
-- A package's resolved source changes to a host not in `allowed-sources` (default `registry.npmjs.org`).
+- A package's resolved source changes to a host not in `allowed-sources` (default `registry.npmjs.org`, plus `registry.yarnpkg.com` for Yarn Classic `yarn.lock`).
 - A dependency added in the pull request (or since the baseline) resolves from a host not in `allowed-sources`. This applies even with `allow-unchecked-sources: 'true'`. If the base branch has no lockfile, every dependency counts as added.
 
 If you install through a registry mirror, add its host, for example:
@@ -54,7 +57,7 @@ These comparison checks only run when a lockfile is compared against a base bran
 npm installs the tarball named by an entry's `resolved` URL (verified against `integrity`), not the `version` field. On every scan, for packages on the public registry, Orvian checks two things:
 
 - The tarball path matches the entry's name and version.
-- When registry metadata is fetched, the lockfile `integrity` matches the registry's published `dist.integrity`.
+- When registry metadata is fetched, the lockfile `integrity` matches the registry's published `dist.integrity` (for npm, pnpm, and Yarn Classic v1; Yarn Berry `checksum` hashes Yarn's `.zip` cache archive rather than npm's `.tgz` tarball, so Berry checksums are compared across PR/snapshot diffs rather than against `dist.integrity`).
 
 These checks run for every entry in the lockfile, including nested copies of a version that also appears elsewhere. An `integrity` that lists a hash in an algorithm other than `sha1`, `sha256`, `sha384` or `sha512` is also a finding. Disagreements are reported as lockfile source findings, the package is reported under the identity of the tarball, and the CLI and Action exit `1`.
 
@@ -62,7 +65,7 @@ These checks run for every entry in the lockfile, including nested copies of a v
 
 | CLI flag (`orvian compare`) | Default | Action input |
 | --- | --- | --- |
-| `--allowed-sources <hosts>` | `registry.npmjs.org` | `allowed-sources` |
+| `--allowed-sources <hosts>` | `registry.npmjs.org` (+ `registry.yarnpkg.com` for Yarn v1) | `allowed-sources` |
 | `--fail-on-integrity-change`, `--no-fail-on-integrity-change` | on | `fail-on-integrity-change` |
 | `--fail-on-source-change`, `--no-fail-on-source-change` | on | `fail-on-source-change` |
 | `--fail-on-unverified-integrity` | off (warn only) | `fail-on-unverified-integrity` |
