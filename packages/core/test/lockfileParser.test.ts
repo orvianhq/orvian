@@ -594,3 +594,144 @@ describe('credential gaps in scp-style and dotless-host values (review follow-up
     );
   });
 });
+
+describe('multi-path source precedence, deep paths and key-order determinism', () => {
+  it('never lets a public registry copy mask a private-registry, git or unresolved copy of the same version', () => {
+    const packages = {
+      '': {
+        name: 'mixed-sources',
+        version: '1.0.0',
+        dependencies: {
+          marked: '18.2.0',
+          'marked-repo': 'https://github.com/markedjs/marked/tarball/v18.2.0',
+          gitpkg: '1.0.0',
+          'gitpkg-alt': '1.0.0',
+          unresolved: '1.0.0',
+          'public-parent': '1.0.0',
+        },
+      },
+      // Registry path sorts before private-registry path (as in markedjs/marked).
+      'node_modules/@scope/helper/node_modules/marked': {
+        version: '18.2.0',
+        resolved: 'https://registry.npmjs.org/marked/-/marked-18.2.0.tgz',
+        integrity: 'sha512-REG',
+      },
+      'node_modules/marked-repo': {
+        name: 'marked',
+        version: '18.2.0',
+        resolved: 'https://github.com/markedjs/marked/tarball/v18.2.0',
+        integrity: 'sha512-GH',
+      },
+      // Registry path sorts before git path.
+      'node_modules/gitpkg': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/gitpkg/-/gitpkg-1.0.0.tgz',
+      },
+      'node_modules/z/node_modules/gitpkg': {
+        version: '1.0.0',
+        resolved: 'git+ssh://git@github.com/org/gitpkg.git#deadbeef',
+      },
+      // Registry path sorts before missing-resolved path.
+      'node_modules/unresolved': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/unresolved/-/unresolved-1.0.0.tgz',
+      },
+      'node_modules/z/node_modules/unresolved': {
+        version: '1.0.0',
+      },
+      // Public registry copy + copy bundled inside a public registry package: both are provably public.
+      'node_modules/public-parent': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/public-parent/-/public-parent-1.0.0.tgz',
+      },
+      'node_modules/public-parent/node_modules/shared-pub': {
+        version: '2.0.0',
+        inBundle: true,
+      },
+      'node_modules/shared-pub': {
+        version: '2.0.0',
+        resolved: 'https://registry.npmjs.org/shared-pub/-/shared-pub-2.0.0.tgz',
+      },
+    };
+
+    const forward = parsePackageLock(JSON.stringify({ name: 'mixed-sources', lockfileVersion: 3, packages }));
+    const reversed = parsePackageLock(
+      JSON.stringify({
+        name: 'mixed-sources',
+        lockfileVersion: 3,
+        packages: Object.fromEntries(Object.entries(packages).reverse()),
+      }),
+    );
+
+    expect(reversed).toEqual(forward);
+
+    const byName = (name: string) => forward.dependencies.find((d) => d.name === name)!;
+    expect(byName('marked').sourceType).toBe('private-registry');
+    expect(byName('marked').resolvedUrl).toBe('https://github.com/markedjs/marked/tarball/v18.2.0');
+    expect(byName('gitpkg').sourceType).toBe('git');
+    expect(byName('unresolved').sourceType).toBe('unknown');
+    expect(byName('unresolved').unresolvedKind).toBe('no-resolved');
+    expect(byName('shared-pub').sourceType).toBe('registry');
+    expect(byName('shared-pub').unresolvedKind).toBeUndefined();
+  });
+
+  it('merges peer, bundled, extraneous and license flags deterministically regardless of key order', () => {
+    const packages = {
+      '': { name: 'flags', version: '1.0.0', dependencies: { a: '1.0.0', b: '1.0.0' } },
+      'node_modules/a': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz',
+        peer: true,
+        inBundle: true,
+        extraneous: true,
+      },
+      'node_modules/b/node_modules/a': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz',
+        license: 'MIT',
+      },
+      'node_modules/b': {
+        version: '1.0.0',
+        resolved: 'https://registry.npmjs.org/b/-/b-1.0.0.tgz',
+        dependencies: { a: '1.0.0' },
+      },
+    };
+
+    const forward = parsePackageLock(JSON.stringify({ name: 'flags', lockfileVersion: 3, packages }));
+    const reversed = parsePackageLock(
+      JSON.stringify({
+        name: 'flags',
+        lockfileVersion: 3,
+        packages: Object.fromEntries(Object.entries(packages).reverse()),
+      }),
+    );
+
+    expect(reversed).toEqual(forward);
+    const a = forward.dependencies.find((d) => d.name === 'a')!;
+    expect(a.peer).toBe(false);
+    expect(a.bundled).toBe(false);
+    expect(a.extraneous).toBe(false);
+    expect(a.licenseFromLockfile).toBe('MIT');
+  });
+
+  it('computes introduction paths for transitive chains deeper than 10 hops', () => {
+    const depth = 12;
+    const packages: Record<string, unknown> = {
+      '': { name: 'deep-chain', version: '1.0.0', dependencies: { 'pkg-1': '1.0.0' } },
+    };
+    for (let i = 1; i <= depth; i++) {
+      packages[`node_modules/pkg-${i}`] = {
+        version: '1.0.0',
+        resolved: `https://registry.npmjs.org/pkg-${i}/-/pkg-${i}-1.0.0.tgz`,
+        ...(i < depth ? { dependencies: { [`pkg-${i + 1}`]: '1.0.0' } } : {}),
+      };
+    }
+
+    const parsed = parsePackageLock(JSON.stringify({ name: 'deep-chain', lockfileVersion: 3, packages }));
+    const leaf = parsed.dependencies.find((d) => d.name === `pkg-${depth}`)!;
+    expect(leaf.introducedBy).toHaveLength(1);
+    expect(leaf.introducedBy[0]).toHaveLength(depth);
+    expect(leaf.introducedBy[0]![0]).toBe('pkg-1@1.0.0');
+    expect(leaf.introducedBy[0]![depth - 1]).toBe(`pkg-${depth}@1.0.0`);
+  });
+});

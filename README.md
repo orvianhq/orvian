@@ -50,7 +50,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.2
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.1.3
         with:
           lockfile: package-lock.json
           compare-base: 'true'

@@ -4,6 +4,21 @@ All notable changes to the Orvian core, CLI and GitHub Action are documented her
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-09
+
+- **Parser hardening (differential testing across 63 real-world lockfiles):**
+  - **Public registry copies no longer mask non-public or unproven copies of the same `name@version`.** Previously, when a lockfile contained two copies of the same package version at different paths (for example, `marked@18.2.0` from both `registry.npmjs.org` and a GitHub tarball URL in `markedjs/marked`, or a top-level registry copy alongside an unresolved bundled copy in `npm/cli`), whichever path appeared first won `DependencyRecord.sourceType`. A public registry copy listed first hid the non-public copy from coverage (`notChecked: 0`). Multi-path records now deterministically select the least-provable source across all paths (while keeping `registry` when paired only with a `bundled-public` sibling).
+  - **Key-order-independent parsing.** `packages` entries are sorted by path before processing, and `peer`, `bundled`, `extraneous` and `licenseFromLockfile` merge deterministically across paths so permuting lockfile key order produces identical results.
+  - **Deeper transitive introduction paths.** Raised the BFS depth cap in `computeDependencyPaths` from 10 to 50 so transitive dependencies deeper than 10 hops (observed at depth 11 in `mochajs/mocha`, `socketio/socket.io` and `npm/node-tar`) still receive valid `introducedBy` chains.
+  - **Metadata comparison with mixed sources.** `selectRepresentativeMetadata` in snapshot comparison now prefers a `registry` record when a package has entries from multiple sources.
+- **Documentation & GitHub Marketplace listing:**
+  - Branded `README.md` with the Orvian light/dark wordmark (#56).
+  - Streamlined `README.md` for GitHub Marketplace readability and moved detailed check/flag/coverage specifications to [`docs/checks-and-options.md`](docs/checks-and-options.md), setup/agent/build docs to [`docs/project-setup.md`](docs/project-setup.md), and the network allowlist and credential-redaction specification to [`SECURITY.md`](SECURITY.md) (#58). Updated `SECURITY.md` supported versions for `0.1.x`.
+- **CI & tooling:**
+  - Folded the Orvian lockfile scan into `.github/workflows/ci.yml` and added Check Run reporting (`Orvian Lockfile Review`) via the Orvian Security GitHub App (#57).
+  - Updated dev-dependency `esbuild` from `0.25.12` to `0.28.2` (#53).
+  - Updated `RELEASED_ACTION_PIN` fallback for local builds to `v0.1.2`.
+
 ## [0.1.2] - 2026-12-07
 
 - **`orvian init`** sets a project up in one step. It looks for `package-lock.json`, the git repository, `.github/` and existing agent files, shows one combined diff and asks once (`--yes` to skip, required outside a terminal; `--dry-run` to only show the changes). It offers:

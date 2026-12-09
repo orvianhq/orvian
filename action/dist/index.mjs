@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.1.2",
+  version: "0.1.3",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -1387,7 +1387,7 @@ function formatVersions(deps) {
 }
 function selectRepresentativeMetadata(deps, metadataByKey) {
   if (deps.length === 0) return void 0;
-  const preferred = deps.find((d) => d.direct) ?? deps[deps.length - 1];
+  const preferred = deps.find((d) => d.sourceType === "registry" && d.direct) ?? deps.find((d) => d.sourceType === "registry") ?? deps.find((d) => d.direct) ?? deps[deps.length - 1];
   return { dep: preferred, meta: metadataByKey[preferred.key] };
 }
 var INTEGRITY_REMOVED_LABEL = "(removed)";
@@ -2046,7 +2046,7 @@ function resolveChildPath(parentPath2, childName, pathToKey) {
   }
 }
 function computeDependencyPaths(dependencies, adjacency) {
-  const maxDepth = 10;
+  const maxDepth = 50;
   const maxPathsPerNode = 3;
   const pathsByKey = /* @__PURE__ */ new Map();
   const queue = [];
@@ -2132,6 +2132,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       `Lockfile contains ${packageEntries.length.toLocaleString()} entries, which exceeds the ${MAX_PACKAGE_ENTRIES.toLocaleString()} entry limit.`
     );
   }
+  packageEntries.sort(([a], [b]) => a.localeCompare(b));
   const rootPkg = rawPackages[""];
   const projectName = typeof root.name === "string" && root.name.trim() || typeof rootPkg?.name === "string" && rootPkg.name.trim() || fileName.replace(/\.json$/i, "") || "unnamed-project";
   const projectVersion = typeof root.version === "string" && root.version.trim() || typeof rootPkg?.version === "string" && rootPkg.version.trim() || void 0;
@@ -2196,6 +2197,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     const direct = isDirectPath(pkgPath) && (directSpecifiers.has(directKey) || directSpecifiers.has(actualName));
     const specifier = direct ? directSpecifiers.get(directKey) ?? directSpecifiers.get(actualName) : void 0;
     const resolvedVersion = version || "unknown";
+    const sanitizedResolved = stripUrlCredentials(entry.resolved);
     const key = sourceType === "local" || sourceType === "file" || resolvedVersion === "unknown" ? `${actualName}@${resolvedVersion}#${pkgPath}` : `${actualName}@${resolvedVersion}`;
     pathToKey.set(pkgPath, key);
     rawEntryByPath.set(pkgPath, entry);
@@ -2213,7 +2215,6 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       });
     }
     const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: claimedName, version: claimedVersion } : void 0;
-    const sanitizedResolved = stripUrlCredentials(entry.resolved);
     const lockfileEntry = {
       path: pkgPath,
       key,
@@ -2244,7 +2245,13 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       if (entry.dev !== true) existing.dev = false;
       if (entry.optional !== true) existing.optional = false;
       if (entry.devOptional !== true) existing.devOptional = false;
+      if (entry.peer !== true) existing.peer = false;
+      if (entry.bundled !== true && entry.inBundle !== true) existing.bundled = false;
+      if (entry.extraneous !== true) existing.extraneous = false;
       if (entry.hasInstallScript === true) existing.hasInstallScriptInLockfile = true;
+      if (!existing.licenseFromLockfile) {
+        existing.licenseFromLockfile = extractLicenseString(entry.license);
+      }
     } else {
       byKey.set(key, {
         key,
@@ -2277,15 +2284,47 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
       `Skipped ${skippedInvalidEntries} malformed package ${skippedInvalidEntries === 1 ? "entry" : "entries"} in lockfile.`
     );
   }
+  entries.sort((a, b) => a.path.localeCompare(b.path));
   const entryByPath = new Map(entries.map((e) => [e.path, e]));
-  for (const entry of entries) {
-    if (entry.sourceType !== "unknown" || entry.resolvedUrl) continue;
-    const record = byKey.get(entry.key);
-    if (!record || record.sourceType !== "unknown" || record.resolvedUrl) continue;
-    const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
-    if (!record.unresolvedKind || UNRESOLVED_RANK[kind] > UNRESOLVED_RANK[record.unresolvedKind]) {
-      record.unresolvedKind = kind;
+  function entrySourceRank(entry) {
+    if (entry.sourceType === "local") return { rank: -1 };
+    if (entry.sourceType === "registry") return { rank: 0 };
+    if (entry.sourceType === "unknown" && !entry.resolvedUrl) {
+      const kind = unresolvedKindAt(entry, rawEntryByPath, entryByPath);
+      if (kind === "bundled-public") return { rank: 0, unresolvedKind: kind };
+      return { rank: 1 + UNRESOLVED_RANK[kind], unresolvedKind: kind };
     }
+    if (entry.sourceType === "unknown") return { rank: 6 };
+    if (entry.sourceType === "private-registry") return { rank: 7 };
+    if (entry.sourceType === "git") return { rank: 8 };
+    return { rank: 9 };
+  }
+  const entriesByKey = /* @__PURE__ */ new Map();
+  for (const entry of entries) {
+    let list = entriesByKey.get(entry.key);
+    if (!list) {
+      list = [];
+      entriesByKey.set(entry.key, list);
+    }
+    list.push(entry);
+  }
+  for (const [recordKey, record] of byKey) {
+    const keyEntries = entriesByKey.get(recordKey);
+    if (!keyEntries || keyEntries.length === 0) continue;
+    let chosenEntry = keyEntries[0];
+    let chosen = entrySourceRank(chosenEntry);
+    for (let i = 1; i < keyEntries.length; i++) {
+      const candidate = keyEntries[i];
+      const ranked = entrySourceRank(candidate);
+      if (ranked.rank > chosen.rank || ranked.rank === chosen.rank && chosenEntry.sourceType !== "registry" && candidate.sourceType === "registry") {
+        chosenEntry = candidate;
+        chosen = ranked;
+      }
+    }
+    record.sourceType = chosenEntry.sourceType;
+    record.resolvedUrl = chosenEntry.resolvedUrl;
+    record.integrity = chosenEntry.integrity;
+    record.unresolvedKind = chosen.unresolvedKind;
   }
   const folderPaths = [
     "",
@@ -2361,7 +2400,7 @@ function parsePackageLock(rawText, fileName = "package-lock.json") {
     lockfileVersion,
     fileName,
     dependencies,
-    entries: entries.sort((a, b) => a.path.localeCompare(b.path)),
+    entries,
     dependencyEdges,
     issues: issues.sort((a, b) => a.path.localeCompare(b.path)),
     warnings

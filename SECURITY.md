@@ -4,7 +4,7 @@ This policy covers the Orvian analysis core (`packages/core`), the CLI (`package
 
 ## Supported versions
 
-Orvian is in early development and has no tagged releases yet. Security fixes are made on the `main` branch.
+Orvian is in early development (`0.1.x`). Security fixes are made on the `main` branch and shipped in the latest `0.1.x` release.
 
 ## Reporting a vulnerability
 
