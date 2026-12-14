@@ -14,6 +14,24 @@ export function rawResolvedOf(entry: LockfileEntry): string | undefined {
 }
 
 /**
+ * Records what a parser needs to compare a resolved value later without storing it: the raw
+ * value in memory (for a value redacted whole, or an http(s) URL whose query or fragment the
+ * sanitized value drops) and, on the entry, only whether such a query or fragment existed.
+ */
+export function recordResolved(entry: LockfileEntry, raw: string | undefined, redactedWhole: boolean): void {
+  if (typeof raw !== 'string') return;
+  const trimmed = raw.trim();
+  if (redactedWhole) {
+    rememberRawResolved(entry, trimmed);
+    return;
+  }
+  if (/^https?:\/\//i.test(trimmed) && /[?#]/.test(trimmed)) {
+    entry.resolvedHasQuery = true;
+    rememberRawResolved(entry, trimmed);
+  }
+}
+
+/**
  * Per-path entries for a snapshot. Snapshots written before entries were recorded only
  * know one resolved URL and integrity per name@version, so every path of a record gets
  * that record's values.

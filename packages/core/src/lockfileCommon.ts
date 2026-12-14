@@ -1,5 +1,5 @@
 // Shared lockfile parsing utilities and hardening invariants used by npm, pnpm and Yarn parsers.
-import { rememberRawResolved } from './lockfileEntries';
+import { recordResolved } from './lockfileEntries';
 import {
   isPublicNpmRegistryUrl,
   isRedactedResolvedValue,
@@ -425,9 +425,7 @@ export function finalizeNormalizedLockfile(input: FinalizeLockfileInput): Parsed
       resolvedUrl: sanitizedResolved,
       integrity: item.integrity,
     };
-    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && item.rawResolved) {
-      rememberRawResolved(lockfileEntry, item.rawResolved.trim());
-    }
+    recordResolved(lockfileEntry, item.rawResolved, Boolean(sanitizedResolved && isRedactedResolvedValue(sanitizedResolved)));
     entries.push(lockfileEntry);
     if (item.unresolvedKind) unresolvedKindByPath.set(safePath, item.unresolvedKind);
 

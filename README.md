@@ -16,6 +16,7 @@ Orvian statically analyzes `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6
 
 - **Zero-config monorepo discovery**: discovers `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` across the repository root and workspace subdirectories (skipping `node_modules`, `.git`, `dist`, and `vendor`). On pull requests, the Action automatically reviews all changed lockfiles and aggregates them into a single report; pass `--lockfile` or `lockfile` to target one file.
 - **Registry and source swaps**: flags dependencies added from or moved to hosts outside `allowed-sources` (default `registry.npmjs.org`), plain `http://`, git, or `file:` sources, and detects tarball paths that disagree with a package's locked name or version.
+- **Same-version location changes**: flags a locked version whose `resolved` URL changes on the same host (another path, a re-escaped name, an added query string), and warns when an entry is newly marked `hasInstallScript` without a version change.
 - **Weakened or modified integrity hashes**: fails when a locked version's `integrity` changes, is removed, gains an alternate hash for the same algorithm, or downgrades to a weaker hash, and verifies public registry entries against npm's published `dist.integrity`.
 - **Informational npm metadata**: surfaces new install scripts, deprecations, and publisher maintainer changes (reported separately from security advisories as informational signals, not evidence of compromise).
 - **OSV advisories**: matches locked versions against published [OSV](https://osv.dev) advisories with dependency introduction paths, fails on newly introduced PR advisories, and flags known advisories that move to an unchecked source rather than marking them resolved.
@@ -51,7 +52,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.1
+      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.2
         with:
           # Optional: omit to auto-discover all changed lockfiles in the PR (including monorepo workspaces)
           compare-base: 'true'
@@ -82,7 +83,7 @@ See [`packages/cli/README.md`](packages/cli/README.md) for all CLI commands and 
 
 - **Strict network allowlist**: default scans only send public package names and versions to `https://api.osv.dev` and `https://registry.npmjs.org`—no Orvian server, account, or API key. Packages from non-public registries or `--exclude-scope` are never sent externally.
 - **Offline mode**: pass `--local-only` (CLI) or `local-only: 'true'` (Action) for zero network requests. Failed or unavailable lookups are reported as partial (exit `2`), never as clean.
-- **Fail-closed credential redaction**: usernames, passwords, query strings, and fragments are stripped from `resolved` URLs before anything is stored or printed, with no hashes or fingerprints kept.
+- **Fail-closed credential redaction**: usernames, passwords, query strings, and fragments are stripped from `resolved` URLs before anything is stored or printed, with no hashes or fingerprints kept. Snapshots record only whether a query string existed, so an added one can be noticed later.
 
 See [SECURITY.md](SECURITY.md) for the full network allowlist, credential-redaction specification, edge cases, and vulnerability reporting process.
 

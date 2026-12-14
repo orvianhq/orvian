@@ -111,6 +111,11 @@ export interface LockfileEntry {
   sourceType: DependencySourceType;
   /** Sanitized resolved URL (credentials/tokens stripped) */
   resolvedUrl?: string;
+  /**
+   * True when the original http(s) resolved URL had a query string or fragment, which the
+   * sanitized value drops (it can hold a token). Only presence is kept, never the content.
+   */
+  resolvedHasQuery?: true;
   integrity?: string;
 }
 
@@ -303,7 +308,9 @@ export type DiffChangeKind =
   | 'maintainers_changed'
   | 'install_script_changed'
   | 'source_changed'
-  | 'integrity_changed';
+  | 'resolved_url_changed'
+  | 'integrity_changed'
+  | 'install_script_flag_added';
 
 export interface DiffChange {
   id: string;

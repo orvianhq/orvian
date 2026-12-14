@@ -2,7 +2,16 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-14
+
+Two same-version lockfile changes that a host comparison cannot show. Found by the ORV-001 synthetic fixture suite (Orvian Research), where 0.2.1 in `--local-only` compare missed 3 of 11 anomaly fixtures; this build flags all 11, with no new alerts on the benign fixtures.
+
+- **Resolved URL changed on the same host (`resolved_url_changed`, security):** a locked version keeps its host but its `resolved` URL changes, for example another tarball path, a differently escaped scoped name (`%2F` vs `/`) or an added or changed query string. Provably equivalent spellings (host case, default port, RFC 3986 percent-encoding of unreserved characters and hex case) are not reported. Fails `orvian compare` and the Action under the existing source check (`--fail-on-source-change` / `fail-on-source-change`); the URL itself is never shown.
+- **Query strings compared without being stored:** the sanitized `resolved` value still drops query strings and fragments. Within one run (the Action's base-branch comparison) they are compared in memory. A snapshot file now records only whether a query or fragment existed (`resolvedHasQuery: true`), never its content, so an added or removed query is seen against a snapshot baseline; a changed query on both sides is not, because nothing of it is stored.
+- **Install-script flag set at the same version (`install_script_flag_added`, security, warning only):** the lockfile newly marks a locked version `hasInstallScript: true`. A published version cannot gain install scripts, so the lockfile changed. Reported as a warning and never fails the check, because regenerating a lockfile on another platform restores this flag on optional platform-specific packages (seen in real repositories by ORV-001). Works with `--local-only`. Snapshots written before this flag was recorded are not compared, so an old baseline cannot produce false reports.
+
+- **Research regression suite:** the 18 ORV-001 synthetic lockfile fixtures (Orvian Research) now run in the core tests (`orv001Synthetic.test.ts`). Every anomaly fixture must be reported and no plain benign fixture may be; the install-script fixture must warn without failing. Run against 0.2.1, the suite fails on exactly the three gaps fixed here.
+- Updated `RELEASED_ACTION_PIN` fallback for local builds to `v0.2.1` (`8e79633`).
 
 ## [0.2.1] - 2026-12-09
 

@@ -112,7 +112,11 @@ function dependency(v: unknown, p: string): DependencyRecord {
         : arr(d.introducedBy, `${p}.introducedBy`).map((c, i) => strList(c, `${p}.introducedBy[${i}]`)),
     dependsOnKeys: strList(d.dependsOnKeys, `${p}.dependsOnKeys`),
     versionCountForPackage: num(d.versionCountForPackage, `${p}.versionCountForPackage`, 1),
-    hasInstallScriptInLockfile: bool(d.hasInstallScriptInLockfile, `${p}.hasInstallScriptInLockfile`, false),
+    // Left unset when a snapshot did not record it, so a comparison never mistakes "not
+    // recorded" for "not set".
+    ...(d.hasInstallScriptInLockfile === undefined
+      ? {}
+      : { hasInstallScriptInLockfile: bool(d.hasInstallScriptInLockfile, `${p}.hasInstallScriptInLockfile`, false) }),
     licenseFromLockfile: optStr(d.licenseFromLockfile, `${p}.licenseFromLockfile`),
     ...(d.unresolvedKind === undefined
       ? {}
@@ -198,6 +202,7 @@ function lockfileEntry(v: unknown, p: string): LockfileEntry {
     version: str(e.version, `${p}.version`),
     sourceType: oneOf(e.sourceType, SOURCE_TYPES, `${p}.sourceType`),
     resolvedUrl: stripUrlCredentials(optStr(e.resolvedUrl, `${p}.resolvedUrl`)),
+    ...(bool(e.resolvedHasQuery, `${p}.resolvedHasQuery`, false) ? { resolvedHasQuery: true as const } : {}),
     integrity: optStr(e.integrity, `${p}.integrity`),
   };
 }

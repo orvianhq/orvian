@@ -162,6 +162,58 @@ function sourceTokens(deps: readonly LockfileEntry[]): { tokens: string; unknown
   return { tokens: Array.from(tokens).sort().join('\u0001'), unknown };
 }
 
+const UNRESERVED_RE = /^[A-Za-z0-9\-._~]$/;
+
+/** Percent-encoding normalised as RFC 3986 allows: hex digits upper-cased, unreserved characters decoded. */
+function normalizePercentEncoding(value: string): string {
+  return value.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) => {
+    const ch = String.fromCharCode(parseInt(hex, 16));
+    return UNRESERVED_RE.test(ch) ? ch : `%${hex.toUpperCase()}`;
+  });
+}
+
+/**
+ * The http(s) resolved URL of an entry in a form where only provably equivalent spellings
+ * compare equal (host case and default port by the URL parser, percent-encoding by RFC 3986).
+ * Undefined for other sources. Kept in memory and never shown: it may still name a private path.
+ */
+function comparableHttpUrl(
+  dep: LockfileEntry,
+): { host: string; url: string; raw?: string; hasQuery: boolean } | undefined {
+  if (dep.sourceType === 'local' || !dep.resolvedUrl || isRedactedResolvedValue(dep.resolvedUrl)) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(dep.resolvedUrl);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  const url = `${parsed.protocol}//${parsed.host}${normalizePercentEncoding(parsed.pathname)}`;
+  // The query and fragment are not in the stored value. Compared only through the raw value
+  // this run parsed, in memory, or else by whether one existed.
+  let raw: string | undefined;
+  const rawValue = rawResolvedOf(dep);
+  if (rawValue) {
+    try {
+      const r = new URL(rawValue);
+      raw = `${normalizePercentEncoding(r.search)}${normalizePercentEncoding(r.hash)}`;
+    } catch {
+      raw = undefined;
+    }
+  }
+  return { host: dependencySource(dep), url, raw, hasQuery: dep.resolvedHasQuery === true };
+}
+
+function sameResolvedUrl(
+  a: NonNullable<ReturnType<typeof comparableHttpUrl>>,
+  b: NonNullable<ReturnType<typeof comparableHttpUrl>>,
+): boolean {
+  if (a.url !== b.url) return false;
+  if (a.raw !== undefined && b.raw !== undefined) return a.raw === b.raw;
+  if (a.hasQuery !== b.hasQuery) return false;
+  return true;
+}
+
 function sourceSet(deps: readonly LockfileEntry[]): string {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(', ');
 }
@@ -401,6 +453,57 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
               : change === 'added-hash'
                 ? `Integrity of ${id} gained another hash for an algorithm it already had, without a version change. npm accepts a tarball that matches any listed hash, so the lockfile no longer pins only the original content.`
                 : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`,
+      });
+    }
+
+    // Same host, same version, different resolved URL: npm downloads another tarball from the
+    // same server (another path, an added query, a re-escaped name). Host changes are reported
+    // above; here only changes the host label cannot show.
+    const reportedUrl = new Set<string>();
+    for (const currDep of currEntries) {
+      const prevDep = previousCopy(prevEntries, currDep);
+      if (!prevDep || prevDep.version !== currDep.version) continue;
+      const before = comparableHttpUrl(prevDep);
+      const after = comparableHttpUrl(currDep);
+      if (!before || !after || before.host !== after.host || sameResolvedUrl(before, after)) continue;
+      const id = `${name}@${currDep.version}`;
+      if (reportedUrl.has(id)) continue;
+      reportedUrl.add(id);
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-url:${id}`,
+        kind: 'resolved_url_changed',
+        classification: 'security',
+        packageName: name,
+        relevantVersion: currDep.version,
+        previousValue: `${before.host} (previous tarball URL)`,
+        currentValue: `${after.host} (different tarball URL)`,
+        observedAt,
+        source: 'lockfile',
+        explanation: `The resolved URL of ${id} changed on the same host without a version change (for example a different path, an added query string or a differently escaped name). npm would download a different URL. The URL is not shown. Check the lockfile diff.`,
+      });
+    }
+
+    // Same version, and the lockfile now marks it as running install scripts. A published
+    // version cannot gain scripts, so the lockfile changed, not the package. Platform-specific
+    // optional entries are often stripped and restored by regeneration, so this is reported
+    // without failing the check. Snapshots that did not record the flag are not compared.
+    for (const currDep of currDeps) {
+      if (currDep.hasInstallScriptInLockfile !== true) continue;
+      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+      if (!prevDep || prevDep.hasInstallScriptInLockfile !== false) continue;
+      const id = `${name}@${currDep.resolvedVersion}`;
+      dependencyChanges.push({
+        id: `dep-his:${id}`,
+        kind: 'install_script_flag_added',
+        classification: 'security',
+        packageName: name,
+        relevantVersion: currDep.resolvedVersion,
+        previousValue: 'hasInstallScript not set',
+        currentValue: 'hasInstallScript: true',
+        observedAt,
+        source: 'lockfile',
+        explanation: `The lockfile now marks ${id} as running install scripts, without a version change. A published npm version cannot gain install scripts, so the lockfile entry changed. Regenerating a lockfile on another platform can restore this flag on optional, platform-specific packages; check that the change is expected.`,
       });
     }
 

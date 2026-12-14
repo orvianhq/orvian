@@ -46,6 +46,10 @@ export interface SourceGateResult {
   integrityChanges: string[];
   /** Changed or newly added packages with a source not in the allowed list */
   disallowedSources: string[];
+  /** "name@version" whose resolved URL changed on the same host at the same version */
+  sameHostUrlChanges: string[];
+  /** "name@version" newly marked hasInstallScript at the same version (reported, never fails) */
+  installScriptFlags: string[];
 }
 
 /**
@@ -59,9 +63,15 @@ export function evaluateSourceGate(
 ): SourceGateResult {
   const integrityChanges: string[] = [];
   const disallowedSources: string[] = [];
+  const sameHostUrlChanges: string[] = [];
+  const installScriptFlags: string[] = [];
   for (const change of diff.dependencyChanges) {
     if (change.kind === 'integrity_changed') {
       integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === 'resolved_url_changed') {
+      sameHostUrlChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === 'install_script_flag_added') {
+      installScriptFlags.push(`${change.packageName}@${change.relevantVersion}`);
     } else if (change.kind === 'source_changed' || change.kind === 'dependency_added') {
       const added = change.kind === 'dependency_added';
       // Workspace links point at code in the repository itself, not at a download source.
@@ -81,7 +91,7 @@ export function evaluateSourceGate(
       }
     }
   }
-  return { integrityChanges, disallowedSources };
+  return { integrityChanges, disallowedSources, sameHostUrlChanges, installScriptFlags };
 }
 
 export interface SourceGateOptions {
@@ -166,6 +176,23 @@ export function runSourceGate(
       level: options.failOnSourceChange ? 'error' : 'warning',
       text: sanitizeText(
         `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(', ')}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ''}`,
+      ),
+    });
+  }
+  if (gate.sameHostUrlChanges.length > 0) {
+    failed ||= options.failOnSourceChange;
+    messages.push({
+      level: options.failOnSourceChange ? 'error' : 'warning',
+      text: sanitizeText(
+        `Resolved URL changed on the same host without a version change, compared with ${wording.baseline}: ${listChanges(gate.sameHostUrlChanges)}. npm would download a different URL for the same version (for example another path or an added query string).${options.failOnSourceChange ? ` ${wording.sourceOff}` : ''}`,
+      ),
+    });
+  }
+  if (gate.installScriptFlags.length > 0) {
+    messages.push({
+      level: 'warning',
+      text: sanitizeText(
+        `Newly marked as running install scripts without a version change, compared with ${wording.baseline}: ${listChanges(gate.installScriptFlags)}. A published npm version cannot gain install scripts, so the lockfile entry changed. Regeneration on another platform can restore this flag on optional packages; check that it is expected. This is reported and does not fail the check.`,
       ),
     });
   }

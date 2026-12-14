@@ -8,7 +8,7 @@ import path from "node:path";
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.2.1",
+  version: "0.2.2",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -1425,6 +1425,18 @@ function rememberRawResolved(entry, raw) {
 function rawResolvedOf(entry) {
   return rawResolvedByEntry.get(entry);
 }
+function recordResolved(entry, raw, redactedWhole) {
+  if (typeof raw !== "string") return;
+  const trimmed = raw.trim();
+  if (redactedWhole) {
+    rememberRawResolved(entry, trimmed);
+    return;
+  }
+  if (/^https?:\/\//i.test(trimmed) && /[?#]/.test(trimmed)) {
+    entry.resolvedHasQuery = true;
+    rememberRawResolved(entry, trimmed);
+  }
+}
 function snapshotEntries(snapshot) {
   if (snapshot.lockfileEntries) return snapshot.lockfileEntries;
   return entriesFromRecords(snapshot.dependencies);
@@ -1545,6 +1557,41 @@ function sourceTokens(deps) {
     }
   }
   return { tokens: Array.from(tokens).sort().join(""), unknown };
+}
+var UNRESERVED_RE = /^[A-Za-z0-9\-._~]$/;
+function normalizePercentEncoding(value) {
+  return value.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex) => {
+    const ch = String.fromCharCode(parseInt(hex, 16));
+    return UNRESERVED_RE.test(ch) ? ch : `%${hex.toUpperCase()}`;
+  });
+}
+function comparableHttpUrl(dep) {
+  if (dep.sourceType === "local" || !dep.resolvedUrl || isRedactedResolvedValue(dep.resolvedUrl)) return void 0;
+  let parsed;
+  try {
+    parsed = new URL(dep.resolvedUrl);
+  } catch {
+    return void 0;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return void 0;
+  const url = `${parsed.protocol}//${parsed.host}${normalizePercentEncoding(parsed.pathname)}`;
+  let raw;
+  const rawValue = rawResolvedOf(dep);
+  if (rawValue) {
+    try {
+      const r = new URL(rawValue);
+      raw = `${normalizePercentEncoding(r.search)}${normalizePercentEncoding(r.hash)}`;
+    } catch {
+      raw = void 0;
+    }
+  }
+  return { host: dependencySource(dep), url, raw, hasQuery: dep.resolvedHasQuery === true };
+}
+function sameResolvedUrl(a, b) {
+  if (a.url !== b.url) return false;
+  if (a.raw !== void 0 && b.raw !== void 0) return a.raw === b.raw;
+  if (a.hasQuery !== b.hasQuery) return false;
+  return true;
 }
 function sourceSet(deps) {
   return Array.from(new Set(deps.map(dependencySource))).sort().join(", ");
@@ -1734,6 +1781,48 @@ function compareSnapshots(previous, current) {
         observedAt,
         source: "lockfile",
         explanation: change === "removed" ? `Integrity of ${id} was removed without a version change. npm can no longer verify the downloaded tarball against the lockfile.` : change === "downgraded" ? `Integrity of ${id} now uses only a weaker hash algorithm, without a version change. The content is no longer pinned by the stronger hash.` : change === "added-hash" ? `Integrity of ${id} gained another hash for an algorithm it already had, without a version change. npm accepts a tarball that matches any listed hash, so the lockfile no longer pins only the original content.` : `Integrity of ${id} changed without a version change. A published npm version cannot change, so the lockfile now points at different content.`
+      });
+    }
+    const reportedUrl = /* @__PURE__ */ new Set();
+    for (const currDep of currEntries) {
+      const prevDep = previousCopy(prevEntries, currDep);
+      if (!prevDep || prevDep.version !== currDep.version) continue;
+      const before = comparableHttpUrl(prevDep);
+      const after = comparableHttpUrl(currDep);
+      if (!before || !after || before.host !== after.host || sameResolvedUrl(before, after)) continue;
+      const id = `${name}@${currDep.version}`;
+      if (reportedUrl.has(id)) continue;
+      reportedUrl.add(id);
+      sourceChanges++;
+      dependencyChanges.push({
+        id: `dep-url:${id}`,
+        kind: "resolved_url_changed",
+        classification: "security",
+        packageName: name,
+        relevantVersion: currDep.version,
+        previousValue: `${before.host} (previous tarball URL)`,
+        currentValue: `${after.host} (different tarball URL)`,
+        observedAt,
+        source: "lockfile",
+        explanation: `The resolved URL of ${id} changed on the same host without a version change (for example a different path, an added query string or a differently escaped name). npm would download a different URL. The URL is not shown. Check the lockfile diff.`
+      });
+    }
+    for (const currDep of currDeps) {
+      if (currDep.hasInstallScriptInLockfile !== true) continue;
+      const prevDep = prevDeps.find((d) => d.resolvedVersion === currDep.resolvedVersion);
+      if (!prevDep || prevDep.hasInstallScriptInLockfile !== false) continue;
+      const id = `${name}@${currDep.resolvedVersion}`;
+      dependencyChanges.push({
+        id: `dep-his:${id}`,
+        kind: "install_script_flag_added",
+        classification: "security",
+        packageName: name,
+        relevantVersion: currDep.resolvedVersion,
+        previousValue: "hasInstallScript not set",
+        currentValue: "hasInstallScript: true",
+        observedAt,
+        source: "lockfile",
+        explanation: `The lockfile now marks ${id} as running install scripts, without a version change. A published npm version cannot gain install scripts, so the lockfile entry changed. Regenerating a lockfile on another platform can restore this flag on optional, platform-specific packages; check that the change is expected.`
       });
     }
     const prevRep = selectRepresentativeMetadata(prevDeps, previous.metadataByKey);
@@ -1935,9 +2024,15 @@ function parseAllowedSources(raw, settingName = "allowed-sources") {
 function evaluateSourceGate(diff, current, allowedSources) {
   const integrityChanges = [];
   const disallowedSources = [];
+  const sameHostUrlChanges = [];
+  const installScriptFlags = [];
   for (const change of diff.dependencyChanges) {
     if (change.kind === "integrity_changed") {
       integrityChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === "resolved_url_changed") {
+      sameHostUrlChanges.push(`${change.packageName}@${change.relevantVersion}`);
+    } else if (change.kind === "install_script_flag_added") {
+      installScriptFlags.push(`${change.packageName}@${change.relevantVersion}`);
     } else if (change.kind === "source_changed" || change.kind === "dependency_added") {
       const added = change.kind === "dependency_added";
       const sources = new Set(
@@ -1951,7 +2046,7 @@ function evaluateSourceGate(diff, current, allowedSources) {
       }
     }
   }
-  return { integrityChanges, disallowedSources };
+  return { integrityChanges, disallowedSources, sameHostUrlChanges, installScriptFlags };
 }
 function listChanges(items) {
   const shown = items.slice(0, MAX_LISTED_CHANGES).join("; ");
@@ -1977,6 +2072,23 @@ function runSourceGate(diff, current, options, wording) {
       level: options.failOnSourceChange ? "error" : "warning",
       text: sanitizeText(
         `Changed or newly added dependencies resolve from a source not in ${wording.allowedSources} (${[...options.allowedSources].join(", ")}): ${listChanges(gate.disallowedSources)}. If the new host is your registry mirror, add it to ${wording.allowedSources}.${options.failOnSourceChange ? ` ${wording.sourceOff}` : ""}`
+      )
+    });
+  }
+  if (gate.sameHostUrlChanges.length > 0) {
+    failed ||= options.failOnSourceChange;
+    messages.push({
+      level: options.failOnSourceChange ? "error" : "warning",
+      text: sanitizeText(
+        `Resolved URL changed on the same host without a version change, compared with ${wording.baseline}: ${listChanges(gate.sameHostUrlChanges)}. npm would download a different URL for the same version (for example another path or an added query string).${options.failOnSourceChange ? ` ${wording.sourceOff}` : ""}`
+      )
+    });
+  }
+  if (gate.installScriptFlags.length > 0) {
+    messages.push({
+      level: "warning",
+      text: sanitizeText(
+        `Newly marked as running install scripts without a version change, compared with ${wording.baseline}: ${listChanges(gate.installScriptFlags)}. A published npm version cannot gain install scripts, so the lockfile entry changed. Regeneration on another platform can restore this flag on optional packages; check that it is expected. This is reported and does not fail the check.`
       )
     });
   }
@@ -2282,9 +2394,7 @@ function finalizeNormalizedLockfile(input) {
       resolvedUrl: sanitizedResolved,
       integrity: item.integrity
     };
-    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && item.rawResolved) {
-      rememberRawResolved(lockfileEntry, item.rawResolved.trim());
-    }
+    recordResolved(lockfileEntry, item.rawResolved, Boolean(sanitizedResolved && isRedactedResolvedValue(sanitizedResolved)));
     entries.push(lockfileEntry);
     if (item.unresolvedKind) unresolvedKindByPath.set(safePath, item.unresolvedKind);
     const lockfileClaim = pendingIssue && pendingIssue.kind !== "unrecognized_registry_tarball" ? { name: item.claimedName, version: item.claimedVersion } : void 0;
@@ -4168,9 +4278,11 @@ function parseNpmPackageLock(rawText, fileName = "package-lock.json") {
       resolvedUrl: sanitizedResolved,
       integrity: typeof entry.integrity === "string" ? entry.integrity : void 0
     };
-    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && typeof entry.resolved === "string") {
-      rememberRawResolved(lockfileEntry, entry.resolved.trim());
-    }
+    recordResolved(
+      lockfileEntry,
+      typeof entry.resolved === "string" ? entry.resolved : void 0,
+      Boolean(sanitizedResolved && isRedactedResolvedValue(sanitizedResolved))
+    );
     entries.push(lockfileEntry);
     const existing = byKey.get(key);
     if (existing) {
