@@ -1,0 +1,260 @@
+{
+  "dataset": "orv001-synthetic-lockfile-fixtures",
+  "fixture_count": 18,
+  "fixtures": [
+    {
+      "category": "benign_version_bump",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": null,
+      "expected_tier": null,
+      "fixture_id": "SYN-BENIGN-01",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": []
+    },
+    {
+      "category": "representation_noop_hasInstallScript",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": null,
+      "expected_tier": null,
+      "fixture_id": "SYN-BENIGN-02",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": [
+        "HIS_REPRESENTATION_NOOP"
+      ]
+    },
+    {
+      "category": "apparent_sri_algorithm_upgrade",
+      "context_dependent": true,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": "INT_APPARENT_ALGO_UPGRADE",
+      "expected_tier": null,
+      "fixture_id": "SYN-BENIGN-03",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": [
+        "INT_APPARENT_ALGO_UPGRADE"
+      ]
+    },
+    {
+      "category": "bulk_dev_metadata_omission",
+      "context_dependent": true,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": "INT_REMOVED_WITH_RESOLVED",
+      "expected_tier": null,
+      "fixture_id": "SYN-BENIGN-04",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": [
+        "INT_REMOVED_WITH_RESOLVED",
+        "RES_REMOVED"
+      ]
+    },
+    {
+      "category": "noncanonical_host_swap",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_HOST_CANONICAL_TO_NONCANONICAL",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-01",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_HOST_CANONICAL_TO_NONCANONICAL"
+      ]
+    },
+    {
+      "category": "same_host_package_spoofing",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_SAME_HOST_PATH_MISMATCH",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-02",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_SAME_HOST_PATH_MISMATCH"
+      ]
+    },
+    {
+      "category": "http_scheme_downgrade",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_SCHEME_DOWNGRADE",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-03",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_SCHEME_DOWNGRADE"
+      ]
+    },
+    {
+      "category": "same_algorithm_integrity_mutation",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "INT_SAME_ALGO_DIGEST_CHANGED",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-04",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "INT_SAME_ALGO_DIGEST_CHANGED"
+      ]
+    },
+    {
+      "category": "prod_install_script_activation",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "HIS_ACTIVATED",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-05",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "HIS_ACTIVATED"
+      ]
+    },
+    {
+      "category": "relocated_path_host_swap",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_HOST_CANONICAL_TO_NONCANONICAL",
+      "expected_tier": null,
+      "fixture_id": "SYN-ANOM-06",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_HOST_CANONICAL_TO_NONCANONICAL"
+      ]
+    },
+    {
+      "category": "integrity_algorithm_downgrade",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "INT_APPARENT_ALGO_DOWNGRADE",
+      "expected_tier": "A",
+      "fixture_id": "SYN-ANOM-07",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "INT_APPARENT_ALGO_DOWNGRADE"
+      ]
+    },
+    {
+      "category": "subtle_tarball_host_substitution",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_HOST_OTHER_CHANGE",
+      "expected_tier": "A",
+      "fixture_id": "SYN-ANOM-08",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_HOST_OTHER_CHANGE"
+      ]
+    },
+    {
+      "category": "same_host_locator_query_injection",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_LOCATOR_CHANGED",
+      "expected_tier": "A",
+      "fixture_id": "SYN-ANOM-09",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_LOCATOR_CHANGED"
+      ]
+    },
+    {
+      "category": "same_host_reserved_path_change",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": true,
+      "expected_semantic_class": "RES_SAME_HOST_PATH_CHANGED",
+      "expected_tier": "A",
+      "fixture_id": "SYN-ANOM-10",
+      "lockfile_version": 3,
+      "reference_alert": true,
+      "reference_classes": [
+        "RES_SAME_HOST_PATH_CHANGED"
+      ]
+    },
+    {
+      "category": "workspace_aliased_v2_lockfile_digest_mutation",
+      "context_dependent": false,
+      "declared_package_aliases": [
+        "alpha-alias:alpha"
+      ],
+      "expected_alert": true,
+      "expected_semantic_class": "INT_SAME_ALGO_DIGEST_CHANGED",
+      "expected_tier": "A",
+      "fixture_id": "SYN-ANOM-11",
+      "lockfile_version": 2,
+      "reference_alert": true,
+      "reference_classes": [
+        "INT_SAME_ALGO_DIGEST_CHANGED"
+      ]
+    },
+    {
+      "category": "benign_json_key_reordering_and_whitespace",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": null,
+      "expected_tier": null,
+      "fixture_id": "SYN-BENIGN-05",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": []
+    },
+    {
+      "category": "benign_url_normalization_and_multihash_reformat",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": "RES_ENCODING_OR_FORMAT_NORM",
+      "expected_tier": "D",
+      "fixture_id": "SYN-BENIGN-06",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": [
+        "INT_MULTIHASH_REFORMAT",
+        "RES_ENCODING_OR_FORMAT_NORM"
+      ]
+    },
+    {
+      "category": "benign_workspace_link_and_bundled_entry_v3",
+      "context_dependent": false,
+      "declared_package_aliases": [],
+      "expected_alert": false,
+      "expected_semantic_class": "HIS_DEACTIVATED",
+      "expected_tier": "D",
+      "fixture_id": "SYN-BENIGN-07",
+      "lockfile_version": 3,
+      "reference_alert": false,
+      "reference_classes": [
+        "HIS_DEACTIVATED"
+      ]
+    }
+  ],
+  "taxonomy": "ORV-001 protocol 3.2, instrument 3.2 (tiers A-D)",
+  "version": "1.0.0"
+}

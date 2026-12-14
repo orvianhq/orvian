@@ -41,6 +41,12 @@ or in the Action: `allowed-sources: registry.npmjs.org,npm.example.com`.
 
 Git, `file:` tarball, and missing `resolved` sources have no host to list, so they fail these two checks. A `resolved` URL that uses plain `http://` counts as a different source from the same host over `https://` (insecure transport) and cannot be listed either, so moving a package to `http://` or adding one from an `http://` URL fails. New workspace links are code in the repository itself and are not checked. Set `--no-fail-on-source-change` / `fail-on-source-change: 'false'` to only warn about both.
 
+### Same-version changes on the same host
+
+**A locked version whose `resolved` URL changes on the same host fails the source check.** The host is allowed, but npm would download a different URL for the same version: another tarball path, a differently escaped scoped name (`@scope%2Fname` vs `@scope/name`) or an added or changed query string. It is reported as `resolved_url_changed` and fails under `--fail-on-source-change` / `fail-on-source-change`. The URL is not shown. Provably equivalent spellings are not reported: host case, an explicit default port, and RFC 3986 percent-encoding equivalences (hex case, encoded unreserved characters). Query strings are never stored; within one run they are compared in memory, and against a snapshot file only an added or removed query is seen.
+
+**A locked version newly marked `hasInstallScript: true` is a warning, never a failure.** A published version cannot gain install scripts, so the lockfile entry changed (`install_script_flag_added`). Regenerating a lockfile on another platform restores this flag on optional, platform-specific packages (for example `fsevents`), which is why it does not fail the check. It works with `--local-only`. A baseline snapshot written before this flag was recorded is not compared.
+
 ### Stronger hash algorithm upgrades
 
 **A stronger hash algorithm that cannot be verified only warns, by default.** npm verifies a tarball against the strongest algorithm in `integrity` only. So when a package keeps its version and its integrity gains a stronger algorithm (`sha1-X` to `sha512-Y`, or to `sha1-X sha512-Y`), the new hash alone decides which content is accepted. Two lockfiles cannot show whether that is a genuine upgrade.

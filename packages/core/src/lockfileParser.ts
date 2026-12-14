@@ -14,7 +14,7 @@ import {
   type ParsedLockfile,
   type SupportedLockfileName,
 } from './lockfileCommon';
-import { rememberRawResolved } from './lockfileEntries';
+import { recordResolved } from './lockfileEntries';
 import { parsePnpmLock } from './pnpmLockfileParser';
 import {
   extractLicenseString,
@@ -451,9 +451,11 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
       resolvedUrl: sanitizedResolved,
       integrity: typeof entry.integrity === 'string' ? entry.integrity : undefined,
     };
-    if (sanitizedResolved && isRedactedResolvedValue(sanitizedResolved) && typeof entry.resolved === 'string') {
-      rememberRawResolved(lockfileEntry, entry.resolved.trim());
-    }
+    recordResolved(
+      lockfileEntry,
+      typeof entry.resolved === 'string' ? entry.resolved : undefined,
+      Boolean(sanitizedResolved && isRedactedResolvedValue(sanitizedResolved)),
+    );
     entries.push(lockfileEntry);
 
     const existing = byKey.get(key);
