@@ -229,6 +229,7 @@ describe('Orvian Node 24 GitHub Action', () => {
           RUNNER_TEMP: dir,
           GITHUB_EVENT_NAME: 'pull_request',
           GITHUB_BASE_REF: 'main',
+          GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
           INPUT_LOCKFILE: 'package-lock.json',
           'INPUT_LOCAL-ONLY': 'true',
           'INPUT_COMPARE-BASE': 'true',
@@ -239,6 +240,11 @@ describe('Orvian Node 24 GitHub Action', () => {
       const text = logs.join('\n');
       expect(text).toMatch(/::error::/);
       expect(text).toMatch(/fetch-depth: 0/);
+      const lead = (await fs.readFile(path.join(dir, 'summary.md'), 'utf8')).split('<details>')[0]!;
+      expect(lead).toMatch(/^## Orvian — Review incomplete \(exit 2\)/);
+      expect(lead).toContain('Base comparison unavailable');
+      expect(lead).toContain('OSV and npm lookups were skipped');
+      expect(lead).not.toContain('New OSV matches: 0');
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
     }

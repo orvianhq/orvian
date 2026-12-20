@@ -16,9 +16,11 @@ import {
   exportSnapshotToJson,
   exportSnapshotToMarkdown,
   exportSnapshotToSarif,
+  mdName,
+  mdText,
   type MultiLockfileReportItem,
 } from '@orvianlabs/core/exporter';
-import { ACTION_GUIDANCE, notCheckedMessage } from '@orvianlabs/core/coverage';
+import { ACTION_GUIDANCE, describeNotChecked, notCheckedMessage } from '@orvianlabs/core/coverage';
 import {
   defaultAllowedSourcesFor,
   parseAllowedSources,
@@ -386,14 +388,6 @@ async function runGitHubActionUnchecked(
     failOnUnverifiedIntegrity ||
     failOnUncheckedAdvisory;
 
-  interface ScannedLockfileTarget {
-    relLockfile: string;
-    current: ScanSnapshot;
-    diff: SnapshotDiff | null;
-    baseUnreadableReason?: string;
-    allowedSources: Set<string>;
-  }
-
   const scannedTargets: ScannedLockfileTarget[] = [];
   const multiMode = lockfileTargets.length > 1;
   const tag = (rel: string, msg: string) => (multiMode ? `[${rel}] ${msg}` : msg);
@@ -414,6 +408,7 @@ async function runGitHubActionUnchecked(
     const allowedSources =
       explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
 
+    let basePartial = false;
     let diff: SnapshotDiff | null = null;
     let baseUnreadableReason: string | undefined;
 
@@ -443,6 +438,7 @@ async function runGitHubActionUnchecked(
               assumePublicUnresolved,
             },
           );
+          basePartial = baseline.status === 'partial';
           diff = compareSnapshots(baseline, current);
         } catch (err) {
           baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
@@ -454,7 +450,7 @@ async function runGitHubActionUnchecked(
       }
     }
 
-    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources });
+    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources, basePartial, messages: [] });
   }
 
   const reportItems: MultiLockfileReportItem[] = scannedTargets.map((t) => ({
@@ -485,10 +481,6 @@ async function runGitHubActionUnchecked(
     writtenSarif = resolvedSarif;
   }
 
-  if (writeSummary && env.GITHUB_STEP_SUMMARY) {
-    await fs.appendFile(env.GITHUB_STEP_SUMMARY, `${mdContent}\n`, 'utf8');
-  }
-
   const totalDeps = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalDependencies, 0);
   const totalVulns = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalVulnerabilities, 0);
   const totalNewAdv = scannedTargets.reduce((sum, t) => sum + (t.diff?.summary.newAdvisories ?? 0), 0);
@@ -511,7 +503,7 @@ async function runGitHubActionUnchecked(
   } else {
     const single = scannedTargets[0]!.current;
     log(
-      `Orvian scanned ${single.stats.totalDependencies} dependencies (${single.stats.totalVulnerabilities} advisories, status: ${single.status}).`,
+      `Orvian scanned ${single.stats.totalDependencies} ${single.stats.totalDependencies === 1 ? 'dependency' : 'dependencies'} (${single.stats.totalVulnerabilities} advisories, status: ${single.status}).`,
     );
   }
 
@@ -519,7 +511,7 @@ async function runGitHubActionUnchecked(
   let hasFailExit1 = false;
   let hasIncompleteExit2 = false;
 
-  for (const { relLockfile, current, diff, baseUnreadableReason, allowedSources } of scannedTargets) {
+  for (const { relLockfile, current, diff, baseUnreadableReason, allowedSources, messages } of scannedTargets) {
     if (diff && diff.summary.sourceChanges > 0) {
       command(
         'warning',
@@ -570,7 +562,10 @@ async function runGitHubActionUnchecked(
         },
         ACTION_GATE_WORDING,
       );
-      for (const message of gate.messages) command(message.level, tag(relLockfile, message.text));
+      for (const message of gate.messages) {
+        command(message.level, tag(relLockfile, message.text));
+        messages.push(message.text);
+      }
       if (gate.failed) {
         hasFailExit1 = true;
         continue;
@@ -624,6 +619,7 @@ async function runGitHubActionUnchecked(
 
     const totalBreaches = countThresholdBreaches(current, failOnRaw, prodOnly);
     if (totalBreaches > 0) {
+      messages.push(`OSV matches at or above ${failOnRaw}: ${totalBreaches}`);
       command(
         'error',
         tag(relLockfile, `Orvian threshold exceeded: ${totalBreaches} advisories at or above "${failOnRaw}".`),
@@ -635,6 +631,7 @@ async function runGitHubActionUnchecked(
     if (diff) {
       const newBreaches = countNewAdvisoryThresholdBreaches(diff, current, failOnNewRaw, prodOnly);
       if (newBreaches > 0) {
+        messages.push(`New OSV matches at or above ${failOnNewRaw}: ${newBreaches}`);
         command(
           'error',
           tag(relLockfile, `Orvian PR threshold exceeded: ${newBreaches} newly introduced advisories at or above "${failOnNewRaw}".`),
@@ -645,7 +642,67 @@ async function runGitHubActionUnchecked(
     }
   }
 
-  if (hasFailExit1) return 1;
-  if (hasIncompleteExit2) return 2;
-  return 0;
+  const code = hasFailExit1 ? 1 : hasIncompleteExit2 ? 2 : 0;
+  if (writeSummary && env.GITHUB_STEP_SUMMARY) {
+    await fs.appendFile(env.GITHUB_STEP_SUMMARY, jobSummary(scannedTargets, code, mdContent), 'utf8');
+  }
+  return code;
+}
+
+interface ScannedLockfileTarget {
+  relLockfile: string;
+  current: ScanSnapshot;
+  diff: SnapshotDiff | null;
+  baseUnreadableReason?: string;
+  allowedSources: Set<string>;
+  basePartial: boolean;
+  messages: string[];
+}
+
+function jobSummary(scannedTargets: ScannedLockfileTarget[], code: 0 | 1 | 2, mdContent: string): string {
+  const findings: string[] = [];
+  const gaps = new Set<string>();
+  const localOnly = scannedTargets[0]?.current.localOnly;
+  if (localOnly) gaps.add('Local-only run. OSV and npm lookups were skipped.');
+  for (const { relLockfile, current, diff, baseUnreadableReason, messages, basePartial } of scannedTargets) {
+    const prefix = scannedTargets.length > 1 ? `${mdName(relLockfile)} — ` : '';
+    const gap = (message: string) => gaps.add(prefix + message);
+    if (baseUnreadableReason) gap('Base comparison unavailable. Check the base ref and fetch-depth: 0.');
+    if (basePartial) gap('Base scan was partial. Advisory changes may be incomplete.');
+    if (current.incompleteReasons?.includes('upstream')) gap('Some OSV or npm lookups failed.');
+    if (current.coverage?.notChecked) gap(`Not checked: ${describeNotChecked(current.coverage)}`);
+    if (current.coverage?.assumedPublic) gap(`Assumed public: ${current.coverage.assumedPublic}`);
+    if (current.coverage?.excludedByScope) gap(`Excluded by scope: ${current.coverage.excludedByScope}`);
+    if (diff?.advisoriesNoLongerChecked?.length) gap(`Advisories no longer checked: ${diff.advisoriesNoLongerChecked.length}`);
+    if (!localOnly && diff?.unavailableMetadataComparisons) gap(`npm metadata comparisons unavailable: ${diff.unavailableMetadataComparisons}`);
+    if (diff?.unverifiedIntegrityUpgrades.length) gap('Stronger integrity hashes could not be verified.');
+    const highlights: string[] = [];
+    if (current.lockfileIssues?.length) highlights.push(`Lockfile source findings: ${current.lockfileIssues.length}`);
+    if (current.vulnerabilities.length) highlights.push(`OSV matches: ${current.vulnerabilities.length}`);
+    if (diff) {
+      const { newAdvisories, sourceChanges, metadataChanges } = diff.summary;
+      if (newAdvisories) highlights.push(`New OSV matches: ${newAdvisories}`);
+      if (sourceChanges) highlights.push(`Source or integrity changes: ${sourceChanges}`);
+      if (metadataChanges) highlights.push(`Informational npm changes: ${metadataChanges}`);
+      if (diff.summary.addedDependencies) highlights.push(`Added: ${diff.summary.addedDependencies}`);
+      if (diff.summary.removedDependencies) highlights.push(`Removed: ${diff.summary.removedDependencies}`);
+      if (diff.summary.versionChanges > 3) highlights.push(`Version changes: ${diff.summary.versionChanges}`);
+      for (const change of diff.dependencyChanges) {
+        if (change.kind === 'version_changed' && diff.summary.versionChanges <= 3) {
+          highlights.push(`${mdName(change.packageName)} ${mdName(change.previousValue)} → ${mdName(change.currentValue)}`);
+        }
+      }
+    }
+    if (highlights.length) findings.push(prefix + highlights.join(' · '));
+    for (const message of messages) findings.push(prefix + mdText(message));
+  }
+
+  const result = ['Passed configured checks', 'Failed configured checks', 'Review incomplete'][code];
+  const compared = scannedTargets.filter((t) => t.diff).length;
+  const scope = compared ? `Lockfiles compared with base: ${compared} of ${scannedTargets.length}.` : 'Inventory only. No base comparison.';
+  const lines = [`## Orvian — ${result} (exit ${code})`, '', scope, ''];
+  for (const finding of findings) lines.push(`- ${finding}`);
+  if (gaps.size) lines.push('', '**Coverage limits**', '', ...Array.from(gaps, (gap) => `- ${gap}`));
+  lines.push('', '<details><summary>Full dependency report</summary>', '', mdContent, '', '</details>', '');
+  return lines.join('\n');
 }

@@ -10,6 +10,40 @@ Review npm, pnpm, and Yarn lockfile changes in every pull request—without inst
 
 > Early development: interfaces may change before 1.0. `@orvianlabs/cli` is the only official package, published with npm provenance from `github.com/orvianhq/orvian`.
 
+## Quick start
+
+Try Orvian on one Renovate or Dependabot PR. Check that the version bump is expected, then look for changes to where packages come from, what pins their contents, and which OSV advisories match.
+
+1. From the repository root with Node.js 22+ and a committed npm, pnpm or Yarn lockfile, preview and install only the workflow.
+
+   ```bash
+   npx @orvianlabs/cli init github --dry-run
+   npx @orvianlabs/cli init github --yes
+   ```
+
+2. Review and merge `.github/workflows/orvian.yml` into the base branch. **Leave `dependency-check` optional** in branch protection, rulesets and any automerge policy. A failed check stays visible during the trial. Keep the pinned actions, read-only permissions, `fetch-depth: 0`, `persist-credentials: false` and `fail-on-new: high`. No extra token or install step is needed in CI.
+3. Open a bot PR that changes a supported lockfile, or rebase an existing one onto the updated base. In **Checks → Orvian / dependency-check**, open the workflow run's **Summary**. A manifest-only PR skips this workflow. A manual run scans the checkout without a PR comparison.
+
+For example, a `package-lock.json` update with mocked OSV and npm responses produced this summary in the local build. The published v0.2.2 pin shows the detailed report directly.
+
+> **Orvian — Passed configured checks (exit 0)**
+>
+> Lockfiles compared with base: 1 of 1.
+>
+> - `ms` `2.1.2` → `2.1.3`
+
+Review coverage limits even on a pass. Expand **Full dependency report** for package paths, advisory IDs, fixes when available and the comparison table. npm install scripts, deprecations and maintainer changes are informational.
+
+| Exit | Meaning with the generated workflow |
+| --- | --- |
+| `0` | Configured checks passed. Lower-severity matches and warnings may remain. |
+| `1` | A policy check failed. Inspect new high or critical OSV matches, lockfile source or integrity findings, and previously matched advisories that can no longer be checked. |
+| `2` | The review could not finish as configured. Check the logs for missing base history, invalid input, unchecked sources or failed lookups. |
+
+**Before requiring the check**, remove the generated `pull_request.paths` filter so every PR creates a check. A skipped workflow can leave a required check pending. With no changed lockfile, the Action falls back to scanning the configured file or discovering workspace lockfiles. Requiring `dependency-check` makes failures block merges without changing what Orvian checks. The Action's own advisory thresholds default to `none`. The generated workflow sets `fail-on-new: high` and keeps the default source and integrity checks.
+
+See [project setup](docs/project-setup.md) for monorepos and optional agent instructions, [Action inputs](action.yml) for configuration and [checks and options](docs/checks-and-options.md) for coverage rules.
+
 ## What it catches
 
 Orvian statically analyzes `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6 and v9), and `yarn.lock` (Classic v1 and Berry YAML) lockfiles and compares pull requests or snapshots against a baseline:
@@ -19,47 +53,10 @@ Orvian statically analyzes `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6
 - **Same-version location changes**: flags a locked version whose `resolved` URL changes on the same host (another path, a re-escaped name, an added query string), and warns when an entry is newly marked `hasInstallScript` without a version change.
 - **Weakened or modified integrity hashes**: fails when a locked version's `integrity` changes, is removed, gains an alternate hash for the same algorithm, or downgrades to a weaker hash, and verifies public registry entries against npm's published `dist.integrity`.
 - **Informational npm metadata**: surfaces new install scripts, deprecations, and publisher maintainer changes (reported separately from security advisories as informational signals, not evidence of compromise).
-- **OSV advisories**: matches locked versions against published [OSV](https://osv.dev) advisories with dependency introduction paths, fails on newly introduced PR advisories, and flags known advisories that move to an unchecked source rather than marking them resolved.
+- **OSV advisories**: matches locked versions against published [OSV](https://osv.dev) advisories with dependency introduction paths, can fail on newly introduced PR advisories, and flags known advisories that move to an unchecked source rather than marking them resolved.
 - **Zero package execution**: never installs, imports, or runs analyzed packages.
 
 An absence of findings does not prove a dependency is safe, and advisory severity is not the same as exploitability. See [docs/checks-and-options.md](docs/checks-and-options.md) for full check behavior, coverage rules, and limitations.
-
-## Quick start
-
-### One-step setup (CLI)
-
-Run in the directory containing your `package-lock.json`, `pnpm-lock.yaml`, or `yarn.lock` (requires Node.js 22+):
-
-```bash
-npx @orvianlabs/cli init
-```
-
-`init` shows one combined diff and asks once to add a pinned `.github/workflows/orvian.yml` workflow and AI coding agent instructions (`CLAUDE.md`, `AGENTS.md`, `.agents/rules/orvian.md`). Pass `--hook` to opt into a Claude Code `Stop` hook. See [docs/project-setup.md](docs/project-setup.md) for details.
-
-### GitHub Action
-
-Pin the action to the full commit SHA of a release from the [releases page](https://github.com/orvianhq/orvian/releases) and keep `fetch-depth: 0` so the base branch lockfile is available for comparison:
-
-```yaml
-permissions:
-  contents: read
-
-jobs:
-  dependency-check:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: orvianhq/orvian@<full-commit-sha> # v0.2.2
-        with:
-          # Optional: omit to auto-discover all changed lockfiles in the PR (including monorepo workspaces)
-          compare-base: 'true'
-          fail-on-new: high
-```
-
-No GitHub token is required. When `lockfile` is omitted on `pull_request` events, the Action detects every changed `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` in the PR diff (including nested workspace lockfiles) and aggregates them into one Markdown summary and Check Run report (plus optional JSON and SARIF outputs). Source and integrity checks fail closed by default. See [`action.yml`](action.yml) and [docs/checks-and-options.md](docs/checks-and-options.md) for all inputs, outputs, and comparison rules.
 
 ## CLI
 
