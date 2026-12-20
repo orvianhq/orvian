@@ -2,6 +2,11 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
+## [0.2.3] - 2026-12-20
+
+- Added a workflow-only quickstart for trying Orvian as an optional pull request check.
+- The Action summary leads with the result, dependency version changes, findings, and coverage limits. The full report remains available below.
+
 ## [0.2.2] - 2026-12-14
 
 Two same-version lockfile changes that a host comparison cannot show. Found by the ORV-001 synthetic fixture suite (Orvian Research), where 0.2.1 in `--local-only` compare missed 3 of 11 anomaly fixtures; this build flags all 11, with no new alerts on the benign fixtures.

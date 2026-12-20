@@ -125,7 +125,7 @@ export function exportSnapshotToJson(
  * Untrusted text as inert Markdown: no control characters or line breaks, HTML
  * metacharacters as entities, Markdown syntax backslash-escaped (safe inside table cells).
  */
-function mdText(value: unknown): string {
+export function mdText(value: unknown): string {
   return sanitizeText(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -136,7 +136,7 @@ function mdText(value: unknown): string {
 const PLAIN_IDENTIFIER_RE = /^[A-Za-z0-9@/._~+:=^ -]*$/;
 
 /** Package names, versions and paths: code formatting when plain, escaped text otherwise. */
-function mdName(value: unknown): string {
+export function mdName(value: unknown): string {
   const text = sanitizeText(value);
   return PLAIN_IDENTIFIER_RE.test(text) && text.length > 0 ? `\`${text}\`` : mdText(text);
 }
