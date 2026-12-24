@@ -21,6 +21,9 @@ export function rawResolvedOf(entry: LockfileEntry): string | undefined {
 export function recordResolved(entry: LockfileEntry, raw: string | undefined, redactedWhole: boolean): void {
   if (typeof raw !== 'string') return;
   const trimmed = raw.trim();
+  // Policy compares the actual authority in memory when an @ in the path
+  // could be mistaken for a credential boundary by conservative redaction.
+  if (trimmed.includes('@')) rememberRawResolved(entry, trimmed);
   if (redactedWhole) {
     rememberRawResolved(entry, trimmed);
     return;

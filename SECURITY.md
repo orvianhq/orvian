@@ -61,7 +61,7 @@ User names, passwords, query strings and fragments are removed from `resolved` v
   - A snapshot file stores only `[redacted]`, so two redacted values can't be compared when one side comes from a snapshot file. `orvian compare` then prints a warning naming the package and exits `2`, unless `--allow-unchecked-sources` is set.
   - Snapshots written by earlier versions may hold `[redacted:<fingerprint>]`. That fingerprint is dropped when the snapshot is read.
 - **scp-style git values keep only the user `git`.** `git@github.com:org/repo.git` is kept as is. Any other user part is removed, such as `ghp_xxxx@` or `user:se/cret@`: everything up to the last `@` before the host goes.
-- **Ordinary values are shown in full.** Scoped package paths (`/@scope/name/-/…`), `host:port` registry URLs, `localhost` and IP-literal hosts display normally.
+- **Ordinary values are shown in full.** Scoped package paths (`/@scope/name/-/…`, including a scope written with percent-encoded unreserved characters such as `/@%6Aridgewell/`; other escapes in a scope are treated as a possible credential boundary), `host:port` registry URLs, `localhost` and IP-literal hosts display normally.
 
 ### Redaction edge cases
 
@@ -69,3 +69,7 @@ Credential stripping fails closed, at the cost of some false source changes:
 
 - **`@` inside a path segment:** an `@` inside a URL path segment, other than a scoped package segment, is taken as the end of a user name and password. For example, `https://npm.example.com/files/a@b/foo-1.0.0.tgz` is read as host `b`. It is then reported as a source change to a host not in `allowed-sources`, which fails by default.
 - **Dotless hosts with scoped packages:** a scoped package on a registry host without a dot is redacted whole, for example `https://verdaccio:4873/@corp/sdk/-/sdk-1.0.0.tgz`. Unscoped packages on such hosts are not affected. Against a snapshot file, such packages can't be compared and `orvian compare` exits `2` unless `--allow-unchecked-sources` is set.
+
+## Offline policy review
+
+The opt-in policy-review Action mode and CLI review command read committed Git objects in standalone checkouts. Original URL values with an @ may be compared in memory to prevent an ambiguous credential boundary from granting registry approval. They are never serialized by policy review. Local reports contain package names, versions, file paths, sanitized host evidence and commit IDs. Keep these reports within the customer access boundary. Only the explicit CLI review --osv option sends eligible identifiers and versions to OSV. See [private setup](docs/pilot.md) for branch protections and cross-repository token isolation.

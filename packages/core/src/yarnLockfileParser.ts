@@ -297,6 +297,9 @@ function parseYarnV1Blocks(rawText: string): YarnV1Block[] {
 
 function parseYarnClassic(rawText: string, fileName: string): ParsedLockfile {
   const blocks = parseYarnV1Blocks(rawText);
+  if (!blocks.length && !/^# yarn lockfile v1\s*$/m.test(rawText)) {
+    throw new LockfileParseError('INVALID_STRUCTURE', 'Expected Yarn Classic lockfile entries.');
+  }
   const rawEntries: NormalizedEntryInput[] = [];
   const pathEdges: Array<[string, string]> = [];
   const descriptorToPath = new Map<string, string>();
@@ -591,9 +594,10 @@ function parseYarnBerry(rawText: string, fileName: string): ParsedLockfile {
 
   for (const rawKey of topKeys) {
     const val = parsed[rawKey];
-    if (!isObj(val)) continue;
     const descriptors = splitYarnDescriptors(rawKey).sort();
-    if (descriptors.length === 0) continue;
+    if (!isObj(val) || !descriptors.length) {
+      throw new LockfileParseError('INVALID_STRUCTURE', 'Malformed Yarn Berry package entry.');
+    }
 
     const resolution = asStr(val.resolution) ?? descriptors[0]!;
     const { name: resName, locator } = splitBerryLocator(resolution);

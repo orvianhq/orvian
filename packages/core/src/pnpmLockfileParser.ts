@@ -284,6 +284,13 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
     );
   }
 
+  // A malformed section must never become an empty, apparently clean inventory.
+  for (const section of ['packages', 'snapshots', 'importers']) {
+    const records = parsed[section];
+    if (records !== undefined && (!isObj(records) || Object.values(records).some((v) => !isObj(v)))) {
+      throw new LockfileParseError('INVALID_STRUCTURE', `Invalid pnpm ${section} mapping.`);
+    }
+  }
   const rawPackages = isObj(parsed.packages) ? parsed.packages : Object.create(null);
   const rawSnapshots = major === 9 && isObj(parsed.snapshots) ? parsed.snapshots : undefined;
 

@@ -38,6 +38,8 @@ import { runLockfileScan } from '@orvianlabs/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
 import type { ScanSnapshot, SnapshotDiff } from '@orvianlabs/core/types';
 
+import { review, markdown, sarif } from '../../packages/cli/src/review';
+
 export interface ActionEnv {
   [key: string]: string | undefined;
 }
@@ -276,6 +278,82 @@ async function runGitHubActionUnchecked(
   const command = (kind: CommandKind, message: string) =>
     log(`::${kind}::${escapeCommandData(message)}`);
 
+  const targets = getInput(env, 'policy-review');
+  if (!targets && getInput(env, 'policy-base')) {
+    command('error', 'policy-base requires policy-review.');
+    return 2;
+  }
+  if (targets) {
+    const pr = env.GITHUB_EVENT_NAME === 'pull_request';
+    if (
+      !['pull_request', 'schedule', 'workflow_dispatch', 'push'].includes(env.GITHUB_EVENT_NAME ?? '') ||
+      (pr && targets !== '.') ||
+      !getBoolInput(env, 'local-only')
+    ) {
+      command(
+        'error',
+        'Policy review requires local-only: true and a supported event. For pull_request use ".".',
+      );
+      return 2;
+    }
+    const failed = (env.ORVIAN_FAILED_CHECKOUTS ?? '').split(/\s+/).filter(Boolean);
+    const report = await review(cwd, targets.split(','), pr ? getInput(env, 'policy-base') : undefined, undefined, failed);
+    const dir = await fs.mkdtemp(path.join(env.RUNNER_TEMP || os.tmpdir(), 'orvian-'));
+    const md = markdown(report);
+    for (const [key, file, content] of [
+      ['json-report', 'report.json', JSON.stringify(report)],
+      ['markdown-report', 'report.md', md],
+      ['sarif-report', 'report.sarif', JSON.stringify(sarif(report))],
+    ] as const) {
+      const dest = path.join(dir, file);
+      await fs.writeFile(dest, content, { flag: 'wx', mode: 0o600 });
+      await appendOutput(env.GITHUB_OUTPUT, key, dest);
+    }
+    await appendOutput(env.GITHUB_OUTPUT, 'scan-status', report.code === 2 ? 'partial' : 'complete');
+    if (env.GITHUB_STEP_SUMMARY) {
+      const notice = '\n\nTruncated. See full report.';
+      const summary = Buffer.byteLength(md) > 950000 ? md.slice(0, 450000) + notice : md;
+      await fs.appendFile(env.GITHUB_STEP_SUMMARY, summary);
+    }
+    for (const repo of report.repositories) {
+      if ('reason' in repo) command('error', repo.name + ' ' + repo.reason);
+      for (const f of repo.findings.slice(0, 10)) {
+        log(
+          '::' +
+            (f.disposition === 'violation' ? 'error' : 'warning') +
+            (repo.name === '.' ? ' file=' + f.file : '') +
+            '::' +
+            escapeCommandData(
+              repo.name +
+                ' ' +
+                f.file +
+                ' ' +
+                f.rule +
+                ' ' +
+                f.severity +
+                ' ' +
+                f.disposition +
+                ' ' +
+                f.package +
+                '@' +
+                f.version +
+                ' ' +
+                f.evidence +
+                ' ' +
+                f.guidance,
+            ),
+        );
+      }
+    }
+    log(
+      'Local policy review: ' +
+        report.complete +
+        '/' +
+        report.repositories.length +
+        ' complete. Advisory lookups skipped.',
+    );
+    return report.code;
+  }
   const explicitLockfileInput = getInput(env, 'lockfile', '');
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();

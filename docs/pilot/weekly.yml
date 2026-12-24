@@ -1,0 +1,53 @@
+name: Weekly lockfile review
+on:
+  schedule:
+    - cron: '17 13 * * 1'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: lockfile-reporting
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: api
+        continue-on-error: true
+        with:
+          repository: example/api
+          path: api
+          token: ${{ secrets.REPORT_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: web
+        continue-on-error: true
+        with:
+          repository: example/web
+          path: web
+          token: ${{ secrets.REPORT_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: orvianhq/orvian@REVIEWED_RELEASE_SHA
+        id: review
+        env:
+          ORVIAN_FAILED_CHECKOUTS: >-
+            ${{ steps.api.outcome != 'success' && 'api' || '' }}
+            ${{ steps.web.outcome != 'success' && 'web' || '' }}
+        with:
+          local-only: 'true'
+          policy-review: >-
+            api${{ vars.API_PREVIOUS && format('@{0}', vars.API_PREVIOUS) || '' }},web${{ vars.WEB_PREVIOUS && format('@{0}', vars.WEB_PREVIOUS) || '' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: "!cancelled() && steps.review.outputs.json-report != ''"
+        with:
+          name: lockfile-policy
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ steps.review.outputs.json-report }}
+            ${{ steps.review.outputs.markdown-report }}
+      - name: Fail incomplete checkout
+        if: "!cancelled() && (steps.api.outcome != 'success' || steps.web.outcome != 'success')"
+        run: exit 2

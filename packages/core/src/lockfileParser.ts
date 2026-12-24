@@ -355,6 +355,7 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
     // matches the folder. Keep it (named by its path) so its dependencies count as direct.
     const isFolderEntry = !pkgPath.includes('node_modules/');
     if (!pathName && !explicitName && entry.link !== true && !isFolderEntry) {
+      skippedInvalidEntries++;
       continue;
     }
 

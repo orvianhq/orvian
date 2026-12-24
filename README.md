@@ -10,6 +10,8 @@ Review npm, pnpm, and Yarn lockfile changes in every pull request—without inst
 
 > Early development: interfaces may change before 1.0. `@orvianlabs/cli` is the only official package, published with npm provenance from `github.com/orvianhq/orvian`.
 
+[Private repository policy review and weekly reporting](docs/pilot.md) · version 0.3.0
+
 ## Quick start
 
 Try Orvian on one Renovate or Dependabot PR. Check that the version bump is expected, then look for changes to where packages come from, what pins their contents, and which OSV advisories match.
@@ -24,7 +26,7 @@ Try Orvian on one Renovate or Dependabot PR. Check that the version bump is expe
 2. Review and merge `.github/workflows/orvian.yml` into the base branch. **Leave `dependency-check` optional** in branch protection, rulesets and any automerge policy. A failed check stays visible during the trial. Keep the pinned actions, read-only permissions, `fetch-depth: 0`, `persist-credentials: false` and `fail-on-new: high`. No extra token or install step is needed in CI.
 3. Open a bot PR that changes a supported lockfile, or rebase an existing one onto the updated base. In **Checks → Orvian / dependency-check**, open the workflow run's **Summary**. A manifest-only PR skips this workflow. A manual run scans the checkout without a PR comparison.
 
-For example, a `package-lock.json` update with mocked OSV and npm responses produced this summary in the local build. The published v0.2.2 pin shows the detailed report directly.
+For example, a `package-lock.json` update with mocked OSV and npm responses produced this summary in the local build.
 
 > **Orvian — Passed configured checks (exit 0)**
 >

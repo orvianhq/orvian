@@ -7,6 +7,12 @@ branding:
   color: 'gray-dark'
 
 inputs:
+  policy-review:
+    description: 'Dedicated offline policy mode. Use . for PRs or comma-separated checkout directories for inventory. Requires local-only. Replaces standard scan inputs and outputs as documented in docs/pilot.md.'
+    required: false
+  policy-base:
+    description: 'Required PR base commit SHA for policy-review.'
+    required: false
   lockfile:
     description: 'Optional relative path to a single lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock). When omitted, automatically discovers and reviews all changed lockfiles in the PR diff (including nested workspace lockfiles), or all workspace lockfiles outside PRs.'
     required: false
