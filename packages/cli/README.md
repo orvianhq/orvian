@@ -1,5 +1,7 @@
 # @orvianlabs/cli
 
+For policy review of committed Git files, use `orvian review markdown .` after committing a version 1 policy. This command defaults to offline analysis. See [setup, schema and weekly reports](https://github.com/orvianhq/orvian/blob/main/docs/pilot.md). Standard scan and init use different options.
+
 Static dependency inventory, OSV advisory matching, npm registry metadata inspection and snapshot comparison for `package-lock.json` (v2 and v3), `pnpm-lock.yaml` (v6 and v9), and `yarn.lock` (Classic v1 and Berry YAML).
 
 `@orvianlabs/cli` is the only official package, published with npm provenance from github.com/orvianhq/orvian.
@@ -75,7 +77,7 @@ npx @orvianlabs/cli init
 
 It looks at the project (lockfile, git repository, `.github/`, agent files) and shows one combined diff of everything it would add, then asks once:
 
-- **`.github/workflows/orvian.yml`**: runs the Orvian Action on every pull request, pinned to the full commit SHA of the release (`orvianhq/orvian@<sha> # v0.2.2`), with `fetch-depth: 0`, `persist-credentials: false` and read-only `permissions: contents: read`. It fails a pull request that adds a high or critical advisory (`fail-on-new: high`) and keeps the Action's default source and integrity checks. If another workflow already uses `orvianhq/orvian`, none is added. An `orvian.yml` that was edited by hand is left alone; one that only differs in its pin is moved to the new release.
+- **`.github/workflows/orvian.yml`**: runs the Orvian Action on pull requests touching a supported lockfile, pinned to the full commit SHA of the release (`orvianhq/orvian@<sha> # v0.2.3`), with `fetch-depth: 0`, `persist-credentials: false` and read-only `permissions: contents: read`. It fails a pull request that adds a high or critical advisory (`fail-on-new: high`) and keeps the Action's default source and integrity checks. If another workflow already uses `orvianhq/orvian`, none is added. An `orvian.yml` that was edited by hand is left alone; one that only differs in its pin is moved to the new release.
 - **Agent instructions**: the same as `orvian init agents` (below), for the agent files that already exist, or for all three if none do.
 - **A Claude Code hook** in `.claude/settings.json`, only with `--hook` (never by default, also not with `--yes`, because it keeps Claude from finishing while the scan fails). It is a `Stop` hook: when Claude is about to finish and `package-lock.json` has uncommitted changes, it runs `npx --yes @orvianlabs/cli@<this version> scan --fail-on high`. If the scan fails, the hook exits `2`, which makes Claude keep working with the scan output. If Claude is already continuing because of a stop hook, the hook lets it stop, so a problem it cannot fix does not loop. Other settings and hooks stay as they were; a settings file Orvian cannot rewrite without changing other lines is left alone, and the hook to add by hand is printed. The hook needs git and a POSIX shell (macOS, Linux, WSL).
 

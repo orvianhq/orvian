@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "allowedSources": ["registry.npmjs.org", "registry.yarnpkg.com"],
+  "minimumIntegrity": "sha512",
+  "blockAt": "medium"
+}

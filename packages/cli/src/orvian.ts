@@ -1,3 +1,4 @@
+import { review, markdown, sarif } from './review';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BRAND } from '@orvianlabs/core/brand';
@@ -86,6 +87,8 @@ Static dependency inventory, vulnerability analysis and snapshot comparison.
 
 Usage:
   orvian scan [options]
+  orvian review json|markdown --osv [--exclude-scope LIST] DIR ...  (queries OSV)
+  orvian review json|markdown|sarif [--base SHA] DIR[@previousSHA] ...  (offline, committed HEAD and .orvian.json)
   orvian snapshot [options]
   orvian compare <baseline.json> [current.json | --lockfile <path>] [options]
   orvian diff <baseline.json> [current.json | --lockfile <path>] [options]
@@ -183,7 +186,7 @@ function reportLockfileIssues(snapshot: ScanSnapshot, io: CliIo): boolean {
   const count = snapshot.lockfileIssues?.length ?? 0;
   if (count === 0) return false;
   io.stderr(
-    `Lockfile source findings: ${count}. The lockfile does not match what npm would install; see the report.\n`,
+    `Lockfile source findings: ${count}. Review the reported entries against trusted registry metadata before merging.\n`,
   );
   return true;
 }
@@ -440,6 +443,34 @@ export async function runCli(
 ): Promise<number> {
   const cwd = io.cwd ?? process.cwd();
 
+  if (argv[0] === 'review') {
+    try {
+      const [, format, ...dirs] = argv;
+      if (!format || !['json', 'markdown', 'sarif'].includes(format))
+        throw new Error('Expected review json|markdown|sarif DIR ...');
+      const online = dirs[0] === '--osv';
+      if (online) dirs.shift();
+      if (online && format === 'sarif') throw new Error('Use json or markdown for OSV inventory.');
+      const hasExclusions = online && dirs[0] === '--exclude-scope';
+      const excluded = hasExclusions ? dirs.splice(0, 2)[1] : '';
+      if (hasExclusions && (!excluded || !excluded.split(',').every(
+        (s) => /^@?[a-z0-9_~][a-z0-9._~-]*$/i.test(s.trim()),
+      ))) throw new Error('Expected comma-separated scopes or package prefixes. No lookup performed.');
+      const compare = !online && dirs[0] === '--base';
+      const report = compare
+        ? await review(cwd, dirs.slice(2), dirs[1] ?? '')
+        : await review(cwd, dirs, undefined, online ? normalizeExcludedNamespaces(excluded) : undefined);
+      io.stdout(
+        format === 'markdown'
+          ? markdown(report)
+          : JSON.stringify(format === 'json' ? report : sarif(report)) + '\n',
+      );
+      return report.code;
+    } catch (err) {
+      io.stderr(err instanceof Error ? err.message + '\n' : 'Review failed.\n');
+      return 2;
+    }
+  }
   let parsed: ParsedArgs;
   try {
     parsed = parseArgv(argv);

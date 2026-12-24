@@ -55,6 +55,7 @@ jobs:
           REQUESTED: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          [[ "$REQUESTED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release version"; exit 1; }
           PKG_VERSION="$(node -p "require('./packages/cli/package.json').version")"
           if [ "$PKG_VERSION" != "$REQUESTED" ]; then
             echo "::error::packages/cli/package.json is $PKG_VERSION, not $REQUESTED"
@@ -81,6 +82,7 @@ jobs:
           ORVIAN_ACTION_SHA: ${{ github.sha }}
         run: |
           npm run build
+          git diff --exit-code -- action/dist/index.mjs
           grep -Fq "$ORVIAN_ACTION_SHA" packages/cli/dist/orvian.mjs \
             || { echo "::error::The built CLI does not pin $ORVIAN_ACTION_SHA"; exit 1; }
 

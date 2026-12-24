@@ -2,6 +2,13 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
+## [0.3.0] - Release candidate
+
+- Add offline review of committed npm, pnpm and Yarn lockfiles with versioned policies, scoped exceptions, annotations and JSON, Markdown and SARIF reports.
+- Compare against trusted PR policy and aggregate selected local checkouts with optional history. OSV inventory requires explicit CLI opt-in.
+- Reject malformed package mappings and ambiguous source approvals. Correct encoded npm scope handling.
+- Keep optional Checks publishing off pull requests. Provide private setup and rollback instructions in docs/pilot.md.
+
 ## [0.2.3] - 2026-12-20
 
 - Added a workflow-only quickstart for trying Orvian as an optional pull request check.

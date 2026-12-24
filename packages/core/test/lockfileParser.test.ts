@@ -310,6 +310,22 @@ describe('security and GitHub import helpers', () => {
     expect(stripUrlCredentials('file://alice:s3c/ret@host/pkg.tgz')).toBe('file://host/pkg.tgz');
   });
 
+  it('reads a scope with percent-encoded unreserved letters as a path, not as userinfo (OLTB B05)', () => {
+    // "@%6Aridgewell/" names the same scope as "@jridgewell/". 0.2.2 and earlier read the "@"
+    // as the end of a password and reported the host as "%6Aridgewell".
+    expect(
+      stripUrlCredentials('https://registry.npmjs.org/@%6Aridgewell/gen-mapping/-/gen-mapping-0.3.5.tgz'),
+    ).toBe('https://registry.npmjs.org/@%6Aridgewell/gen-mapping/-/gen-mapping-0.3.5.tgz');
+    // Credentials in front of such a scope are still removed.
+    expect(
+      stripUrlCredentials('https://user:s3c/ret@npm.example.com/@%63orp/sdk/-/sdk-1.0.0.tgz'),
+    ).toBe('https://npm.example.com/@%63orp/sdk/-/sdk-1.0.0.tgz');
+    // An escape that is not an unreserved character does not start a scope segment.
+    expect(stripUrlCredentials('https://u:abc/@%40corp/sdk/-/sdk-1.0.0.tgz')).not.toMatch(/abc/);
+    // The ambiguous form stays redacted whole.
+    expect(stripUrlCredentials('https://u:abc/@%6Aridgewell/x/-/x-1.0.0.tgz')).toMatch(/^https:\/\/\[redacted\]$/);
+  });
+
   it('redacts the whole value when a credential could end at a scope-style @ (ambiguous authority)', () => {
     const redacted = /^https:\/\/\[redacted\]$/;
     const ambiguous = [

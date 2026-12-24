@@ -186,7 +186,7 @@ export function exportSnapshotToMarkdown(
     lines.push('## Lockfile Source Findings');
     lines.push('');
     lines.push(
-      'These lockfile entries do not agree with what npm would install. Review them before merging.',
+      'These signals warrant review. Verify the package identity and digest against trusted registry metadata before merging.',
     );
     lines.push('');
     lines.push('| Finding | Lockfile path | Lockfile says | Resolved / registry |');
@@ -427,7 +427,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
       rulesById.set(ruleId, {
         id: ruleId,
         name: issue.kind,
-        shortDescription: { text: 'Lockfile entry does not match what npm would install' },
+        shortDescription: { text: 'Review package identity and integrity against trusted registry metadata' },
         properties: { tags: ['security', 'dependency', 'lockfile'] },
       });
     }
@@ -436,7 +436,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
       level: 'error',
       message: { text: issue.message },
       locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
-      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual },
+      properties: { packageKey: issue.packageKey, lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual },
     });
   }
 

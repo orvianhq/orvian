@@ -1,14 +1,14 @@
 // action/src/index.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync as execFileSync2 } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 
 // packages/core/src/brand.ts
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.2.3",
+  version: "0.3.0",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -61,7 +61,7 @@ var SCHEME_WITH_SLASHES_RE = /^[a-z][a-z0-9+.-]+:[/\\]+/i;
 var SPECIAL_SCHEME_NO_SLASH_RE = /^(?:https?|wss?|ftp):(?![/\\])/i;
 var PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
 var NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
-var SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
+var SCOPE_SEGMENT_RE = /^@(?:[a-z0-9-~]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a]|2[de]|5f|7e))(?:[a-z0-9-._~]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a]|2[de]|5f|7e))*(?:\/|%2f)/i;
 var PLAIN_AUTHORITY_RE = /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
 var SCP_HOST_RE = /^[A-Za-z0-9.-]+:(?![/\\])/;
 var NON_PORT_COLON_RE = /:(?!\d+[/\\])/;
@@ -732,7 +732,7 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     lines.push("## Lockfile Source Findings");
     lines.push("");
     lines.push(
-      "These lockfile entries do not agree with what npm would install. Review them before merging."
+      "These signals warrant review. Verify the package identity and digest against trusted registry metadata before merging."
     );
     lines.push("");
     lines.push("| Finding | Lockfile path | Lockfile says | Resolved / registry |");
@@ -881,9 +881,9 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
 }
 function advisoryCountText(stats) {
   const unique = stats.uniqueAdvisories ?? stats.totalVulnerabilities;
-  const counts = stats.uniqueAdvisorySeverityCounts ?? stats.severityCounts;
+  const counts2 = stats.uniqueAdvisorySeverityCounts ?? stats.severityCounts;
   const matches = unique !== stats.totalVulnerabilities ? `, matched ${stats.totalVulnerabilities} times across package versions` : "";
-  return `${unique} ${unique === 1 ? "advisory" : "advisories"}${matches} (critical: ${counts.critical}, high: ${counts.high}, medium: ${counts.medium}, low: ${counts.low})`;
+  return `${unique} ${unique === 1 ? "advisory" : "advisories"}${matches} (critical: ${counts2.critical}, high: ${counts2.high}, medium: ${counts2.medium}, low: ${counts2.low})`;
 }
 function sarifLevel(severity) {
   if (severity === "critical" || severity === "high") return "error";
@@ -943,7 +943,7 @@ function exportSnapshotToSarif(snapshot) {
       rulesById.set(ruleId, {
         id: ruleId,
         name: issue.kind,
-        shortDescription: { text: "Lockfile entry does not match what npm would install" },
+        shortDescription: { text: "Review package identity and integrity against trusted registry metadata" },
         properties: { tags: ["security", "dependency", "lockfile"] }
       });
     }
@@ -952,10 +952,10 @@ function exportSnapshotToSarif(snapshot) {
       level: "error",
       message: { text: issue.message },
       locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
-      properties: { lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual }
+      properties: { packageKey: issue.packageKey, lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual }
     });
   }
-  const sarif = {
+  const sarif2 = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
     runs: [
@@ -983,7 +983,7 @@ function exportSnapshotToSarif(snapshot) {
       }
     ]
   };
-  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
+  return JSON.stringify(sarif2, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
 function exportMultiLockfileToJson(items, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
   const lockfiles = items.map((item) => ({
@@ -1068,12 +1068,12 @@ function exportMultiLockfileToSarif(items) {
       }
     };
   });
-  const sarif = {
+  const sarif2 = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
     runs
   };
-  return JSON.stringify(sarif, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
+  return JSON.stringify(sarif2, (_key, value) => typeof value === "string" ? sanitizeText(value) : value, 2);
 }
 
 // packages/core/src/cvss.ts
@@ -1428,6 +1428,7 @@ function rawResolvedOf(entry) {
 function recordResolved(entry, raw, redactedWhole) {
   if (typeof raw !== "string") return;
   const trimmed = raw.trim();
+  if (trimmed.includes("@")) rememberRawResolved(entry, trimmed);
   if (redactedWhole) {
     rememberRawResolved(entry, trimmed);
     return;
@@ -1444,9 +1445,9 @@ function snapshotEntries(snapshot) {
 function entriesFromRecords(dependencies) {
   const entries = [];
   for (const dep of dependencies) {
-    for (const path2 of dep.paths) {
+    for (const path3 of dep.paths) {
       entries.push({
-        path: path2,
+        path: path3,
         key: dep.key,
         name: dep.name,
         version: dep.resolvedVersion,
@@ -3209,6 +3210,12 @@ function parsePnpmLock(rawText, fileName = "pnpm-lock.yaml") {
       `Unsupported pnpm lockfile format (${found}). ${BRAND.name} supports pnpm-lock.yaml versions 6 and 9.`
     );
   }
+  for (const section of ["packages", "snapshots", "importers"]) {
+    const records = parsed[section];
+    if (records !== void 0 && (!isObj(records) || Object.values(records).some((v) => !isObj(v)))) {
+      throw new LockfileParseError("INVALID_STRUCTURE", `Invalid pnpm ${section} mapping.`);
+    }
+  }
   const rawPackages = isObj(parsed.packages) ? parsed.packages : /* @__PURE__ */ Object.create(null);
   const rawSnapshots = major === 9 && isObj(parsed.snapshots) ? parsed.snapshots : void 0;
   const packageKeys = Object.keys(rawPackages).sort();
@@ -3693,6 +3700,9 @@ function parseYarnV1Blocks(rawText) {
 }
 function parseYarnClassic(rawText, fileName) {
   const blocks = parseYarnV1Blocks(rawText);
+  if (!blocks.length && !/^# yarn lockfile v1\s*$/m.test(rawText)) {
+    throw new LockfileParseError("INVALID_STRUCTURE", "Expected Yarn Classic lockfile entries.");
+  }
   const rawEntries = [];
   const pathEdges = [];
   const descriptorToPath = /* @__PURE__ */ new Map();
@@ -3901,9 +3911,10 @@ function parseYarnBerry(rawText, fileName) {
   let projectVersion;
   for (const rawKey of topKeys) {
     const val = parsed[rawKey];
-    if (!isObj2(val)) continue;
     const descriptors = splitYarnDescriptors(rawKey).sort();
-    if (descriptors.length === 0) continue;
+    if (!isObj2(val) || !descriptors.length) {
+      throw new LockfileParseError("INVALID_STRUCTURE", "Malformed Yarn Berry package entry.");
+    }
     const resolution = asStr2(val.resolution) ?? descriptors[0];
     const { name: resName, locator } = splitBerryLocator(resolution);
     const parsedDescs = descriptors.map(parseYarnDescriptor);
@@ -4209,6 +4220,7 @@ function parseNpmPackageLock(rawText, fileName = "package-lock.json") {
     const explicitName = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : void 0;
     const isFolderEntry = !pkgPath.includes("node_modules/");
     if (!pathName && !explicitName && entry.link !== true && !isFolderEntry) {
+      skippedInvalidEntries++;
       continue;
     }
     const claimedName = explicitName ?? pathName ?? pkgPath;
@@ -5593,6 +5605,463 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   return finalSnapshot;
 }
 
+// packages/cli/src/review.ts
+import { execFileSync } from "node:child_process";
+import { lstatSync } from "node:fs";
+import path from "node:path";
+
+// packages/core/src/policy.ts
+var rules = {
+  source: [
+    "high",
+    "Source is outside approved HTTPS registries. Verify the mirror or restore the registry URL."
+  ],
+  integrity: [
+    "high",
+    "Missing or weak integrity pin. Regenerate from a trusted registry and inspect the digest."
+  ],
+  script: ["medium", "Install or build flag recorded. Review lifecycle code in isolation before approval."],
+  mismatch: [
+    "high",
+    "Lockfile inconsistency. Compare the tarball identity and digest with a trusted publication."
+  ],
+  changed: [
+    "high",
+    "Same-version integrity changed or cannot be verified. Restore the original pin and investigate."
+  ],
+  path: ["medium", "Same-version URL changed on the same host. Verify the tarball path and redirects."],
+  removed: ["high", "Lockfile removed. Confirm the migration and restore coverage before merging."]
+};
+var safeFile = /^(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]*\/)*(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$/;
+var versionPattern = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?$/;
+function check(ok, field) {
+  if (!ok) throw new Error("Invalid .orvian.json: " + field);
+}
+function parsePolicy(raw) {
+  check(raw.length <= 65536, "maximum 64 KiB");
+  let p;
+  try {
+    p = JSON.parse(raw);
+  } catch {
+    throw new Error("Invalid .orvian.json: expected JSON");
+  }
+  check(p && typeof p === "object" && p.version === 1, "version must be 1");
+  check(
+    Object.keys(p).every(
+      (k) => ["version", "allowedSources", "deniedSources", "minimumIntegrity", "blockAt", "exceptions"].includes(k)
+    ),
+    "unknown setting"
+  );
+  check(["present", "sha512"].includes(p.minimumIntegrity), "minimumIntegrity expected present or sha512");
+  check(["high", "medium", "none"].includes(p.blockAt), "blockAt expected high, medium or none");
+  for (const field of ["allowedSources", "deniedSources"]) {
+    const hosts = p[field];
+    if (hosts === void 0) continue;
+    check(
+      Array.isArray(hosts) && hosts.length && hosts.every((h) => {
+        if (typeof h !== "string" || !/^[a-z0-9.-]+(:[0-9]+)?$/.test(h) || h.includes("..") || h.split(":")[0].split(".").some((label) => label.length > 63 || label.startsWith("-") || label.endsWith("-")))
+          return false;
+        try {
+          return parseAllowedSources(h).has(h) && new URL("https://" + h).host === h;
+        } catch {
+          return false;
+        }
+      }),
+      field + " requires canonical lowercase hosts"
+    );
+  }
+  check(
+    p.exceptions === void 0 || Array.isArray(p.exceptions) && p.exceptions.length <= 100,
+    "exceptions expected array of up to 100 entries"
+  );
+  let keys = Object.keys(p).length;
+  for (const e of p.exceptions ?? []) {
+    check(
+      e && Object.keys(e).length === 5 && ["script", "integrity"].includes(e.rule) && typeof e.package === "string" && isValidNpmPackageName(e.package) && typeof e.version === "string" && versionPattern.test(e.version) && typeof e.file === "string" && safeFile.test(e.file) && typeof e.reason === "string" && e.reason.trim().length >= 10,
+      "exception needs script/integrity, exact package, version, file and reason (10+ characters)"
+    );
+    keys += 5;
+  }
+  check((raw.match(/"(?:[^"\\]|\\.)*"\s*:/g) ?? []).length === keys, "duplicate keys");
+  return p;
+}
+function evaluatePolicy(policy, file, current, base) {
+  const findings = /* @__PURE__ */ new Map();
+  function add(rule, name, version, evidence) {
+    const [severity, guidance] = rules[rule];
+    const exempt = policy.exceptions?.some(
+      (e) => e.rule === rule && e.file === file && e.package === name && e.version === version
+    );
+    const disposition = exempt ? "excepted" : policy.blockAt === "none" || severity === "medium" && policy.blockAt === "high" ? "advisory" : "violation";
+    const signal = rule === "script" || rule === "mismatch" || rule === "path" ? "review signal" : "policy condition";
+    const item = {
+      file,
+      signal,
+      rule: "orvian/" + rule,
+      package: isValidNpmPackageName(name) ? name : "[unknown]",
+      version: versionPattern.test(version) ? version : "[unknown]",
+      severity,
+      disposition,
+      evidence,
+      guidance
+    };
+    findings.set(JSON.stringify(item), item);
+  }
+  if (!current) add("removed", "", "", "Absent from HEAD");
+  else {
+    const allow = new Set(
+      policy.allowedSources ?? defaultAllowedSourcesFor(current.lockfileFormat).split(",")
+    );
+    const deny = new Set(policy.deniedSources);
+    const prior = new Map(base ? snapshotEntries(base).map((e) => [e.path, e]) : []);
+    for (const e of snapshotEntries(current)) {
+      if (e.sourceType === "local") {
+        const old = prior.get(e.path);
+        if (old && old.sourceType !== "local")
+          add("source", e.name, e.version, "Registry or external entry replaced by workspace link");
+        else if (e.resolvedUrl && (/^(?:https?:|git(?:\+[^:]+)?:|file:|[/\\]|[a-z]:)/i.test(e.resolvedUrl) || current.lockfileFormat === "npm" && e.resolvedUrl.split(/[/\\]/).includes("..")))
+          add("source", e.name, e.version, "Unexpected external target on workspace link");
+        continue;
+      }
+      let host = "";
+      try {
+        const url = new URL(e.resolvedUrl ?? "");
+        const original = rawResolvedOf(e);
+        if ((!original || new URL(original).origin === url.origin) && url.protocol === "https:" && ["registry", "private-registry"].includes(e.sourceType))
+          host = url.host;
+      } catch {
+      }
+      if (!host || !allow.has(host) || deny.has(host))
+        add(
+          "source",
+          e.name,
+          e.version,
+          host && /^[a-z0-9.:-]{1,255}$/.test(host) ? "Unapproved host " + host : "Missing, insecure or non-registry source"
+        );
+      const hashes = e.integrity?.trim().split(/\s+/) ?? [];
+      const strong = hashes.some((h) => /^sha512-[A-Za-z0-9+/]{86}==$/.test(h));
+      if (!strong && (policy.minimumIntegrity === "sha512" || !hashes.some(
+        (h) => /^(sha1-[A-Za-z0-9+/]{27}=|sha256-[A-Za-z0-9+/]{43}=|sha384-[A-Za-z0-9+/]{64})$/.test(h)
+      )))
+        add("integrity", e.name, e.version, "Required pin: " + policy.minimumIntegrity);
+    }
+    const deps = new Map(current.dependencies.map((d) => [d.key, d]));
+    for (const d of current.dependencies)
+      if (d.hasInstallScriptInLockfile)
+        add(
+          "script",
+          d.name,
+          d.resolvedVersion,
+          current.lockfileFormat === "pnpm" ? "requiresBuild" : "hasInstallScript"
+        );
+    for (const issue of current.lockfileIssues ?? []) {
+      const dep = deps.get(issue.packageKey);
+      add("mismatch", dep?.name ?? "", dep?.resolvedVersion ?? "", issue.kind);
+    }
+    if (base) {
+      const diff = compareSnapshots(base, current);
+      for (const change of diff.dependencyChanges) {
+        if (change.kind === "integrity_changed" || change.kind === "resolved_url_changed")
+          add(
+            change.kind === "integrity_changed" ? "changed" : "path",
+            change.packageName,
+            change.relevantVersion,
+            change.kind
+          );
+      }
+      for (const d of diff.unverifiedIntegrityUpgrades)
+        add("changed", d.packageName, d.version, "Unverified upgrade");
+    }
+  }
+  return [...findings.keys()].sort().map((k) => findings.get(k));
+}
+
+// packages/cli/src/review.ts
+var CoverageError = class extends Error {
+};
+function fail(reason) {
+  throw new CoverageError(reason);
+}
+function tree(cwd, ref) {
+  function git(limit, ...args) {
+    try {
+      return execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: limit,
+        timeout: 15e3,
+        stdio: ["ignore", "pipe", "ignore"],
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_NO_REPLACE_OBJECTS: "1",
+          GIT_ALLOW_PROTOCOL: ""
+        }
+      });
+    } catch {
+      return fail("Git read failed. Check checkout access, full history and input size.");
+    }
+  }
+  if (!lstatSync(path.join(cwd, ".git"), { throwIfNoEntry: false })?.isDirectory())
+    fail("Expected a standalone Git checkout. Check repository access and credentials.");
+  const commit = git(128, "rev-parse", "--verify", ref + "^{commit}").trim();
+  if (!sha.test(commit)) fail("Invalid commit.");
+  const entries = /* @__PURE__ */ new Map();
+  for (const line of git(8 * 1024 * 1024, "ls-tree", "-rz", commit).split("\0")) {
+    if (!line) continue;
+    const tab = line.indexOf("	");
+    const file = line.slice(tab + 1);
+    if (file !== ".orvian.json" && !isSupportedLockfileName(path.posix.basename(file))) continue;
+    const [mode, , oid] = line.slice(0, tab).split(" ");
+    if (!oid || !["100644", "100755"].includes(mode) || file !== ".orvian.json" && (!safeFile.test(file) || file.length > 220))
+      fail("Unsupported lockfile path or symbolic link. Use ordinary files and simple relative paths.");
+    entries.set(file, oid);
+    if (entries.size - (entries.has(".orvian.json") ? 1 : 0) > 50)
+      fail("More than 50 lockfiles. Split the review.");
+  }
+  function read(file, limit) {
+    const oid = entries.get(file);
+    if (!oid) return fail("Missing .orvian.json. Commit policy to the trusted branch first.");
+    return git(limit, "cat-file", "blob", oid);
+  }
+  return {
+    commit,
+    files: [...entries.keys()].filter((f) => f !== ".orvian.json"),
+    policy: () => parsePolicy(read(".orvian.json", 65536)),
+    read
+  };
+}
+function advisoryCoverage(excludeNamespaces) {
+  const cache = new RequestCache({ persistence: null });
+  const summary = {
+    status: "complete",
+    eligible: 0,
+    unchecked: 0,
+    excluded: 0,
+    counts: { critical: 0, high: 0, medium: 0, low: 0, unknown: 0 },
+    matches: []
+  };
+  async function check2(file, snapshot) {
+    const coverage = computeCoverage(snapshot.dependencies, excludeNamespaces);
+    summary.eligible += coverage.checked;
+    summary.unchecked += coverage.notChecked;
+    summary.excluded += coverage.excludedByScope;
+    const result = await queryOsvVulnerabilities(snapshot.dependencies, { cache, excludeNamespaces });
+    if (result.status !== "ok" || coverage.notChecked || coverage.excludedByScope) summary.status = "partial";
+    for (const v of result.findings) {
+      if (summary.matches.length >= 5e3) fail("Over 5000 OSV matches. Split the review.");
+      summary.counts[v.severity]++;
+      summary.matches.push({
+        file,
+        id: /^[A-Za-z0-9._-]{3,128}$/.test(v.id) ? v.id : "[unknown]",
+        package: v.packageName,
+        version: /^[a-zA-Z0-9.+_-]+$/.test(v.packageVersion) ? v.packageVersion : "[unknown]",
+        severity: v.severity
+      });
+    }
+  }
+  return { check: check2, summary };
+}
+async function inventory(head, policy, base, osv) {
+  let remaining = 48 * 1024 * 1024;
+  const findings = [];
+  for (const file of [.../* @__PURE__ */ new Set([...head.files, ...base?.files ?? []])].sort()) {
+    async function scan(t) {
+      if (!t?.files.includes(file)) return;
+      if (remaining <= 0) fail("Review exceeds 48 MiB.");
+      const raw = t.read(file, Math.min(remaining, MAX_LOCKFILE_BYTES));
+      remaining -= Buffer.byteLength(raw);
+      if (remaining < 0) fail("Review exceeds 48 MiB.");
+      try {
+        const result = await runLockfileScan(raw, path.basename(file), { localOnly: true });
+        if (file.endsWith("package-lock.json") && result.lockfileFormat !== "npm")
+          fail("Unexpected file format");
+        if (result.warnings.some((w) => w.startsWith("Skipped "))) fail("Skipped entries");
+        return result;
+      } catch {
+        return fail("Malformed or unsupported lockfile: " + file);
+      }
+    }
+    const current = await scan(head);
+    if (current && osv) await osv.check(file, current);
+    const items = evaluatePolicy(policy, file, current, await scan(base));
+    if (items.length + findings.length > 5e3) fail("Over 5000 findings. Split the review.");
+    findings.push(...items);
+  }
+  return findings;
+}
+function counts(items) {
+  return {
+    high: items.filter((f) => f.severity === "high").length,
+    medium: items.filter((f) => f.severity === "medium").length
+  };
+}
+function difference(items, other) {
+  const identity = (f) => JSON.stringify([f.file, f.rule, f.package, f.version, f.evidence, f.disposition]);
+  const seen = new Set(other.map(identity));
+  return items.filter((f) => !seen.has(identity(f)));
+}
+var sha = /^[a-f0-9]{40}$/;
+async function review(cwd, aliases, prBase, excludeNamespaces, failedCheckouts = []) {
+  if (prBase && excludeNamespaces) fail("OSV inventory cannot run on PRs.");
+  if (prBase !== void 0 && !sha.test(prBase)) fail("Expected the full PR base commit SHA.");
+  if (!aliases.length || aliases.length > 25 || new Set(aliases.map((a) => a.split("@")[0])).size !== aliases.length)
+    fail("List 1\u201325 distinct checkout directories.");
+  const repositories = [];
+  for (const spec of aliases) {
+    if (!/^(?:[.]|[A-Za-z0-9_][A-Za-z0-9._-]{0,99})(?:@[0-9a-f]{40})?$/.test(spec) || prBase && spec.includes("@"))
+      fail("Expected a simple checkout directory with optional @previousCommitSHA.");
+  }
+  const names = new Set(aliases.map((a) => a.split("@")[0]));
+  if (failedCheckouts.some((name) => !names.has(name)))
+    fail("Checkout failure list must match configured aliases.");
+  for (const spec of [...aliases].sort()) {
+    const [name, previous] = spec.split("@");
+    if (!name) fail("Missing checkout directory.");
+    const dir = path.resolve(cwd, name);
+    const empty = { name, files: [], findings: [], counts: null, compliance: "unknown", history: null };
+    try {
+      if (failedCheckouts.includes(name)) {
+        fail("Checkout failed. Verify token expiry, repository selection and Contents read permission.");
+      }
+      const stat = lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat) {
+        repositories.push({
+          ...empty,
+          status: "not-scanned",
+          reason: "Checkout missing. Check selected repository permissions and token expiry."
+        });
+        continue;
+      }
+      if (!stat.isDirectory()) fail("Checkout must be a real directory.");
+      const head = tree(dir, "HEAD");
+      const base = prBase ? tree(dir, prBase) : void 0;
+      const policy = (base ?? head).policy();
+      if (base) head.policy();
+      if (!head.files.length) fail("No supported tracked lockfiles. Check deletions and ecosystem.");
+      const osv = excludeNamespaces ? advisoryCoverage(excludeNamespaces) : void 0;
+      const findings = await inventory(head, policy, base, osv);
+      osv?.summary.matches.sort((a, b) => {
+        const x = JSON.stringify(a), y = JSON.stringify(b);
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
+      let history = null;
+      if (previous) {
+        try {
+          const past = tree(dir, previous);
+          if (!past.files.length) fail("No baseline coverage.");
+          const old = await inventory(past, policy);
+          const retained = new Set(head.files);
+          history = {
+            previous,
+            new: difference(findings, old),
+            resolved: difference(
+              old.filter((f) => retained.has(f.file)),
+              findings
+            ),
+            removedFiles: past.files.filter((f) => !retained.has(f))
+          };
+        } catch {
+        }
+      }
+      repositories.push({
+        name,
+        commit: head.commit,
+        osv: osv?.summary ?? null,
+        files: head.files,
+        findings,
+        counts: counts(findings),
+        status: "complete",
+        compliance: findings.some((f) => f.disposition === "violation") ? "fail" : "pass",
+        history
+      });
+    } catch (err) {
+      const reason = err instanceof CoverageError || err instanceof Error && err.message.startsWith("Invalid .orvian.json:") ? err.message : "Checkout inaccessible. Check read access.";
+      repositories.push({ ...empty, status: "failed", reason });
+    }
+  }
+  const all = repositories.flatMap((r) => r.findings);
+  const complete = repositories.filter((r) => r.status === "complete").length;
+  const partial = repositories.some((r) => "osv" in r && r.osv?.status === "partial");
+  const code = partial || complete !== repositories.length ? 2 : repositories.some((r) => r.compliance === "fail") ? 1 : 0;
+  return {
+    version: 1,
+    mode: prBase ? "pull-request" : "inventory",
+    advisories: !excludeNamespaces ? "skipped" : partial || complete !== repositories.length ? "partial" : "complete",
+    complete,
+    counts: counts(all),
+    repositories,
+    code
+  };
+}
+function markdown(report) {
+  const lines = [
+    "# Lockfile policy review",
+    "",
+    report.complete + " / " + report.repositories.length + " complete \xB7 " + report.counts.high + " high \xB7 " + report.counts.medium + " medium",
+    "",
+    report.mode + " \xB7 OSV " + report.advisories + ". Registry metadata skipped. Review high violations first. Local counts include advisory and excepted signals."
+  ];
+  for (const r of report.repositories) {
+    lines.push("", "## `" + r.name + "` \xB7 " + r.status + " \xB7 policy " + r.compliance, "");
+    if ("reason" in r) {
+      lines.push(r.reason);
+      continue;
+    }
+    lines.push(
+      "`" + r.commit + "`",
+      r.files.length + " lockfiles \xB7 " + r.counts.high + " high \xB7 " + r.counts.medium + " medium",
+      r.history ? "New " + r.history.new.length + " \xB7 resolved " + r.history.resolved.length + " \xB7 removed files " + r.history.removedFiles.length : "History unavailable"
+    );
+    lines.push("Files: " + r.files.map((file) => "`" + file + "`").join(", "));
+    if (r.osv) {
+      lines.push(
+        "OSV " + r.osv.status + " \xB7 " + r.osv.eligible + " eligible \xB7 " + r.osv.unchecked + " unchecked \xB7 " + r.osv.excluded + " excluded \xB7 " + r.osv.matches.length + " matches. Check affected versions and review available fixes. Retry incomplete lookups."
+      );
+      for (const m of r.osv.matches)
+        lines.push(
+          "- OSV " + m.severity + " `" + m.id + " " + m.file + " " + m.package + "@" + m.version + "`"
+        );
+    }
+    for (const f of r.findings)
+      lines.push(
+        "- **" + f.severity + " / " + f.disposition + "** " + f.signal + " `" + f.rule + " " + f.file + " " + f.package + "@" + f.version + "` \xB7 `" + f.evidence + "` " + f.guidance
+      );
+    if (!r.findings.length) lines.push("No local policy findings.");
+    if (r.history)
+      for (const [label, items] of Object.entries({ New: r.history.new, Resolved: r.history.resolved }))
+        for (const f of items)
+          lines.push(
+            "- " + label + " `" + f.rule + " " + f.file + " " + f.package + "@" + f.version + " " + f.evidence + "`"
+          );
+  }
+  return lines.join("\n") + "\n";
+}
+function sarif(report) {
+  return {
+    version: "2.1.0",
+    runs: report.repositories.map((r) => ({
+      tool: { driver: { name: "Orvian" } },
+      automationDetails: { id: r.name + "/" },
+      invocations: [
+        {
+          executionSuccessful: r.status === "complete",
+          ..."reason" in r ? { toolExecutionNotifications: [{ level: "error", message: { text: r.reason } }] } : {}
+        }
+      ],
+      results: r.findings.map((f) => ({
+        ruleId: f.rule,
+        level: f.disposition === "violation" ? "error" : f.disposition === "excepted" ? "note" : "warning",
+        message: { text: f.package + "@" + f.version + " " + f.evidence + ". " + f.guidance },
+        locations: [{ physicalLocation: { artifactLocation: { uri: f.file } } }],
+        properties: f
+      }))
+    }))
+  };
+}
+
 // action/src/index.ts
 var SAFE_REL_PATH_RE = /^[A-Za-z0-9._/-]{1,220}$/;
 var SAFE_GIT_REF_RE = /^[A-Za-z0-9._/-]{1,120}$/;
@@ -5615,7 +6084,7 @@ function validateSafeRelativePath(relPath) {
 }
 function gitSucceeds(args, cwd) {
   try {
-    execFileSync("git", args, { cwd, stdio: "ignore" });
+    execFileSync2("git", args, { cwd, stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -5638,7 +6107,7 @@ function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
     return { kind: "absent", ref };
   }
   try {
-    const text = execFileSync("git", ["show", `${ref}:${lockfileRelPath}`], {
+    const text = execFileSync2("git", ["show", `${ref}:${lockfileRelPath}`], {
       cwd,
       encoding: "utf8",
       maxBuffer: 20 * 1024 * 1024,
@@ -5673,7 +6142,7 @@ async function discoverWorkspaceLockfiles(cwd) {
       if (entry.isFile() && isSupportedLockfileName(entry.name)) {
         found.push(relPath);
       } else if (entry.isDirectory() && depth < MAX_DISCOVERY_DEPTH && !shouldSkipDiscoveryDir(entry.name)) {
-        subdirs.push({ abs: path.join(absDir, entry.name), rel: relPath });
+        subdirs.push({ abs: path2.join(absDir, entry.name), rel: relPath });
       }
     }
     for (const sub of subdirs) {
@@ -5681,7 +6150,7 @@ async function discoverWorkspaceLockfiles(cwd) {
       await walk(sub.abs, sub.rel, depth + 1);
     }
   }
-  await walk(path.resolve(cwd), "", 0);
+  await walk(path2.resolve(cwd), "", 0);
   return filterAndSortLockfilePaths(found);
 }
 async function autoDetectActionLockfiles(cwd, baseRef, eventName) {
@@ -5691,7 +6160,7 @@ async function autoDetectActionLockfiles(cwd, baseRef, eventName) {
     );
     if (ref) {
       try {
-        const diffOut = execFileSync("git", ["diff", "--name-only", `${ref}...HEAD`], {
+        const diffOut = execFileSync2("git", ["diff", "--name-only", `${ref}...HEAD`], {
           cwd,
           encoding: "utf8",
           maxBuffer: 4 * 1024 * 1024,
@@ -5703,7 +6172,7 @@ async function autoDetectActionLockfiles(cwd, baseRef, eventName) {
           if (existing.length >= MAX_DISCOVERED_LOCKFILES) break;
           try {
             const cleaned = validateSafeRelativePath(rel);
-            const stat = await fs.lstat(path.resolve(cwd, cleaned));
+            const stat = await fs.lstat(path2.resolve(cwd, cleaned));
             if (stat.isFile() && !stat.isSymbolicLink()) existing.push(cleaned);
           } catch {
           }
@@ -5750,6 +6219,54 @@ async function runGitHubActionUnchecked(options, log) {
   const env = options?.env ?? process.env;
   const cwd = options?.cwd ?? process.cwd();
   const command = (kind, message) => log(`::${kind}::${escapeCommandData(message)}`);
+  const targets = getInput(env, "policy-review");
+  if (!targets && getInput(env, "policy-base")) {
+    command("error", "policy-base requires policy-review.");
+    return 2;
+  }
+  if (targets) {
+    const pr = env.GITHUB_EVENT_NAME === "pull_request";
+    if (!["pull_request", "schedule", "workflow_dispatch", "push"].includes(env.GITHUB_EVENT_NAME ?? "") || pr && targets !== "." || !getBoolInput(env, "local-only")) {
+      command(
+        "error",
+        'Policy review requires local-only: true and a supported event. For pull_request use ".".'
+      );
+      return 2;
+    }
+    const failed = (env.ORVIAN_FAILED_CHECKOUTS ?? "").split(/\s+/).filter(Boolean);
+    const report = await review(cwd, targets.split(","), pr ? getInput(env, "policy-base") : void 0, void 0, failed);
+    const dir = await fs.mkdtemp(path2.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-"));
+    const md = markdown(report);
+    for (const [key, file, content] of [
+      ["json-report", "report.json", JSON.stringify(report)],
+      ["markdown-report", "report.md", md],
+      ["sarif-report", "report.sarif", JSON.stringify(sarif(report))]
+    ]) {
+      const dest = path2.join(dir, file);
+      await fs.writeFile(dest, content, { flag: "wx", mode: 384 });
+      await appendOutput(env.GITHUB_OUTPUT, key, dest);
+    }
+    await appendOutput(env.GITHUB_OUTPUT, "scan-status", report.code === 2 ? "partial" : "complete");
+    if (env.GITHUB_STEP_SUMMARY) {
+      const notice = "\n\nTruncated. See full report.";
+      const summary = Buffer.byteLength(md) > 95e4 ? md.slice(0, 45e4) + notice : md;
+      await fs.appendFile(env.GITHUB_STEP_SUMMARY, summary);
+    }
+    for (const repo of report.repositories) {
+      if ("reason" in repo) command("error", repo.name + " " + repo.reason);
+      for (const f of repo.findings.slice(0, 10)) {
+        log(
+          "::" + (f.disposition === "violation" ? "error" : "warning") + (repo.name === "." ? " file=" + f.file : "") + "::" + escapeCommandData(
+            repo.name + " " + f.file + " " + f.rule + " " + f.severity + " " + f.disposition + " " + f.package + "@" + f.version + " " + f.evidence + " " + f.guidance
+          )
+        );
+      }
+    }
+    log(
+      "Local policy review: " + report.complete + "/" + report.repositories.length + " complete. Advisory lookups skipped."
+    );
+    return report.code;
+  }
   const explicitLockfileInput = getInput(env, "lockfile", "");
   const baseRef = env.GITHUB_BASE_REF?.trim();
   const eventName = env.GITHUB_EVENT_NAME?.trim();
@@ -5787,8 +6304,8 @@ async function runGitHubActionUnchecked(options, log) {
     command("error", `Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
     return 2;
   }
-  const workspaceRoot = path.resolve(cwd);
-  const realWorkspace = await fs.realpath(path.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
+  const workspaceRoot = path2.resolve(cwd);
+  const realWorkspace = await fs.realpath(path2.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
   const readValidatedLockfile = async (rawInput) => {
     let relLockfile;
     try {
@@ -5797,8 +6314,8 @@ async function runGitHubActionUnchecked(options, log) {
       command("error", `${err instanceof Error ? err.message : String(err)}`);
       return { ok: false, code: 2 };
     }
-    const resolvedLockfile = path.resolve(cwd, relLockfile);
-    if (!resolvedLockfile.startsWith(workspaceRoot + path.sep) && resolvedLockfile !== workspaceRoot) {
+    const resolvedLockfile = path2.resolve(cwd, relLockfile);
+    if (!resolvedLockfile.startsWith(workspaceRoot + path2.sep) && resolvedLockfile !== workspaceRoot) {
       command("error", "Lockfile path escapes repository workspace.");
       return { ok: false, code: 2 };
     }
@@ -5821,7 +6338,7 @@ async function runGitHubActionUnchecked(options, log) {
       return { ok: false, code: 2 };
     }
     const realLockfile = await fs.realpath(resolvedLockfile);
-    if (!realLockfile.startsWith(realWorkspace + path.sep)) {
+    if (!realLockfile.startsWith(realWorkspace + path2.sep)) {
       command("error", `Lockfile "${relLockfile}" resolves outside the workspace; refusing to read it.`);
       return { ok: false, code: 2 };
     }
@@ -5833,11 +6350,11 @@ async function runGitHubActionUnchecked(options, log) {
       return { ok: false, code: 2 };
     }
   };
-  const outDir = path.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
+  const outDir = path2.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
   await fs.mkdir(outDir, { recursive: true });
-  const jsonPath = getInput(env, "json-output", path.join(outDir, "orvian-report.json"));
-  const mdPath = getInput(env, "markdown-output", path.join(outDir, "orvian-summary.md"));
-  const sarifPath = getInput(env, "sarif-output", path.join(outDir, "orvian-report.sarif.json"));
+  const jsonPath = getInput(env, "json-output", path2.join(outDir, "orvian-report.json"));
+  const mdPath = getInput(env, "markdown-output", path2.join(outDir, "orvian-summary.md"));
+  const sarifPath = getInput(env, "sarif-output", path2.join(outDir, "orvian-report.sarif.json"));
   const cache = new RequestCache({ persistence: null });
   const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity || failOnUncheckedAdvisory;
   const scannedTargets = [];
@@ -5847,7 +6364,7 @@ async function runGitHubActionUnchecked(options, log) {
     const readRes = await readValidatedLockfile(targetInput);
     if (!readRes.ok) return readRes.code;
     const { relLockfile, rawLockfile } = readRes;
-    const current = await runLockfileScan(rawLockfile, path.basename(relLockfile), {
+    const current = await runLockfileScan(rawLockfile, path2.basename(relLockfile), {
       cache,
       fetchImpl: options?.fetchImpl,
       localOnly,
@@ -5875,7 +6392,7 @@ async function runGitHubActionUnchecked(options, log) {
         try {
           const baseline = await runLockfileScan(
             base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
-            base.kind === "ok" ? path.basename(relLockfile) : "package-lock.json",
+            base.kind === "ok" ? path2.basename(relLockfile) : "package-lock.json",
             {
               cache,
               fetchImpl: options?.fetchImpl,
@@ -5905,15 +6422,15 @@ async function runGitHubActionUnchecked(options, log) {
   }));
   const jsonContent = multiMode ? exportMultiLockfileToJson(reportItems) : exportSnapshotToJson(scannedTargets[0].current, scannedTargets[0].diff);
   const mdContent = multiMode ? exportMultiLockfileToMarkdown(reportItems) : exportSnapshotToMarkdown(scannedTargets[0].current, scannedTargets[0].diff);
-  await fs.mkdir(path.dirname(path.resolve(cwd, jsonPath)), { recursive: true });
-  await fs.mkdir(path.dirname(path.resolve(cwd, mdPath)), { recursive: true });
-  await fs.writeFile(path.resolve(cwd, jsonPath), jsonContent, "utf8");
-  await fs.writeFile(path.resolve(cwd, mdPath), mdContent, "utf8");
+  await fs.mkdir(path2.dirname(path2.resolve(cwd, jsonPath)), { recursive: true });
+  await fs.mkdir(path2.dirname(path2.resolve(cwd, mdPath)), { recursive: true });
+  await fs.writeFile(path2.resolve(cwd, jsonPath), jsonContent, "utf8");
+  await fs.writeFile(path2.resolve(cwd, mdPath), mdContent, "utf8");
   let writtenSarif = "";
   if (generateSarif) {
     const sarifContent = multiMode ? exportMultiLockfileToSarif(reportItems) : exportSnapshotToSarif(scannedTargets[0].current);
-    const resolvedSarif = path.resolve(cwd, sarifPath);
-    await fs.mkdir(path.dirname(resolvedSarif), { recursive: true });
+    const resolvedSarif = path2.resolve(cwd, sarifPath);
+    await fs.mkdir(path2.dirname(resolvedSarif), { recursive: true });
     await fs.writeFile(resolvedSarif, sarifContent, "utf8");
     writtenSarif = resolvedSarif;
   }
@@ -5923,8 +6440,8 @@ async function runGitHubActionUnchecked(options, log) {
   const combinedStatus = scannedTargets.some((t) => t.current.status === "partial") ? "partial" : "complete";
   const anyBaseCompared = scannedTargets.some((t) => Boolean(t.diff));
   const ghOutput = env.GITHUB_OUTPUT;
-  await appendOutput(ghOutput, "json-report", path.resolve(cwd, jsonPath));
-  await appendOutput(ghOutput, "markdown-report", path.resolve(cwd, mdPath));
+  await appendOutput(ghOutput, "json-report", path2.resolve(cwd, jsonPath));
+  await appendOutput(ghOutput, "markdown-report", path2.resolve(cwd, mdPath));
   await appendOutput(ghOutput, "sarif-report", writtenSarif);
   await appendOutput(ghOutput, "vulnerability-count", String(totalVulns));
   await appendOutput(ghOutput, "new-advisory-count", String(totalNewAdv));

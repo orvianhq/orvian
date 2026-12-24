@@ -1,0 +1,31 @@
+name: Orvian offline
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify and run the approved base bundle
+        env:
+          INPUT_POLICY_REVIEW: '.'
+          INPUT_LOCAL_ONLY: 'true'
+          INPUT_POLICY_BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_POLICY_BASE" =~ ^[a-f0-9]{40}$ ]]
+          bundle="$(mktemp --suffix=.mjs "$RUNNER_TEMP/orvian.XXXXXXXX")"
+          git cat-file blob "$INPUT_POLICY_BASE:.github/orvian.mjs" > "$bundle"
+          echo "e46db214bb942591121a4736bb9057cde80f1c460b3408b135a89f621f4fc5c7  $bundle" | sha256sum --check
+          node "$bundle"

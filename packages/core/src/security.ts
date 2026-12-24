@@ -56,7 +56,10 @@ const PROTOCOL_RELATIVE_RE = /^[/\\]{2,}/;
 // Schemes the URL parser normalizes; others keep their text form unless written with "://".
 const NORMALIZED_SCHEME_RE = /^(?:https?|wss?|ftp):/i;
 // "@" that starts a path segment and names an npm scope ("/@babel/core", "/@corp%2fsdk").
-const SCOPE_SEGMENT_RE = /^@[a-z0-9-~][a-z0-9-._~]*(?:\/|%2f)/i;
+// Scope characters may be percent-encoded unreserved characters (RFC 3986 2.3), which
+// name the same scope: "@%6Aridgewell/" is "@jridgewell/". Other escapes are not accepted.
+const SCOPE_SEGMENT_RE =
+  /^@(?:[a-z0-9-~]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a]|2[de]|5f|7e))(?:[a-z0-9-._~]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a]|2[de]|5f|7e))*(?:\/|%2f)/i;
 // A plain authority: host name, IPv4 or bracketed IPv6, with an optional numeric port.
 const PLAIN_AUTHORITY_RE =
   /^(?:[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*\.?|\[[0-9a-f:.]+\])(?::\d{1,5})?$/i;
