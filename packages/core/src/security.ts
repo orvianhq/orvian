@@ -40,7 +40,7 @@ export function isPublicNpmRegistryUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
+    return !parsed.port && PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }

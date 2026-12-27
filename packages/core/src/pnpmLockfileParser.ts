@@ -20,6 +20,15 @@ import {
 import type { DependencySourceType } from './types';
 import { parseYamlDocuments, YamlParseError } from './yamlParser';
 
+function isDefaultRegistry(value: string): boolean {
+  try {
+    const url = new URL(value.trim());
+    return url.href === 'https://registry.npmjs.org/';
+  } catch {
+    return false;
+  }
+}
+
 type Obj = Record<string, unknown>;
 
 function isObj(v: unknown): v is Obj {
@@ -133,6 +142,9 @@ function classifyPnpmResolution(
   verifyTarballUrl?: boolean;
 } {
   const res = isObj(pkgObj.resolution) ? pkgObj.resolution : undefined;
+  if (res && ['registry', 'tarball', 'repo', 'directory'].some(
+    key => key in res && (typeof res[key] !== 'string' || !res[key].trim()),
+  )) throw new LockfileParseError('INVALID_STRUCTURE', 'Invalid pnpm resolution source.');
   const integrity = res ? asStr(res.integrity) : undefined;
   const resType = res ? asStr(res.type) : undefined;
   const tarball = res ? asStr(res.tarball) : undefined;
@@ -170,6 +182,12 @@ function classifyPnpmResolution(
       integrity,
       verifyTarballUrl: sourceType === 'registry',
     };
+  }
+
+  // An explicit registry overrides the implicit npm default. A registry base
+  // alone does not prove the tarball identity on another host.
+  if (typeof res?.registry === 'string' && !isDefaultRegistry(res.registry)) {
+    return { sourceType: 'private-registry', rawResolved: res.registry, integrity };
   }
 
   // Standard pnpm public npm registry entry: resolution records `{ integrity: sha512-... }`
@@ -511,7 +529,8 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
     const parsedKey = parsePnpmKey(pkgKey);
     const explicitName = asStr(pkgObj.name);
     const explicitVersion = asStr(pkgObj.version);
-    let claimedName = explicitName ?? parsedKey.name ?? pkgKey;
+    // Bare URL keys are locators, never safe package names.
+    let claimedName = explicitName ?? parsedKey.name ?? '[unknown]';
     const claimedVersion =
       explicitVersion ??
       (parsedKey.versionOrRef && !looksLikeNonRegistryRef(parsedKey.versionOrRef)

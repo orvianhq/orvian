@@ -215,6 +215,7 @@ function parseYarnV1Blocks(rawText: string): YarnV1Block[] {
   const cleaned = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
   const lines = cleaned.split(/\r?\n/);
   const blocks: YarnV1Block[] = [];
+  const seen = new Set<string>();
   let current: YarnV1Block | null = null;
   let subSection: 'dependencies' | 'optionalDependencies' | null = null;
 
@@ -246,6 +247,12 @@ function parseYarnV1Blocks(rawText: string): YarnV1Block[] {
           'INVALID_STRUCTURE',
           `Empty Yarn v1 lockfile descriptor header at line ${i + 1}.`,
         );
+      }
+      for (const descriptor of descriptors) {
+        if (seen.has(descriptor)) {
+          throw new LockfileParseError('INVALID_STRUCTURE', 'Duplicate Yarn Classic descriptor.');
+        }
+        seen.add(descriptor);
       }
       current = {
         descriptors,
@@ -283,6 +290,9 @@ function parseYarnV1Blocks(rawText: string): YarnV1Block[] {
       const kv = parseYarnV1KeyVal(trimmed);
       if (!kv) continue;
       const [k, v] = kv;
+      if ((k === 'version' || k === 'resolved' || k === 'integrity') && current[k] !== undefined) {
+        throw new LockfileParseError('INVALID_STRUCTURE', 'Duplicate Yarn Classic package field.');
+      }
       if (k === 'version') current.version = v;
       else if (k === 'resolved') current.resolved = v;
       else if (k === 'integrity') current.integrity = v;
@@ -437,17 +447,33 @@ function classifyBerryResolution(
   claimedName: string,
   claimedVersion: string,
   linkType: string | undefined,
+  depth = 0,
 ): {
   sourceType: DependencySourceType;
   rawResolved?: string;
   verifyTarballUrl?: boolean;
 } {
-  let { locator } = splitBerryLocator(resolution);
-
-  // Unwrap virtual:<hash>#<inner>
+  if (depth >= 8) throw new LockfileParseError('INVALID_STRUCTURE', 'Too many nested Yarn locators.');
+  const normalize = (value: string) => value.replace(/^[a-z+.-]+:/i, scheme => scheme.toLowerCase());
+  const locator = normalize(splitBerryLocator(resolution).locator);
   if (locator.startsWith('virtual:')) {
-    const hashIdx = locator.indexOf('#');
-    if (hashIdx !== -1) locator = locator.slice(hashIdx + 1);
+    const hash = locator.indexOf('#');
+    if (hash < 0 || hash === locator.length - 1) {
+      throw new LockfileParseError('INVALID_STRUCTURE', 'Invalid Yarn virtual locator.');
+    }
+    return classifyBerryResolution(claimedName + '@' + locator.slice(hash + 1),
+      claimedName, claimedVersion, linkType, depth + 1);
+  }
+
+  if (locator.startsWith('npm:') && locator.includes('::')) {
+    const params = new URLSearchParams(locator.slice(locator.indexOf('::') + 2));
+    const urls = params.getAll('__archiveUrl');
+    if (params.size !== 1 || urls.length !== 1 || !/^https?:\/\//i.test(urls[0]!)) {
+      throw new LockfileParseError('INVALID_STRUCTURE', 'Unsupported Yarn npm archive parameters.');
+    }
+    const rawResolved = normalize(urls[0]!);
+    const sourceType = classifyResolvedUrl(rawResolved);
+    return { sourceType, rawResolved, verifyTarballUrl: sourceType === 'registry' };
   }
 
   if (locator.startsWith('workspace:') || locator.startsWith('link:') || linkType === 'soft') {
@@ -460,31 +486,22 @@ function classifyBerryResolution(
     const patchTarget = hashIdx !== -1 ? locator.slice(hashIdx + 1) : '';
     // Yarn's own built-in compat shims (#~builtin<...>, #optional!builtin<...>, #builtin<...>)
     // still download the upstream npm tarball.
-    if (
-      patchTarget.startsWith('~builtin<') ||
-      patchTarget.startsWith('optional!builtin<') ||
-      patchTarget.startsWith('builtin<')
-    ) {
-      let decodedInner = encodedInner;
+    if (/^(?:~|optional!)?builtin<[^>]+>(?:::.*)?$/.test(patchTarget)) {
+      let decodedInner: string;
       try {
         decodedInner = decodeURIComponent(encodedInner);
       } catch {
-        // leave undecoded
+        throw new LockfileParseError('INVALID_STRUCTURE', 'Invalid Yarn patch locator.');
       }
       const inner = splitBerryLocator(decodedInner);
-      if (
-        inner.locator.startsWith('npm:') &&
-        isValidNpmPackageName(claimedName) &&
-        isValidPackageVersion(claimedVersion)
-      ) {
-        return {
-          sourceType: 'registry',
-          rawResolved: canonicalRegistryTarballUrl(claimedName, claimedVersion),
-          verifyTarballUrl: false,
-        };
+      if (inner.name !== claimedName || !inner.locator) {
+        throw new LockfileParseError('INVALID_STRUCTURE', 'Ambiguous Yarn patch identity.');
       }
+      return classifyBerryResolution(decodedInner, claimedName, claimedVersion, linkType, depth + 1);
     }
-    return { sourceType: 'file', rawResolved: `file:${patchTarget || locator}` };
+    // A patch target can itself contain a URL. Only display ordinary local paths.
+    const file = patchTarget.split('::', 1)[0]!;
+    return { sourceType: 'file', rawResolved: /^[a-z0-9._/-]+$/i.test(file) ? 'file:' + file : 'file:[redacted]' };
   }
 
   if (locator.startsWith('file:') || locator.startsWith('portal:')) {

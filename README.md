@@ -10,7 +10,7 @@ Review npm, pnpm, and Yarn lockfile changes in every pull request—without inst
 
 > Early development: interfaces may change before 1.0. `@orvianlabs/cli` is the only official package, published with npm provenance from `github.com/orvianhq/orvian`.
 
-[Private repository policy review and weekly reporting](docs/pilot.md) · version 0.3.0
+[Private repository policy review and weekly reporting](docs/pilot.md) · version 0.3.1
 
 ## Quick start
 

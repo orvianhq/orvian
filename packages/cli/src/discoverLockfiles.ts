@@ -29,12 +29,11 @@ export async function discoverLockfiles(
   const found: string[] = [];
 
   async function walk(absDir: string, relDir: string, depth: number): Promise<void> {
-    if (found.length >= maxFiles) return;
     let entries;
     try {
       entries = await fs.readdir(absDir, { withFileTypes: true });
     } catch {
-      return;
+      throw new Error('Cannot read workspace directory. Check access or select an explicit lockfile.');
     }
 
     // Sort directory entries so traversal is deterministic regardless of filesystem order.
@@ -42,12 +41,14 @@ export async function discoverLockfiles(
 
     const subdirs: Array<{ abs: string; rel: string }> = [];
     for (const entry of entries) {
-      if (found.length >= maxFiles) break;
       if (entry.isSymbolicLink()) continue;
 
       const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
       if (entry.isFile()) {
         if (isSupportedLockfileName(entry.name)) {
+          if (found.length >= maxFiles) {
+            throw new Error(`More than ${maxFiles} lockfiles. Select individual files or split the review.`);
+          }
           found.push(relPath);
         }
       } else if (entry.isDirectory() && depth < maxDepth) {
@@ -58,7 +59,6 @@ export async function discoverLockfiles(
     }
 
     for (const sub of subdirs) {
-      if (found.length >= maxFiles) break;
       await walk(sub.abs, sub.rel, depth + 1);
     }
   }

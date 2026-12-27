@@ -68,6 +68,9 @@ git -C api switch -q main
 git -C api show trial:package-lock.json | sed 's/user:NEVER_LOG@mirror.invalid/registry.npmjs.org/;s/?token=REDACT_ME//' >api/package-lock.json
 git -C api commit -qam repair
 run_review repaired 0 "api@$bad,web"
+run_review unavailable 2 "api@0000000000000000000000000000000000000000,web"
+grep -q "scan-status=partial" unavailable.out
+grep -q "Requested history unavailable" unavailable.md
 ORVIAN_FAILED_CHECKOUTS=web run_review denied 2 api,web
 node - <<'JS'
 const assert=require('node:assert/strict');

@@ -1,14 +1,14 @@
 // action/src/index.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
-import fs from "node:fs/promises";
+import fs2 from "node:fs/promises";
 import os from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // packages/core/src/brand.ts
 var BRAND = {
   name: "Orvian",
   wordmark: "orvian",
-  version: "0.3.0",
+  version: "0.3.1",
   storageDbName: "orvian-local-db",
   legacyStorageDbName: "axiom-local-db"
 };
@@ -52,7 +52,7 @@ function isPublicNpmRegistryUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    return PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
+    return !parsed.port && PUBLIC_NPM_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -1445,9 +1445,9 @@ function snapshotEntries(snapshot) {
 function entriesFromRecords(dependencies) {
   const entries = [];
   for (const dep of dependencies) {
-    for (const path3 of dep.paths) {
+    for (const path4 of dep.paths) {
       entries.push({
-        path: path3,
+        path: path4,
         key: dep.key,
         name: dep.name,
         version: dep.resolvedVersion,
@@ -2307,11 +2307,21 @@ var SCP_DOTTED_HOST_RE = /^[^/@\s]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+:(?![/\\])/
 function sanitizeLocatorText(value) {
   const trimmed = value.trim();
   if (!trimmed) return trimmed;
+  if (/(?:^|@)(?:virtual|patch):/i.test(trimmed)) {
+    if (/(?:%(?!3a)|[?]|:\/\/|__archiveUrl|::locator=)/i.test(trimmed)) return "[redacted]";
+  }
+  if (/^(?:(?:@[^/]+\/)?[^@:/]+@)?npm:/i.test(trimmed) && trimmed.includes("::")) {
+    const prefix = trimmed.split("::", 1)[0];
+    return /[?%]|:\/\//.test(prefix) ? "[redacted]" : prefix;
+  }
   if (/^(?:[a-z][a-z0-9+.-]+:[/\\]|\/\/)/i.test(trimmed)) {
     return stripUrlCredentials(trimmed) ?? trimmed;
   }
   if (SCP_DOTTED_HOST_RE.test(trimmed)) {
     return stripUrlCredentials(trimmed) ?? "[redacted]";
+  }
+  if (/(?:#|@|:)https?(?:%3a|:)/i.test(trimmed) && /(?:^yarn:|@virtual:|@patch:)/i.test(trimmed)) {
+    return "[redacted]";
   }
   let atIdx;
   if (trimmed.startsWith("@")) {
@@ -3047,6 +3057,14 @@ function parseYaml(text) {
 }
 
 // packages/core/src/pnpmLockfileParser.ts
+function isDefaultRegistry(value) {
+  try {
+    const url = new URL(value.trim());
+    return url.href === "https://registry.npmjs.org/";
+  } catch {
+    return false;
+  }
+}
 function isObj(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -3101,6 +3119,9 @@ function looksLikeNonRegistryRef(ref) {
 }
 function classifyPnpmResolution(pkgKey, pkgObj, claimedName, claimedVersion, parsedKey) {
   const res = isObj(pkgObj.resolution) ? pkgObj.resolution : void 0;
+  if (res && ["registry", "tarball", "repo", "directory"].some(
+    (key) => key in res && (typeof res[key] !== "string" || !res[key].trim())
+  )) throw new LockfileParseError("INVALID_STRUCTURE", "Invalid pnpm resolution source.");
   const integrity = res ? asStr(res.integrity) : void 0;
   const resType = res ? asStr(res.type) : void 0;
   const tarball = res ? asStr(res.tarball) : void 0;
@@ -3134,6 +3155,9 @@ function classifyPnpmResolution(pkgKey, pkgObj, claimedName, claimedVersion, par
       integrity,
       verifyTarballUrl: sourceType === "registry"
     };
+  }
+  if (typeof res?.registry === "string" && !isDefaultRegistry(res.registry)) {
+    return { sourceType: "private-registry", rawResolved: res.registry, integrity };
   }
   if (integrity && isValidNpmPackageName(claimedName) && isValidPackageVersion(claimedVersion)) {
     return {
@@ -3401,7 +3425,7 @@ function parsePnpmLock(rawText, fileName = "pnpm-lock.yaml") {
     const parsedKey = parsePnpmKey(pkgKey);
     const explicitName = asStr(pkgObj.name);
     const explicitVersion = asStr(pkgObj.version);
-    let claimedName = explicitName ?? parsedKey.name ?? pkgKey;
+    let claimedName = explicitName ?? parsedKey.name ?? "[unknown]";
     const claimedVersion = explicitVersion ?? (parsedKey.versionOrRef && !looksLikeNonRegistryRef(parsedKey.versionOrRef) ? parsedKey.versionOrRef : "");
     const { sourceType, rawResolved, integrity, verifyTarballUrl } = classifyPnpmResolution(
       pkgKey,
@@ -3625,6 +3649,7 @@ function parseYarnV1Blocks(rawText) {
   const cleaned = rawText.startsWith("\uFEFF") ? rawText.slice(1) : rawText;
   const lines = cleaned.split(/\r?\n/);
   const blocks = [];
+  const seen = /* @__PURE__ */ new Set();
   let current = null;
   let subSection = null;
   for (let i = 0; i < lines.length; i++) {
@@ -3653,6 +3678,12 @@ function parseYarnV1Blocks(rawText) {
           "INVALID_STRUCTURE",
           `Empty Yarn v1 lockfile descriptor header at line ${i + 1}.`
         );
+      }
+      for (const descriptor of descriptors) {
+        if (seen.has(descriptor)) {
+          throw new LockfileParseError("INVALID_STRUCTURE", "Duplicate Yarn Classic descriptor.");
+        }
+        seen.add(descriptor);
       }
       current = {
         descriptors,
@@ -3688,6 +3719,9 @@ function parseYarnV1Blocks(rawText) {
       const kv = parseYarnV1KeyVal(trimmed);
       if (!kv) continue;
       const [k, v] = kv;
+      if ((k === "version" || k === "resolved" || k === "integrity") && current[k] !== void 0) {
+        throw new LockfileParseError("INVALID_STRUCTURE", "Duplicate Yarn Classic package field.");
+      }
       if (k === "version") current.version = v;
       else if (k === "resolved") current.resolved = v;
       else if (k === "integrity") current.integrity = v;
@@ -3802,11 +3836,32 @@ function splitBerryLocator(resolution) {
   if (atIdx === -1) return { name: trimmed, locator: "" };
   return { name: trimmed.slice(0, atIdx), locator: trimmed.slice(atIdx + 1) };
 }
-function classifyBerryResolution(resolution, claimedName, claimedVersion, linkType) {
-  let { locator } = splitBerryLocator(resolution);
+function classifyBerryResolution(resolution, claimedName, claimedVersion, linkType, depth = 0) {
+  if (depth >= 8) throw new LockfileParseError("INVALID_STRUCTURE", "Too many nested Yarn locators.");
+  const normalize = (value) => value.replace(/^[a-z+.-]+:/i, (scheme) => scheme.toLowerCase());
+  const locator = normalize(splitBerryLocator(resolution).locator);
   if (locator.startsWith("virtual:")) {
-    const hashIdx = locator.indexOf("#");
-    if (hashIdx !== -1) locator = locator.slice(hashIdx + 1);
+    const hash = locator.indexOf("#");
+    if (hash < 0 || hash === locator.length - 1) {
+      throw new LockfileParseError("INVALID_STRUCTURE", "Invalid Yarn virtual locator.");
+    }
+    return classifyBerryResolution(
+      claimedName + "@" + locator.slice(hash + 1),
+      claimedName,
+      claimedVersion,
+      linkType,
+      depth + 1
+    );
+  }
+  if (locator.startsWith("npm:") && locator.includes("::")) {
+    const params = new URLSearchParams(locator.slice(locator.indexOf("::") + 2));
+    const urls = params.getAll("__archiveUrl");
+    if (params.size !== 1 || urls.length !== 1 || !/^https?:\/\//i.test(urls[0])) {
+      throw new LockfileParseError("INVALID_STRUCTURE", "Unsupported Yarn npm archive parameters.");
+    }
+    const rawResolved = normalize(urls[0]);
+    const sourceType = classifyResolvedUrl(rawResolved);
+    return { sourceType, rawResolved, verifyTarballUrl: sourceType === "registry" };
   }
   if (locator.startsWith("workspace:") || locator.startsWith("link:") || linkType === "soft") {
     return { sourceType: "local", rawResolved: locator || void 0 };
@@ -3815,22 +3870,21 @@ function classifyBerryResolution(resolution, claimedName, claimedVersion, linkTy
     const hashIdx = locator.indexOf("#");
     const encodedInner = hashIdx !== -1 ? locator.slice("patch:".length, hashIdx) : locator.slice("patch:".length);
     const patchTarget = hashIdx !== -1 ? locator.slice(hashIdx + 1) : "";
-    if (patchTarget.startsWith("~builtin<") || patchTarget.startsWith("optional!builtin<") || patchTarget.startsWith("builtin<")) {
-      let decodedInner = encodedInner;
+    if (/^(?:~|optional!)?builtin<[^>]+>(?:::.*)?$/.test(patchTarget)) {
+      let decodedInner;
       try {
         decodedInner = decodeURIComponent(encodedInner);
       } catch {
+        throw new LockfileParseError("INVALID_STRUCTURE", "Invalid Yarn patch locator.");
       }
       const inner = splitBerryLocator(decodedInner);
-      if (inner.locator.startsWith("npm:") && isValidNpmPackageName(claimedName) && isValidPackageVersion(claimedVersion)) {
-        return {
-          sourceType: "registry",
-          rawResolved: canonicalRegistryTarballUrl(claimedName, claimedVersion),
-          verifyTarballUrl: false
-        };
+      if (inner.name !== claimedName || !inner.locator) {
+        throw new LockfileParseError("INVALID_STRUCTURE", "Ambiguous Yarn patch identity.");
       }
+      return classifyBerryResolution(decodedInner, claimedName, claimedVersion, linkType, depth + 1);
     }
-    return { sourceType: "file", rawResolved: `file:${patchTarget || locator}` };
+    const file = patchTarget.split("::", 1)[0];
+    return { sourceType: "file", rawResolved: /^[a-z0-9._/-]+$/i.test(file) ? "file:" + file : "file:[redacted]" };
   }
   if (locator.startsWith("file:") || locator.startsWith("portal:")) {
     return { sourceType: "file", rawResolved: locator };
@@ -4102,7 +4156,7 @@ function collectDirectSpecifiers(rootEntry) {
     if (!section || typeof section !== "object" || Array.isArray(section)) continue;
     for (const [depName, spec] of Object.entries(section)) {
       if (typeof spec === "string" && !map.has(depName)) {
-        map.set(depName, spec);
+        map.set(depName, sanitizeLocatorText(spec));
       }
     }
   }
@@ -4199,6 +4253,9 @@ function parseNpmPackageLock(rawText, fileName = "package-lock.json") {
   }
   packageEntries.sort(([a], [b]) => a.localeCompare(b));
   const rootPkg = rawPackages[""];
+  if (rootPkg !== void 0 && (!rootPkg || typeof rootPkg !== "object" || Array.isArray(rootPkg))) {
+    throw new LockfileParseError("INVALID_STRUCTURE", "Invalid npm root package entry.");
+  }
   const projectName = typeof root.name === "string" && root.name.trim() || typeof rootPkg?.name === "string" && rootPkg.name.trim() || fileName.replace(/\.json$/i, "") || "unnamed-project";
   const projectVersion = typeof root.version === "string" && root.version.trim() || typeof rootPkg?.version === "string" && rootPkg.version.trim() || void 0;
   const directSpecifiers = collectDirectSpecifiers(rootPkg);
@@ -5093,6 +5150,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
   let failedBatches = 0;
   let totalBatches = 0;
   let unfinishedPagination = 0;
+  let malformedResults = 0;
   for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
     if (signal?.aborted) {
       throw new DOMException("Aborted", "AbortError");
@@ -5137,6 +5195,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
           const item = pending[idx];
           const res = results[idx];
           if (!item || !res) continue;
+          if (res.vulns !== void 0 && !Array.isArray(res.vulns) || res.next_page_token !== void 0 && typeof res.next_page_token !== "string") malformedResults++;
           if (Array.isArray(res.vulns)) {
             for (const v of res.vulns) {
               if (v && typeof v.id === "string" && isValidOsvId(v.id)) {
@@ -5147,7 +5206,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
                   hitsByPackageKey.set(item.dep.key, bucket);
                 }
                 bucket.vulnIds.add(v.id);
-              }
+              } else malformedResults++;
             }
           }
           if (typeof res.next_page_token === "string" && res.next_page_token.trim()) {
@@ -5170,6 +5229,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
       unfinishedPagination += pending.length;
     }
   }
+  if (malformedResults) warnings.push("Malformed OSV results. Advisory coverage is incomplete.");
   if (unfinishedPagination > 0) {
     warnings.push(
       `OSV pagination did not finish for ${unfinishedPagination} ${unfinishedPagination === 1 ? "package" : "packages"}; results for them may be incomplete.`
@@ -5204,8 +5264,9 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
               allowedOrigins: OSV_ALLOWED_ORIGINS
             }
           ),
-          (val) => Boolean(val && typeof val.id === "string")
+          (val) => val?.id === vulnId
         );
+        if (detail?.id !== vulnId) throw new Error("OSV advisory identity mismatch");
         detailById.set(vulnId, detail);
       } catch (err) {
         if (signal?.aborted || err instanceof Error && err.name === "AbortError") {
@@ -5297,7 +5358,7 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     if (pkgCmp !== 0) return pkgCmp;
     return a.id.localeCompare(b.id);
   });
-  const status = failedBatches > 0 || failedDetailCount > 0 || unfinishedPagination > 0 ? "partial" : "ok";
+  const status = failedBatches > 0 || failedDetailCount > 0 || malformedResults > 0 || unfinishedPagination > 0 ? "partial" : "ok";
   return {
     findings,
     status,
@@ -5605,10 +5666,50 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   return finalSnapshot;
 }
 
+// packages/cli/src/discoverLockfiles.ts
+import fs from "node:fs/promises";
+import path from "node:path";
+async function discoverLockfiles(rootDir, options = {}) {
+  const maxDepth = options.maxDepth ?? 6;
+  const maxFiles = options.maxFiles ?? 50;
+  const found = [];
+  async function walk(absDir, relDir, depth) {
+    let entries;
+    try {
+      entries = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      throw new Error("Cannot read workspace directory. Check access or select an explicit lockfile.");
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      if (entry.isFile()) {
+        if (isSupportedLockfileName(entry.name)) {
+          if (found.length >= maxFiles) {
+            throw new Error(`More than ${maxFiles} lockfiles. Select individual files or split the review.`);
+          }
+          found.push(relPath);
+        }
+      } else if (entry.isDirectory() && depth < maxDepth) {
+        if (!shouldSkipDiscoveryDir(entry.name)) {
+          subdirs.push({ abs: path.join(absDir, entry.name), rel: relPath });
+        }
+      }
+    }
+    for (const sub of subdirs) {
+      await walk(sub.abs, sub.rel, depth + 1);
+    }
+  }
+  await walk(path.resolve(rootDir), "", 0);
+  return filterAndSortLockfilePaths(found);
+}
+
 // packages/cli/src/review.ts
 import { execFileSync } from "node:child_process";
 import { lstatSync } from "node:fs";
-import path from "node:path";
+import path2 from "node:path";
 
 // packages/core/src/policy.ts
 var rules = {
@@ -5804,7 +5905,7 @@ function tree(cwd, ref) {
       return fail("Git read failed. Check checkout access, full history and input size.");
     }
   }
-  if (!lstatSync(path.join(cwd, ".git"), { throwIfNoEntry: false })?.isDirectory())
+  if (!lstatSync(path2.join(cwd, ".git"), { throwIfNoEntry: false })?.isDirectory())
     fail("Expected a standalone Git checkout. Check repository access and credentials.");
   const commit = git(128, "rev-parse", "--verify", ref + "^{commit}").trim();
   if (!sha.test(commit)) fail("Invalid commit.");
@@ -5813,7 +5914,7 @@ function tree(cwd, ref) {
     if (!line) continue;
     const tab = line.indexOf("	");
     const file = line.slice(tab + 1);
-    if (file !== ".orvian.json" && !isSupportedLockfileName(path.posix.basename(file))) continue;
+    if (file !== ".orvian.json" && !isSupportedLockfileName(path2.posix.basename(file))) continue;
     const [mode, , oid] = line.slice(0, tab).split(" ");
     if (!oid || !["100644", "100755"].includes(mode) || file !== ".orvian.json" && (!safeFile.test(file) || file.length > 220))
       fail("Unsupported lockfile path or symbolic link. Use ordinary files and simple relative paths.");
@@ -5875,7 +5976,7 @@ async function inventory(head, policy, base, osv) {
       remaining -= Buffer.byteLength(raw);
       if (remaining < 0) fail("Review exceeds 48 MiB.");
       try {
-        const result = await runLockfileScan(raw, path.basename(file), { localOnly: true });
+        const result = await runLockfileScan(raw, path2.basename(file), { localOnly: true });
         if (file.endsWith("package-lock.json") && result.lockfileFormat !== "npm")
           fail("Unexpected file format");
         if (result.warnings.some((w) => w.startsWith("Skipped "))) fail("Skipped entries");
@@ -5920,8 +6021,8 @@ async function review(cwd, aliases, prBase, excludeNamespaces, failedCheckouts =
   for (const spec of [...aliases].sort()) {
     const [name, previous] = spec.split("@");
     if (!name) fail("Missing checkout directory.");
-    const dir = path.resolve(cwd, name);
-    const empty = { name, files: [], findings: [], counts: null, compliance: "unknown", history: null };
+    const dir = path2.resolve(cwd, name);
+    const empty = { historyUnavailable: void 0, name, files: [], findings: [], counts: null, compliance: "unknown", history: null };
     try {
       if (failedCheckouts.includes(name)) {
         fail("Checkout failed. Verify token expiry, repository selection and Contents read permission.");
@@ -5975,7 +6076,8 @@ async function review(cwd, aliases, prBase, excludeNamespaces, failedCheckouts =
         counts: counts(findings),
         status: "complete",
         compliance: findings.some((f) => f.disposition === "violation") ? "fail" : "pass",
-        history
+        history,
+        ...previous && !history ? { historyUnavailable: true } : {}
       });
     } catch (err) {
       const reason = err instanceof CoverageError || err instanceof Error && err.message.startsWith("Invalid .orvian.json:") ? err.message : "Checkout inaccessible. Check read access.";
@@ -5985,7 +6087,8 @@ async function review(cwd, aliases, prBase, excludeNamespaces, failedCheckouts =
   const all = repositories.flatMap((r) => r.findings);
   const complete = repositories.filter((r) => r.status === "complete").length;
   const partial = repositories.some((r) => "osv" in r && r.osv?.status === "partial");
-  const code = partial || complete !== repositories.length ? 2 : repositories.some((r) => r.compliance === "fail") ? 1 : 0;
+  const missingHistory = repositories.some((r) => r.historyUnavailable);
+  const code = missingHistory || partial || complete !== repositories.length ? 2 : repositories.some((r) => r.compliance === "fail") ? 1 : 0;
   return {
     version: 1,
     mode: prBase ? "pull-request" : "inventory",
@@ -5996,6 +6099,7 @@ async function review(cwd, aliases, prBase, excludeNamespaces, failedCheckouts =
     code
   };
 }
+var historyError = "Requested history unavailable. Check the previous commit and checkout depth.";
 function markdown(report) {
   const lines = [
     "# Lockfile policy review",
@@ -6012,8 +6116,8 @@ function markdown(report) {
     }
     lines.push(
       "`" + r.commit + "`",
-      r.files.length + " lockfiles \xB7 " + r.counts.high + " high \xB7 " + r.counts.medium + " medium",
-      r.history ? "New " + r.history.new.length + " \xB7 resolved " + r.history.resolved.length + " \xB7 removed files " + r.history.removedFiles.length : "History unavailable"
+      `${r.files.length} ${r.files.length === 1 ? "lockfile" : "lockfiles"} \xB7 ${r.counts.high} high \xB7 ${r.counts.medium} medium`,
+      r.history ? "New " + r.history.new.length + " \xB7 resolved " + r.history.resolved.length + " \xB7 removed files " + r.history.removedFiles.length : r.historyUnavailable ? historyError : "History not requested"
     );
     lines.push("Files: " + r.files.map((file) => "`" + file + "`").join(", "));
     if (r.osv) {
@@ -6047,8 +6151,8 @@ function sarif(report) {
       automationDetails: { id: r.name + "/" },
       invocations: [
         {
-          executionSuccessful: r.status === "complete",
-          ..."reason" in r ? { toolExecutionNotifications: [{ level: "error", message: { text: r.reason } }] } : {}
+          executionSuccessful: r.status === "complete" && !r.historyUnavailable,
+          ..."reason" in r || r.historyUnavailable ? { toolExecutionNotifications: [{ level: "error", message: { text: "reason" in r ? r.reason : historyError } }] } : {}
         }
       ],
       results: r.findings.map((f) => ({
@@ -6082,9 +6186,36 @@ function validateSafeRelativePath(relPath) {
   }
   return cleaned;
 }
+async function writeReport(destination, content) {
+  const parent = path3.dirname(destination);
+  let current = path3.parse(destination).root;
+  for (const part of destination.slice(current.length).split(path3.sep)) {
+    current = path3.join(current, part);
+    const stat = await fs2.lstat(current).catch((err) => {
+      if (err.code !== "ENOENT") throw err;
+      return void 0;
+    });
+    if (!stat) break;
+    if (stat.isSymbolicLink() || current === destination && !stat.isFile()) {
+      throw new Error("Refusing symlink or non-file report destination.");
+    }
+  }
+  await fs2.mkdir(parent, { recursive: true });
+  const dir = await fs2.mkdtemp(path3.join(parent, ".orvian-"));
+  try {
+    const temp = path3.join(dir, "report");
+    await fs2.writeFile(temp, content, { flag: "wx", mode: 384 });
+    await fs2.rename(temp, destination);
+  } finally {
+    await fs2.rm(dir, { recursive: true, force: true });
+  }
+}
+function offlineGitEnv() {
+  return { ...process.env, GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
+}
 function gitSucceeds(args, cwd) {
   try {
-    execFileSync2("git", args, { cwd, stdio: "ignore" });
+    execFileSync2("git", args, { cwd, env: offlineGitEnv(), timeout: 15e3, stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -6103,12 +6234,20 @@ function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
   if (!ref) {
     return { kind: "unreadable", reason: `base ref "${baseRef}" was not found in the checkout` };
   }
-  if (!gitSucceeds(["cat-file", "-e", `${ref}:${lockfileRelPath}`], cwd)) {
-    return { kind: "absent", ref };
-  }
   try {
-    const text = execFileSync2("git", ["show", `${ref}:${lockfileRelPath}`], {
+    const entry = execFileSync2("git", ["ls-tree", "-z", ref, "--", lockfileRelPath], {
       cwd,
+      env: offlineGitEnv(),
+      timeout: 15e3,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    if (!entry) return { kind: "absent", ref };
+    if (!/^100(?:644|755) blob /.test(entry)) return { kind: "unreadable", reason: "Expected regular base file" };
+    const text = execFileSync2("git", ["cat-file", "blob", `${ref}:${lockfileRelPath}`], {
+      cwd,
+      env: offlineGitEnv(),
+      timeout: 15e3,
       encoding: "utf8",
       maxBuffer: 20 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"]
@@ -6122,73 +6261,39 @@ function readGitBaseLockfile(baseRef, lockfileRelPath, cwd) {
   }
 }
 var MAX_DISCOVERED_LOCKFILES = 50;
-var MAX_DISCOVERY_DEPTH = 6;
-async function discoverWorkspaceLockfiles(cwd) {
-  const found = [];
-  async function walk(absDir, relDir, depth) {
-    if (found.length >= MAX_DISCOVERED_LOCKFILES) return;
-    let entries;
-    try {
-      entries = await fs.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    const subdirs = [];
-    for (const entry of entries) {
-      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
-      if (entry.isSymbolicLink()) continue;
-      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (entry.isFile() && isSupportedLockfileName(entry.name)) {
-        found.push(relPath);
-      } else if (entry.isDirectory() && depth < MAX_DISCOVERY_DEPTH && !shouldSkipDiscoveryDir(entry.name)) {
-        subdirs.push({ abs: path2.join(absDir, entry.name), rel: relPath });
-      }
-    }
-    for (const sub of subdirs) {
-      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
-      await walk(sub.abs, sub.rel, depth + 1);
-    }
-  }
-  await walk(path2.resolve(cwd), "", 0);
-  return filterAndSortLockfilePaths(found);
-}
 async function autoDetectActionLockfiles(cwd, baseRef, eventName) {
   if ((eventName === "pull_request" || eventName === "pull_request_target") && baseRef && SAFE_GIT_REF_RE.test(baseRef) && !baseRef.startsWith("-") && !baseRef.includes("..")) {
     const ref = [`origin/${baseRef}`, baseRef].find(
       (candidate) => gitSucceeds(["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], cwd)
     );
     if (ref) {
+      let diffOut;
       try {
-        const diffOut = execFileSync2("git", ["diff", "--name-only", `${ref}...HEAD`], {
+        diffOut = execFileSync2("git", ["diff", "--name-only", "-z", "--diff-filter=d", `${ref}...HEAD`], {
           cwd,
+          env: offlineGitEnv(),
+          timeout: 15e3,
           encoding: "utf8",
           maxBuffer: 4 * 1024 * 1024,
           stdio: ["ignore", "pipe", "ignore"]
         });
-        const candidates = filterAndSortLockfilePaths(diffOut.split(/\r?\n/));
-        const existing = [];
-        for (const rel of candidates) {
-          if (existing.length >= MAX_DISCOVERED_LOCKFILES) break;
-          try {
-            const cleaned = validateSafeRelativePath(rel);
-            const stat = await fs.lstat(path2.resolve(cwd, cleaned));
-            if (stat.isFile() && !stat.isSymbolicLink()) existing.push(cleaned);
-          } catch {
-          }
-        }
-        if (existing.length > 0) return existing;
       } catch {
+        throw new Error("Could not enumerate changed lockfiles. Check checkout history and diff size.");
       }
+      const candidates = filterAndSortLockfilePaths(diffOut.split("\0"));
+      if (candidates.length > MAX_DISCOVERED_LOCKFILES) {
+        throw new Error("More than 50 lockfiles changed. Split the review.");
+      }
+      if (candidates.length) return candidates;
     }
   }
-  const discovered = await discoverWorkspaceLockfiles(cwd);
+  const discovered = await discoverLockfiles(cwd, { maxFiles: MAX_DISCOVERED_LOCKFILES });
   return discovered.length > 0 ? discovered : ["package-lock.json"];
 }
 var EMPTY_LOCKFILE = JSON.stringify({ lockfileVersion: 3, packages: { "": {} } });
 async function appendOutput(filePath, key, value) {
   if (!filePath) return;
-  await fs.appendFile(filePath, `${key}=${value}
+  await fs2.appendFile(filePath, `${key}=${value}
 `, "utf8");
 }
 function escapeCommandData(value) {
@@ -6235,24 +6340,25 @@ async function runGitHubActionUnchecked(options, log) {
     }
     const failed = (env.ORVIAN_FAILED_CHECKOUTS ?? "").split(/\s+/).filter(Boolean);
     const report = await review(cwd, targets.split(","), pr ? getInput(env, "policy-base") : void 0, void 0, failed);
-    const dir = await fs.mkdtemp(path2.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-"));
+    const dir = await fs2.mkdtemp(path3.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-"));
     const md = markdown(report);
     for (const [key, file, content] of [
       ["json-report", "report.json", JSON.stringify(report)],
       ["markdown-report", "report.md", md],
       ["sarif-report", "report.sarif", JSON.stringify(sarif(report))]
     ]) {
-      const dest = path2.join(dir, file);
-      await fs.writeFile(dest, content, { flag: "wx", mode: 384 });
+      const dest = path3.join(dir, file);
+      await fs2.writeFile(dest, content, { flag: "wx", mode: 384 });
       await appendOutput(env.GITHUB_OUTPUT, key, dest);
     }
     await appendOutput(env.GITHUB_OUTPUT, "scan-status", report.code === 2 ? "partial" : "complete");
     if (env.GITHUB_STEP_SUMMARY) {
       const notice = "\n\nTruncated. See full report.";
       const summary = Buffer.byteLength(md) > 95e4 ? md.slice(0, 45e4) + notice : md;
-      await fs.appendFile(env.GITHUB_STEP_SUMMARY, summary);
+      await fs2.appendFile(env.GITHUB_STEP_SUMMARY, summary);
     }
     for (const repo of report.repositories) {
+      if (repo.historyUnavailable) command("error", repo.name + " " + historyError);
       if ("reason" in repo) command("error", repo.name + " " + repo.reason);
       for (const f of repo.findings.slice(0, 10)) {
         log(
@@ -6304,8 +6410,8 @@ async function runGitHubActionUnchecked(options, log) {
     command("error", `Invalid fail-on-new threshold "${failOnNewRaw}". Use critical, high, medium, low or none.`);
     return 2;
   }
-  const workspaceRoot = path2.resolve(cwd);
-  const realWorkspace = await fs.realpath(path2.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
+  const workspaceRoot = path3.resolve(cwd);
+  const realWorkspace = await fs2.realpath(path3.resolve(env.GITHUB_WORKSPACE?.trim() || cwd));
   const readValidatedLockfile = async (rawInput) => {
     let relLockfile;
     try {
@@ -6314,14 +6420,14 @@ async function runGitHubActionUnchecked(options, log) {
       command("error", `${err instanceof Error ? err.message : String(err)}`);
       return { ok: false, code: 2 };
     }
-    const resolvedLockfile = path2.resolve(cwd, relLockfile);
-    if (!resolvedLockfile.startsWith(workspaceRoot + path2.sep) && resolvedLockfile !== workspaceRoot) {
+    const resolvedLockfile = path3.resolve(cwd, relLockfile);
+    if (!resolvedLockfile.startsWith(workspaceRoot + path3.sep) && resolvedLockfile !== workspaceRoot) {
       command("error", "Lockfile path escapes repository workspace.");
       return { ok: false, code: 2 };
     }
     let lockfileStat;
     try {
-      lockfileStat = await fs.lstat(resolvedLockfile);
+      lockfileStat = await fs2.lstat(resolvedLockfile);
     } catch {
       command("error", `Could not read lockfile at "${relLockfile}".`);
       return { ok: false, code: 2 };
@@ -6337,24 +6443,23 @@ async function runGitHubActionUnchecked(options, log) {
       command("error", `Lockfile "${relLockfile}" is a symlink; refusing to follow it.`);
       return { ok: false, code: 2 };
     }
-    const realLockfile = await fs.realpath(resolvedLockfile);
-    if (!realLockfile.startsWith(realWorkspace + path2.sep)) {
+    const realLockfile = await fs2.realpath(resolvedLockfile);
+    if (!realLockfile.startsWith(realWorkspace + path3.sep)) {
       command("error", `Lockfile "${relLockfile}" resolves outside the workspace; refusing to read it.`);
       return { ok: false, code: 2 };
     }
     try {
-      const rawLockfile = await fs.readFile(realLockfile, "utf8");
+      const rawLockfile = await fs2.readFile(realLockfile, "utf8");
       return { ok: true, relLockfile, rawLockfile };
     } catch {
       command("error", `Could not read lockfile at "${relLockfile}".`);
       return { ok: false, code: 2 };
     }
   };
-  const outDir = path2.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
-  await fs.mkdir(outDir, { recursive: true });
-  const jsonPath = getInput(env, "json-output", path2.join(outDir, "orvian-report.json"));
-  const mdPath = getInput(env, "markdown-output", path2.join(outDir, "orvian-summary.md"));
-  const sarifPath = getInput(env, "sarif-output", path2.join(outDir, "orvian-report.sarif.json"));
+  const outDir = path3.join(env.RUNNER_TEMP || os.tmpdir(), "orvian-action-reports");
+  const jsonPath = getInput(env, "json-output", path3.join(outDir, "orvian-report.json"));
+  const mdPath = getInput(env, "markdown-output", path3.join(outDir, "orvian-summary.md"));
+  const sarifPath = getInput(env, "sarif-output", path3.join(outDir, "orvian-report.sarif.json"));
   const cache = new RequestCache({ persistence: null });
   const needsBase = failOnNewRaw !== "none" || failOnIntegrityChange || failOnSourceChange || failOnUnverifiedIntegrity || failOnUncheckedAdvisory;
   const scannedTargets = [];
@@ -6364,7 +6469,7 @@ async function runGitHubActionUnchecked(options, log) {
     const readRes = await readValidatedLockfile(targetInput);
     if (!readRes.ok) return readRes.code;
     const { relLockfile, rawLockfile } = readRes;
-    const current = await runLockfileScan(rawLockfile, path2.basename(relLockfile), {
+    const current = await runLockfileScan(rawLockfile, path3.basename(relLockfile), {
       cache,
       fetchImpl: options?.fetchImpl,
       localOnly,
@@ -6374,6 +6479,7 @@ async function runGitHubActionUnchecked(options, log) {
     });
     const allowedSources = explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
     let basePartial = false;
+    let baseUnchecked = false;
     let diff = null;
     let baseUnreadableReason;
     if (compareBase && (eventName === "pull_request" || eventName === "pull_request_target")) {
@@ -6392,7 +6498,7 @@ async function runGitHubActionUnchecked(options, log) {
         try {
           const baseline = await runLockfileScan(
             base.kind === "ok" ? base.text : EMPTY_LOCKFILE,
-            base.kind === "ok" ? path2.basename(relLockfile) : "package-lock.json",
+            base.kind === "ok" ? path3.basename(relLockfile) : "package-lock.json",
             {
               cache,
               fetchImpl: options?.fetchImpl,
@@ -6403,6 +6509,7 @@ async function runGitHubActionUnchecked(options, log) {
             }
           );
           basePartial = baseline.status === "partial";
+          baseUnchecked = baseline.incompleteReasons?.includes("unchecked-sources") ?? false;
           diff = compareSnapshots(baseline, current);
         } catch (err) {
           baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
@@ -6413,7 +6520,7 @@ async function runGitHubActionUnchecked(options, log) {
         }
       }
     }
-    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources, basePartial, messages: [] });
+    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources, basePartial, baseUnchecked, messages: [] });
   }
   const reportItems = scannedTargets.map((t) => ({
     path: t.relLockfile,
@@ -6422,26 +6529,23 @@ async function runGitHubActionUnchecked(options, log) {
   }));
   const jsonContent = multiMode ? exportMultiLockfileToJson(reportItems) : exportSnapshotToJson(scannedTargets[0].current, scannedTargets[0].diff);
   const mdContent = multiMode ? exportMultiLockfileToMarkdown(reportItems) : exportSnapshotToMarkdown(scannedTargets[0].current, scannedTargets[0].diff);
-  await fs.mkdir(path2.dirname(path2.resolve(cwd, jsonPath)), { recursive: true });
-  await fs.mkdir(path2.dirname(path2.resolve(cwd, mdPath)), { recursive: true });
-  await fs.writeFile(path2.resolve(cwd, jsonPath), jsonContent, "utf8");
-  await fs.writeFile(path2.resolve(cwd, mdPath), mdContent, "utf8");
+  await writeReport(path3.resolve(cwd, jsonPath), jsonContent);
+  await writeReport(path3.resolve(cwd, mdPath), mdContent);
   let writtenSarif = "";
   if (generateSarif) {
     const sarifContent = multiMode ? exportMultiLockfileToSarif(reportItems) : exportSnapshotToSarif(scannedTargets[0].current);
-    const resolvedSarif = path2.resolve(cwd, sarifPath);
-    await fs.mkdir(path2.dirname(resolvedSarif), { recursive: true });
-    await fs.writeFile(resolvedSarif, sarifContent, "utf8");
+    const resolvedSarif = path3.resolve(cwd, sarifPath);
+    await writeReport(resolvedSarif, sarifContent);
     writtenSarif = resolvedSarif;
   }
   const totalDeps = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalDependencies, 0);
   const totalVulns = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalVulnerabilities, 0);
   const totalNewAdv = scannedTargets.reduce((sum, t) => sum + (t.diff?.summary.newAdvisories ?? 0), 0);
-  const combinedStatus = scannedTargets.some((t) => t.current.status === "partial") ? "partial" : "complete";
+  const combinedStatus = scannedTargets.some((t) => t.current.status === "partial" || t.basePartial || t.baseUnreadableReason) ? "partial" : "complete";
   const anyBaseCompared = scannedTargets.some((t) => Boolean(t.diff));
   const ghOutput = env.GITHUB_OUTPUT;
-  await appendOutput(ghOutput, "json-report", path2.resolve(cwd, jsonPath));
-  await appendOutput(ghOutput, "markdown-report", path2.resolve(cwd, mdPath));
+  await appendOutput(ghOutput, "json-report", path3.resolve(cwd, jsonPath));
+  await appendOutput(ghOutput, "markdown-report", path3.resolve(cwd, mdPath));
   await appendOutput(ghOutput, "sarif-report", writtenSarif);
   await appendOutput(ghOutput, "vulnerability-count", String(totalVulns));
   await appendOutput(ghOutput, "new-advisory-count", String(totalNewAdv));
@@ -6459,7 +6563,7 @@ async function runGitHubActionUnchecked(options, log) {
   }
   let hasFailExit1 = false;
   let hasIncompleteExit2 = false;
-  for (const { relLockfile, current, diff, baseUnreadableReason, allowedSources, messages } of scannedTargets) {
+  for (const { relLockfile, current, diff, baseUnreadableReason, basePartial, baseUnchecked, allowedSources, messages } of scannedTargets) {
     if (diff && diff.summary.sourceChanges > 0) {
       command(
         "warning",
@@ -6517,6 +6621,10 @@ async function runGitHubActionUnchecked(options, log) {
         hasIncompleteExit2 = true;
         continue;
       }
+    }
+    if (basePartial && (baseUnchecked || !allowPartial)) {
+      command("error", tag(relLockfile, "Base scan incomplete. Check source coverage and upstream availability."));
+      hasIncompleteExit2 = true;
     }
     if (baseUnreadableReason && needsBase) {
       if (failOnNewRaw !== "none") {
@@ -6582,7 +6690,7 @@ async function runGitHubActionUnchecked(options, log) {
   }
   const code = hasFailExit1 ? 1 : hasIncompleteExit2 ? 2 : 0;
   if (writeSummary && env.GITHUB_STEP_SUMMARY) {
-    await fs.appendFile(env.GITHUB_STEP_SUMMARY, jobSummary(scannedTargets, code, mdContent), "utf8");
+    await fs2.appendFile(env.GITHUB_STEP_SUMMARY, jobSummary(scannedTargets, code, mdContent), "utf8");
   }
   return code;
 }

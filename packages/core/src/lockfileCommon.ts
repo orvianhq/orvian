@@ -318,6 +318,15 @@ const SCP_DOTTED_HOST_RE = /^[^/@\s]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+:(?![/\\]
 export function sanitizeLocatorText(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return trimmed;
+  // Nested Berry references can encode another complete locator, including
+  // credentials, multiple times. Retain only simple, non-URL wrapper syntax.
+  if (/(?:^|@)(?:virtual|patch):/i.test(trimmed)) {
+    if (/(?:%(?!3a)|[?]|:\/\/|__archiveUrl|::locator=)/i.test(trimmed)) return '[redacted]';
+  }
+  if (/^(?:(?:@[^/]+\/)?[^@:/]+@)?npm:/i.test(trimmed) && trimmed.includes('::')) {
+    const prefix = trimmed.split('::', 1)[0]!;
+    return /[?%]|:\/\//.test(prefix) ? '[redacted]' : prefix;
+  }
   // Bare URL with authority (`https://`, `git+https://`, `ssh://`, `https:/`, `//host`)
   if (/^(?:[a-z][a-z0-9+.-]+:[/\\]|\/\/)/i.test(trimmed)) {
     return stripUrlCredentials(trimmed) ?? trimmed;
@@ -325,6 +334,11 @@ export function sanitizeLocatorText(value: string): string {
   // Bare scp-style git remote (`user@github.com:org/repo.git`)
   if (SCP_DOTTED_HOST_RE.test(trimmed)) {
     return stripUrlCredentials(trimmed) ?? '[redacted]';
+  }
+  // A descriptor may be nested inside a disambiguated Yarn path, virtual
+  // locator or patch. Never retain a second URL in the identifying prefix.
+  if (/(?:#|@|:)https?(?:%3a|:)/i.test(trimmed) && /(?:^yarn:|@virtual:|@patch:)/i.test(trimmed)) {
+    return '[redacted]';
   }
   // Named locator: `@scope/name@<ref>` or `name@<ref>`
   let atIdx: number;

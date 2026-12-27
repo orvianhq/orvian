@@ -443,3 +443,11 @@ describe('orvian init --yes on an existing Claude Code project', () => {
     expect(await snapshotTree()).toEqual(afterFirst);
   });
 });
+
+it('rejects paths that cannot be passed literally to the pinned Action', async () => {
+  await fs.unlink(p('package-lock.json'));
+  await write('app # note/package-lock.json', LOCKFILE);
+  const result = await run(['github', '--yes']);
+  expect(result.code).toBe(2);
+  await expect(read(WORKFLOW)).rejects.toMatchObject({ code: 'ENOENT' });
+});
