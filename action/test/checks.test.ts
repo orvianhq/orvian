@@ -72,9 +72,12 @@ it('pins the pre-release workflow to the actual checked-in bundle and reads only
   const { createHash } = await import('node:crypto');
   const workflow = readFileSync('docs/pilot/pr-vendored.yml', 'utf8');
   const digest = createHash('sha256').update(readFileSync('action/dist/index.mjs')).digest('hex');
-  expect(workflow).toContain(digest);
-  expect(workflow).toContain('git cat-file blob "$INPUT_POLICY_BASE:.github/orvian.mjs"');
+  const lines = workflow.split('\n').map((line) => line.trim());
+  const read = lines.indexOf('git cat-file blob "$INPUT_POLICY_BASE:.github/orvian.mjs" > "$bundle"');
+  const verify = lines.indexOf(`echo "${digest}  $bundle" | sha256sum --check`);
+  expect(read).toBeGreaterThanOrEqual(0);
+  expect(verify, `Expected verification of bundle SHA-256 ${digest} after reading the base`).toBeGreaterThan(read);
+  expect(lines.indexOf('node "$bundle"')).toBeGreaterThan(verify);
   expect(workflow).toContain('contents: read');
   expect(workflow).not.toMatch(/pull_request_target|secrets\.|npm install/);
-  expect(workflow.indexOf('sha256sum --check')).toBeLessThan(workflow.indexOf('node "$bundle"'));
 });

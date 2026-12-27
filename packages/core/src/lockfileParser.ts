@@ -2,6 +2,7 @@ import { BRAND } from './brand';
 import {
   assertLockfileByteSize,
   computeDependencyPaths,
+  sanitizeLocatorText,
   filterAndSortLockfilePaths,
   IGNORED_DISCOVERY_DIRS,
   isSupportedLockfileName,
@@ -182,7 +183,7 @@ function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map
     if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
     for (const [depName, spec] of Object.entries(section as Record<string, unknown>)) {
       if (typeof spec === 'string' && !map.has(depName)) {
-        map.set(depName, spec);
+        map.set(depName, sanitizeLocatorText(spec));
       }
     }
   }
@@ -318,6 +319,9 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
   packageEntries.sort(([a], [b]) => a.localeCompare(b));
 
   const rootPkg = (rawPackages as Record<string, unknown>)[''] as RawLockfilePackage | undefined;
+  if (rootPkg !== undefined && (!rootPkg || typeof rootPkg !== 'object' || Array.isArray(rootPkg))) {
+    throw new LockfileParseError('INVALID_STRUCTURE', 'Invalid npm root package entry.');
+  }
   const projectName =
     (typeof root.name === 'string' && root.name.trim()) ||
     (typeof rootPkg?.name === 'string' && rootPkg.name.trim()) ||

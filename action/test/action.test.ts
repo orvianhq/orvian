@@ -218,6 +218,28 @@ describe('Orvian Node 24 GitHub Action', () => {
     return json({ name: 'lodash', version: '4.17.20' });
   });
 
+  it('marks a failed base lookup partial even when the current lockfile is empty', async () => {
+    const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
+    try {
+      execFileSync('git', ['branch', 'main'], { cwd: dir });
+      await fs.writeFile(path.join(dir, 'package-lock.json'), '{"lockfileVersion":3,"packages":{"":{}}}');
+      const env = {
+        RUNNER_TEMP: dir, GITHUB_EVENT_NAME: 'pull_request', GITHUB_BASE_REF: 'main',
+        GITHUB_OUTPUT: path.join(dir, 'outputs'), INPUT_LOCKFILE: 'package-lock.json',
+        INPUT_FAIL_ON_NEW: 'high',
+      };
+      const opts = {
+        env, cwd: dir, log: vi.fn(),
+        fetchImpl: async () => Response.json({ results: [] }),
+      };
+      expect(await runGitHubAction(opts)).toBe(2);
+      expect(await fs.readFile(env.GITHUB_OUTPUT, 'utf8')).toContain('scan-status=partial');
+      expect(await runGitHubAction({ ...opts, env: { ...env, INPUT_ALLOW_PARTIAL: 'true' } })).toBe(0);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed (exit 2) when fail-on-new is set and the base ref cannot be read (audit #4)', async () => {
     const dir = await gitRepo({ 'package-lock.json': vulnerableLock });
     try {
@@ -1369,4 +1391,24 @@ describe('Orvian Node 24 GitHub Action', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+it.each(['directory', 'file'])('refuses a symlink in a custom report %s', async kind => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'report-link-'));
+  try {
+    await fs.writeFile(path.join(dir, 'package-lock.json'), '{"lockfileVersion":3,"packages":{"":{}}}');
+    const target = path.join(dir, 'existing.json');
+    await fs.writeFile(target, 'unchanged');
+    await fs.symlink(kind === 'directory' ? dir : target, path.join(dir, 'link'));
+    const code = await runGitHubAction({
+      cwd: dir, log: vi.fn(), env: {
+        INPUT_LOCAL_ONLY: 'true', RUNNER_TEMP: dir,
+        INPUT_JSON_OUTPUT: kind === 'directory' ? 'link/existing.json' : 'link',
+      },
+    });
+    expect(code).toBe(2);
+    expect(await fs.readFile(target, 'utf8')).toBe('unchanged');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

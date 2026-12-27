@@ -29,16 +29,15 @@ import {
 } from '@orvianlabs/core/gate';
 import {
   filterAndSortLockfilePaths,
-  isSupportedLockfileName,
   LockfileParseError,
   MAX_LOCKFILE_BYTES,
-  shouldSkipDiscoveryDir,
 } from '@orvianlabs/core/lockfileParser';
 import { runLockfileScan } from '@orvianlabs/core/scanner';
 import { normalizeExcludedNamespaces, sanitizeText } from '@orvianlabs/core/security';
 import type { ScanSnapshot, SnapshotDiff } from '@orvianlabs/core/types';
 
-import { review, markdown, sarif } from '../../packages/cli/src/review';
+import { discoverLockfiles } from '../../packages/cli/src/discoverLockfiles';
+import { review, markdown, sarif, historyError } from '../../packages/cli/src/review';
 
 export interface ActionEnv {
   [key: string]: string | undefined;
@@ -73,14 +72,46 @@ function validateSafeRelativePath(relPath: string): string {
   return cleaned;
 }
 
+// Reports can be configured inside a PR-controlled checkout. Inspect each
+// component before creating directories. Rename a private file so an existing
+// hard link cannot redirect a write to another file.
+async function writeReport(destination: string, content: string) {
+  const parent = path.dirname(destination);
+  let current = path.parse(destination).root;
+  for (const part of destination.slice(current.length).split(path.sep)) {
+    current = path.join(current, part);
+    const stat = await fs.lstat(current).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err;
+      return undefined;
+    });
+    if (!stat) break;
+    if (stat.isSymbolicLink() || (current === destination && !stat.isFile())) {
+      throw new Error('Refusing symlink or non-file report destination.');
+    }
+  }
+  await fs.mkdir(parent, { recursive: true });
+  const dir = await fs.mkdtemp(path.join(parent, '.orvian-'));
+  try {
+    const temp = path.join(dir, 'report');
+    await fs.writeFile(temp, content, { flag: 'wx', mode: 0o600 });
+    await fs.rename(temp, destination);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
 type BaseLockfileResult =
   | { kind: 'ok'; text: string; ref: string }
   | { kind: 'absent'; ref: string }
   | { kind: 'unreadable'; reason: string };
 
+function offlineGitEnv() {
+  return { ...process.env, GIT_ALLOW_PROTOCOL: '', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' };
+}
+
 function gitSucceeds(args: string[], cwd: string): boolean {
   try {
-    execFileSync('git', args, { cwd, stdio: 'ignore' });
+    execFileSync('git', args, { cwd, env: offlineGitEnv(), timeout: 15000, stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -108,12 +139,17 @@ function readGitBaseLockfile(
   if (!ref) {
     return { kind: 'unreadable', reason: `base ref "${baseRef}" was not found in the checkout` };
   }
-  if (!gitSucceeds(['cat-file', '-e', `${ref}:${lockfileRelPath}`], cwd)) {
-    return { kind: 'absent', ref };
-  }
   try {
-    const text = execFileSync('git', ['show', `${ref}:${lockfileRelPath}`], {
-      cwd,
+    // Only a successful empty listing proves absence. Missing blobs or
+    // unreadable trees must never count as a new file with an empty base.
+    const entry = execFileSync('git', ['ls-tree', '-z', ref, '--', lockfileRelPath], {
+      cwd, env: offlineGitEnv(), timeout: 15000, encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    if (!entry) return { kind: 'absent', ref };
+    if (!/^100(?:644|755) blob /.test(entry)) return { kind: 'unreadable', reason: 'Expected regular base file' };
+    const text = execFileSync('git', ['cat-file', 'blob', `${ref}:${lockfileRelPath}`], {
+      cwd, env: offlineGitEnv(), timeout: 15000,
       encoding: 'utf8',
       maxBuffer: 20 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -128,47 +164,6 @@ function readGitBaseLockfile(
 }
 
 const MAX_DISCOVERED_LOCKFILES = 50;
-const MAX_DISCOVERY_DEPTH = 6;
-
-/**
- * Recursively discovers supported lockfiles in the workspace, skipping ignored directories
- * (`node_modules`, `.git`, `dist`, `vendor`) and refusing symlinks.
- */
-async function discoverWorkspaceLockfiles(cwd: string): Promise<string[]> {
-  const found: string[] = [];
-
-  async function walk(absDir: string, relDir: string, depth: number): Promise<void> {
-    if (found.length >= MAX_DISCOVERED_LOCKFILES) return;
-    let entries;
-    try {
-      entries = await fs.readdir(absDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-
-    const subdirs: Array<{ abs: string; rel: string }> = [];
-    for (const entry of entries) {
-      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
-      if (entry.isSymbolicLink()) continue;
-      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
-      if (entry.isFile() && isSupportedLockfileName(entry.name)) {
-        found.push(relPath);
-      } else if (entry.isDirectory() && depth < MAX_DISCOVERY_DEPTH && !shouldSkipDiscoveryDir(entry.name)) {
-        subdirs.push({ abs: path.join(absDir, entry.name), rel: relPath });
-      }
-    }
-
-    for (const sub of subdirs) {
-      if (found.length >= MAX_DISCOVERED_LOCKFILES) break;
-      await walk(sub.abs, sub.rel, depth + 1);
-    }
-  }
-
-  await walk(path.resolve(cwd), '', 0);
-  return filterAndSortLockfilePaths(found);
-}
-
 /**
  * Auto-detects all target lockfiles when the `lockfile` input is omitted:
  * 1. On PR events with a readable base ref, checks `git diff --name-only <ref>...HEAD` for
@@ -192,33 +187,27 @@ async function autoDetectActionLockfiles(
       gitSucceeds(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], cwd),
     );
     if (ref) {
+      let diffOut: string;
       try {
-        const diffOut = execFileSync('git', ['diff', '--name-only', `${ref}...HEAD`], {
-          cwd,
+        diffOut = execFileSync('git', ['diff', '--name-only', '-z', '--diff-filter=d', `${ref}...HEAD`], {
+          cwd, env: offlineGitEnv(), timeout: 15000,
           encoding: 'utf8',
           maxBuffer: 4 * 1024 * 1024,
           stdio: ['ignore', 'pipe', 'ignore'],
         });
-        const candidates = filterAndSortLockfilePaths(diffOut.split(/\r?\n/));
-        const existing: string[] = [];
-        for (const rel of candidates) {
-          if (existing.length >= MAX_DISCOVERED_LOCKFILES) break;
-          try {
-            const cleaned = validateSafeRelativePath(rel);
-            const stat = await fs.lstat(path.resolve(cwd, cleaned));
-            if (stat.isFile() && !stat.isSymbolicLink()) existing.push(cleaned);
-          } catch {
-            // deleted or unsafe; skip
-          }
-        }
-        if (existing.length > 0) return existing;
       } catch {
-        // Fall through to workspace detection.
+        throw new Error('Could not enumerate changed lockfiles. Check checkout history and diff size.');
       }
+      const candidates = filterAndSortLockfilePaths(diffOut.split('\0'));
+      if (candidates.length > MAX_DISCOVERED_LOCKFILES) {
+        throw new Error('More than 50 lockfiles changed. Split the review.');
+      }
+      // Validate every changed file with the same checks as an explicit input.
+      if (candidates.length) return candidates;
     }
   }
 
-  const discovered = await discoverWorkspaceLockfiles(cwd);
+  const discovered = await discoverLockfiles(cwd, { maxFiles: MAX_DISCOVERED_LOCKFILES });
   return discovered.length > 0 ? discovered : ['package-lock.json'];
 }
 
@@ -316,6 +305,7 @@ async function runGitHubActionUnchecked(
       await fs.appendFile(env.GITHUB_STEP_SUMMARY, summary);
     }
     for (const repo of report.repositories) {
+      if (repo.historyUnavailable) command('error', repo.name + ' ' + historyError);
       if ('reason' in repo) command('error', repo.name + ' ' + repo.reason);
       for (const f of repo.findings.slice(0, 10)) {
         log(
@@ -451,7 +441,7 @@ async function runGitHubActionUnchecked(
   };
 
   const outDir = path.join(env.RUNNER_TEMP || os.tmpdir(), 'orvian-action-reports');
-  await fs.mkdir(outDir, { recursive: true });
+
 
   const jsonPath = getInput(env, 'json-output', path.join(outDir, 'orvian-report.json'));
   const mdPath = getInput(env, 'markdown-output', path.join(outDir, 'orvian-summary.md'));
@@ -487,6 +477,7 @@ async function runGitHubActionUnchecked(
       explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
 
     let basePartial = false;
+    let baseUnchecked = false;
     let diff: SnapshotDiff | null = null;
     let baseUnreadableReason: string | undefined;
 
@@ -517,6 +508,7 @@ async function runGitHubActionUnchecked(
             },
           );
           basePartial = baseline.status === 'partial';
+          baseUnchecked = baseline.incompleteReasons?.includes('unchecked-sources') ?? false;
           diff = compareSnapshots(baseline, current);
         } catch (err) {
           baseUnreadableReason = `the base lockfile could not be parsed (${sanitizeText(err instanceof Error ? err.message : String(err))})`;
@@ -528,7 +520,7 @@ async function runGitHubActionUnchecked(
       }
     }
 
-    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources, basePartial, messages: [] });
+    scannedTargets.push({ relLockfile, current, diff, baseUnreadableReason, allowedSources, basePartial, baseUnchecked, messages: [] });
   }
 
   const reportItems: MultiLockfileReportItem[] = scannedTargets.map((t) => ({
@@ -543,10 +535,8 @@ async function runGitHubActionUnchecked(
   const mdContent = multiMode
     ? exportMultiLockfileToMarkdown(reportItems)
     : exportSnapshotToMarkdown(scannedTargets[0]!.current, scannedTargets[0]!.diff);
-  await fs.mkdir(path.dirname(path.resolve(cwd, jsonPath)), { recursive: true });
-  await fs.mkdir(path.dirname(path.resolve(cwd, mdPath)), { recursive: true });
-  await fs.writeFile(path.resolve(cwd, jsonPath), jsonContent, 'utf8');
-  await fs.writeFile(path.resolve(cwd, mdPath), mdContent, 'utf8');
+  await writeReport(path.resolve(cwd, jsonPath), jsonContent);
+  await writeReport(path.resolve(cwd, mdPath), mdContent);
 
   let writtenSarif = '';
   if (generateSarif) {
@@ -554,15 +544,14 @@ async function runGitHubActionUnchecked(
       ? exportMultiLockfileToSarif(reportItems)
       : exportSnapshotToSarif(scannedTargets[0]!.current);
     const resolvedSarif = path.resolve(cwd, sarifPath);
-    await fs.mkdir(path.dirname(resolvedSarif), { recursive: true });
-    await fs.writeFile(resolvedSarif, sarifContent, 'utf8');
+    await writeReport(resolvedSarif, sarifContent);
     writtenSarif = resolvedSarif;
   }
 
   const totalDeps = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalDependencies, 0);
   const totalVulns = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalVulnerabilities, 0);
   const totalNewAdv = scannedTargets.reduce((sum, t) => sum + (t.diff?.summary.newAdvisories ?? 0), 0);
-  const combinedStatus = scannedTargets.some((t) => t.current.status === 'partial') ? 'partial' : 'complete';
+  const combinedStatus = scannedTargets.some((t) => t.current.status === 'partial' || t.basePartial || t.baseUnreadableReason) ? 'partial' : 'complete';
   const anyBaseCompared = scannedTargets.some((t) => Boolean(t.diff));
 
   const ghOutput = env.GITHUB_OUTPUT;
@@ -589,7 +578,7 @@ async function runGitHubActionUnchecked(
   let hasFailExit1 = false;
   let hasIncompleteExit2 = false;
 
-  for (const { relLockfile, current, diff, baseUnreadableReason, allowedSources, messages } of scannedTargets) {
+  for (const { relLockfile, current, diff, baseUnreadableReason, basePartial, baseUnchecked, allowedSources, messages } of scannedTargets) {
     if (diff && diff.summary.sourceChanges > 0) {
       command(
         'warning',
@@ -652,6 +641,11 @@ async function runGitHubActionUnchecked(
         hasIncompleteExit2 = true;
         continue;
       }
+    }
+
+    if (basePartial && (baseUnchecked || !allowPartial)) {
+      command('error', tag(relLockfile, 'Base scan incomplete. Check source coverage and upstream availability.'));
+      hasIncompleteExit2 = true;
     }
 
     if (baseUnreadableReason && needsBase) {
@@ -734,6 +728,7 @@ interface ScannedLockfileTarget {
   baseUnreadableReason?: string;
   allowedSources: Set<string>;
   basePartial: boolean;
+  baseUnchecked: boolean;
   messages: string[];
 }
 

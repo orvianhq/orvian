@@ -101,6 +101,22 @@ function repo(name: string, raw = lock()) {
   writeFileSync(join(cwd, file), raw);
   return commit(cwd);
 }
+it('pluralizes the Markdown lockfile count per repository', () => {
+  const counts = { high: 0, medium: 0 };
+  const clean = {
+    commit: 'a'.repeat(40), status: 'complete', compliance: 'pass',
+    counts, findings: [], history: null, osv: null,
+  };
+  const report = markdown({
+    version: 1, mode: 'inventory', advisories: 'skipped', complete: 2, counts, code: 0,
+    repositories: [
+      { ...clean, name: 'api', files: [file] },
+      { ...clean, name: 'web', files: [file, 'app/' + file] },
+    ],
+  });
+  expect(report).toContain('1 lockfile · 0 high · 0 medium');
+  expect(report).toContain('2 lockfiles · 0 high · 0 medium');
+});
 it('aggregates clean, malformed, missing and changed checkouts without network or leaked evidence', async () => {
   dir = root();
   const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('network'));
@@ -336,4 +352,47 @@ it('detects unversioned workspace replacement even without a comparable digest',
   expect(evaluatePolicy(policy(), file, link, await scan())).toMatchObject([
     { rule: 'orvian/source', disposition: 'violation' },
   ]);
+});
+
+it('keeps current violations but fails scheduled reporting when requested history is missing', async () => {
+  dir = root();
+  repo('api', lock({ integrity: '' }));
+  repo('web');
+  const env = {
+    GITHUB_EVENT_NAME: 'schedule',
+    INPUT_POLICY_REVIEW: 'web,api@' + '0'.repeat(40),
+    INPUT_LOCAL_ONLY: 'true',
+    RUNNER_TEMP: dir,
+    GITHUB_OUTPUT: join(dir, 'outputs'),
+    GITHUB_STEP_SUMMARY: join(dir, 'summary'),
+  };
+  const log = vi.fn();
+  expect(await runGitHubAction({ cwd: dir, env, log })).toBe(2);
+  const outputs = readFileSync(env.GITHUB_OUTPUT, 'utf8');
+  expect(outputs).toContain('scan-status=partial');
+  const data = JSON.parse(readFileSync(outputs.match(/json-report=(.*)/)![1]!, 'utf8'));
+  expect(data).toMatchObject({
+    complete: 2, code: 2, counts: { high: 1 },
+    repositories: [
+      { compliance: 'fail', history: null, historyUnavailable: true },
+      { compliance: 'pass', history: null },
+    ],
+  });
+  expect(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8')).toContain('Requested history unavailable');
+  expect(log.mock.calls.flat().join(' ')).toContain('::error::api Requested history unavailable');
+  expect(sarif(data).runs.map(r => r.invocations[0]?.executionSuccessful)).toEqual([false, true]);
+});
+
+it('refuses silent truncation at the shared workspace discovery limit', async () => {
+  dir = root();
+  for (let i = 0; i < 51; i++) {
+    const folder = join(dir, String(i));
+    mkdirSync(folder);
+    writeFileSync(join(folder, file), lock());
+  }
+  const log = vi.fn();
+  const env = { RUNNER_TEMP: dir, INPUT_LOCAL_ONLY: 'true' };
+  expect(await runGitHubAction({ cwd: dir, env, log })).toBe(2);
+  expect(log.mock.calls.flat().join(' ')).toContain('50 lockfiles');
+  expect(await runCli(['scan', '--local-only'], { cwd: dir, stdout: log, stderr: log })).toBe(2);
 });

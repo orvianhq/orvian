@@ -5,7 +5,7 @@
 export const BRAND = {
   name: 'Orvian',
   wordmark: 'orvian',
-  version: '0.3.0',
+  version: '0.3.1',
   storageDbName: 'orvian-local-db',
   legacyStorageDbName: 'axiom-local-db',
 } as const;

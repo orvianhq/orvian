@@ -2,7 +2,16 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
-## [0.3.0] - Release candidate
+## [0.3.1] - Release candidate
+
+- Print `1 lockfile` in Markdown policy reports and keep the plural for multiple lockfiles.
+- Keep current findings when requested weekly history is unavailable, mark the report partial and return exit code 2.
+- Report incomplete workspace discovery and unreadable PR baselines. Reject symlink report destinations and invalid lockfile paths in generated workflows.
+- Mark OSV coverage partial for malformed hits or mismatched advisory details while retaining valid matches.
+- Tighten public registry checks for npm, pnpm and Yarn, including nested Yarn Berry sources. Redact sensitive workspace and archive references.
+- Add an offline comparison with OSV-Scanner using a fixed advisory subset and document how to verify scheduled reporting.
+
+## [0.3.0]
 
 - Add offline review of committed npm, pnpm and Yarn lockfiles with versioned policies, scoped exceptions, annotations and JSON, Markdown and SARIF reports.
 - Compare against trusted PR policy and aggregate selected local checkouts with optional history. OSV inventory requires explicit CLI opt-in.

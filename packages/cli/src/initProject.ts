@@ -39,8 +39,8 @@ export interface ActionPin {
  * release, so a published CLI pins its own release.
  */
 export const RELEASED_ACTION_PIN: ActionPin = {
-  sha: '8444e9e338c0115c89713a6f9504b00f5c257ff3',
-  tag: 'v0.2.3',
+  sha: 'dbfbb95d53b3f5a40e1fb7c12ee14be1e0471bb9',
+  tag: 'v0.3.0',
 };
 
 declare const __ORVIAN_ACTION_PIN__: ActionPin | null | undefined;
@@ -56,6 +56,11 @@ const CHECKOUT_PIN = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 
 const ACTION_USES = /orvianhq\/orvian@[0-9a-f]{40} # v[0-9A-Za-z.-]+/;
 
 export function workflowYaml(pin: ActionPin, lockfile?: string): string {
+  // This value is written as a plain YAML scalar and interpreted by Actions.
+  if (lockfile && (!/^[a-zA-Z0-9._/][a-zA-Z0-9._/-]{0,219}$/.test(lockfile) ||
+      lockfile.includes('..') || lockfile.startsWith('/'))) {
+    throw new Error('Unsupported lockfile path. Use simple repository-relative paths for GitHub Actions.');
+  }
   const lockfileLine = lockfile ? `\n          lockfile: ${lockfile}` : '';
   return `# Written by \`npx @orvianlabs/cli init\`. Running it again only moves the
 # orvianhq/orvian pin below to a newer release, and only while the rest of

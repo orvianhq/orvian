@@ -178,7 +178,7 @@ export async function review(
     const [name, previous] = spec.split('@');
     if (!name) fail('Missing checkout directory.');
     const dir = path.resolve(cwd, name);
-    const empty = { name, files: [], findings: [], counts: null, compliance: 'unknown', history: null };
+    const empty = { historyUnavailable: undefined, name, files: [], findings: [], counts: null, compliance: 'unknown', history: null };
     try {
       if (failedCheckouts.includes(name)) {
         fail('Checkout failed. Verify token expiry, repository selection and Contents read permission.');
@@ -235,6 +235,7 @@ export async function review(
         status: 'complete',
         compliance: findings.some((f) => f.disposition === 'violation') ? 'fail' : 'pass',
         history,
+        ...(previous && !history ? { historyUnavailable: true } : {}),
       });
     } catch (err) {
       const reason =
@@ -248,8 +249,9 @@ export async function review(
   const all = repositories.flatMap((r) => r.findings);
   const complete = repositories.filter((r) => r.status === 'complete').length;
   const partial = repositories.some((r) => 'osv' in r && r.osv?.status === 'partial');
+  const missingHistory = repositories.some((r) => r.historyUnavailable);
   const code =
-    partial || complete !== repositories.length
+    missingHistory || partial || complete !== repositories.length
       ? 2
       : repositories.some((r) => r.compliance === 'fail')
         ? 1
@@ -269,6 +271,7 @@ export async function review(
   };
 }
 type Report = Awaited<ReturnType<typeof review>>;
+export const historyError = 'Requested history unavailable. Check the previous commit and checkout depth.';
 export function markdown(report: Report) {
   const lines = [
     '# Lockfile policy review',
@@ -295,7 +298,7 @@ export function markdown(report: Report) {
     }
     lines.push(
       '`' + r.commit + '`',
-      r.files.length + ' lockfiles · ' + r.counts.high + ' high · ' + r.counts.medium + ' medium',
+      `${r.files.length} ${r.files.length === 1 ? 'lockfile' : 'lockfiles'} · ${r.counts.high} high · ${r.counts.medium} medium`,
       r.history
         ? 'New ' +
             r.history.new.length +
@@ -303,7 +306,7 @@ export function markdown(report: Report) {
             r.history.resolved.length +
             ' · removed files ' +
             r.history.removedFiles.length
-        : 'History unavailable',
+        : r.historyUnavailable ? historyError : 'History not requested',
     );
     lines.push('Files: ' + r.files.map((file) => '`' + file + '`').join(', '));
     if (r.osv) {
@@ -376,9 +379,9 @@ export function sarif(report: Report) {
       automationDetails: { id: r.name + '/' },
       invocations: [
         {
-          executionSuccessful: r.status === 'complete',
-          ...('reason' in r
-            ? { toolExecutionNotifications: [{ level: 'error', message: { text: r.reason } }] }
+          executionSuccessful: r.status === 'complete' && !r.historyUnavailable,
+          ...('reason' in r || r.historyUnavailable
+            ? { toolExecutionNotifications: [{ level: 'error', message: { text: 'reason' in r ? r.reason : historyError } }] }
             : {}),
         },
       ],

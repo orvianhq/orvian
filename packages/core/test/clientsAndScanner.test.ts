@@ -310,3 +310,53 @@ describe('npm metadata, caching, local-only mode, partial failures and cancellat
     expect(snap.warnings.some((w) => w.includes('Metadata unavailable'))).toBe(true);
   });
 });
+
+describe('OSV identity and nested response validation', () => {
+  it.each([{ vulns: {} }, { vulns: [null] }, { vulns: [{ id: '../bad' }] }, { next_page_token: 42 }])(
+    'does not report malformed nested results as clean %#', async (entry) => {
+      const result = await queryOsvVulnerabilities([makeDep()], {
+        fetchImpl: async () => makeResponse({ results: [entry] }),
+      });
+      expect(result.status).not.toBe('ok');
+      expect(result.warnings.length).toBeGreaterThan(0);
+    },
+  );
+
+  it('keeps valid batch hits when the detail ID disagrees and rejects unrelated withdrawals', async () => {
+    const result = await queryOsvVulnerabilities([makeDep()], {
+      cache: new RequestCache({ persistence: null }),
+      fetchImpl: async (url) => makeResponse(String(url).endsWith('/querybatch')
+        ? { results: [{ vulns: [{ id: 'GHSA-one' }, {}] }] }
+        : { id: 'GHSA-other', withdrawn: '2025-01-01T00:00:00Z' }),
+    });
+    expect(result.status).toBe('partial');
+    expect(result.findings).toMatchObject([{ id: 'GHSA-one', severity: 'unknown' }]);
+    expect(result.withdrawnFiltered).toBe(0);
+  });
+});
+
+it('rejects a cached OSV withdrawal for a different identity without dropping the batch hit', async () => {
+  const cache = new RequestCache({ persistence: null });
+  await cache.set('osv:vuln:GHSA-one', { id: 'GHSA-other', withdrawn: '2025-01-01T00:00:00Z' }, 60000);
+  const fetchImpl = vi.fn(async () => makeResponse({ results: [{ vulns: [{ id: 'GHSA-one' }] }] }));
+  const result = await queryOsvVulnerabilities([makeDep()], { cache, fetchImpl });
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(result.status).toBe('partial');
+  expect(result.withdrawnFiltered).toBe(0);
+  expect(result.findings).toMatchObject([{ id: 'GHSA-one', severity: 'unknown' }]);
+});
+
+it('reports partial coverage on a malformed OSV batch even with zero findings and full metadata', async () => {
+  const scan = await runLockfileScan(JSON.stringify({
+    lockfileVersion: 3, packages: { '': {}, 'node_modules/widget': {
+      version: '1.0.0', resolved: 'https://registry.npmjs.org/widget/-/widget-1.0.0.tgz',
+    } },
+  }), 'package-lock.json', {
+    cache: new RequestCache({ persistence: null }),
+    fetchImpl: async url => makeResponse(String(url).endsWith('/querybatch')
+      ? { results: [{ vulns: [null] }] } : { name: 'widget', version: '1.0.0' }),
+  });
+  expect(scan.stats).toMatchObject({ metadataChecked: 1, totalVulnerabilities: 0 });
+  expect(scan.status).toBe('partial');
+  expect(scan.incompleteReasons).toContain('upstream');
+});

@@ -224,6 +224,7 @@ export async function queryOsvVulnerabilities(
   let failedBatches = 0;
   let totalBatches = 0;
   let unfinishedPagination = 0;
+  let malformedResults = 0;
 
   for (let i = 0; i < queryable.length; i += OSV_BATCH_SIZE) {
     if (signal?.aborted) {
@@ -281,6 +282,11 @@ export async function queryOsvVulnerabilities(
           const res = results[idx];
           if (!item || !res) continue;
 
+          // Keep valid hits even if another item or page token is malformed.
+          if (
+            (res.vulns !== undefined && !Array.isArray(res.vulns)) ||
+            (res.next_page_token !== undefined && typeof res.next_page_token !== 'string')
+          ) malformedResults++;
           if (Array.isArray(res.vulns)) {
             for (const v of res.vulns) {
               if (v && typeof v.id === 'string' && isValidOsvId(v.id)) {
@@ -291,7 +297,7 @@ export async function queryOsvVulnerabilities(
                   hitsByPackageKey.set(item.dep.key, bucket);
                 }
                 bucket.vulnIds.add(v.id);
-              }
+              } else malformedResults++;
             }
           }
 
@@ -318,6 +324,8 @@ export async function queryOsvVulnerabilities(
       unfinishedPagination += pending.length;
     }
   }
+
+  if (malformedResults) warnings.push('Malformed OSV results. Advisory coverage is incomplete.');
 
   if (unfinishedPagination > 0) {
     warnings.push(
@@ -357,8 +365,10 @@ export async function queryOsvVulnerabilities(
                 allowedOrigins: OSV_ALLOWED_ORIGINS,
               },
             ),
-          (val) => Boolean(val && typeof val.id === 'string'),
+          (val) => val?.id === vulnId,
         );
+        // Validate cache hits too, before applying withdrawal or severity.
+        if (detail?.id !== vulnId) throw new Error('OSV advisory identity mismatch');
         detailById.set(vulnId, detail);
       } catch (err) {
         if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
@@ -469,7 +479,7 @@ export async function queryOsvVulnerabilities(
   });
 
   const status =
-    failedBatches > 0 || failedDetailCount > 0 || unfinishedPagination > 0 ? 'partial' : 'ok';
+    failedBatches > 0 || failedDetailCount > 0 || malformedResults > 0 || unfinishedPagination > 0 ? 'partial' : 'ok';
 
   return {
     findings,
