@@ -1,5 +1,6 @@
 import {
   addedStrongerAlgorithm,
+  effectiveInstallScripts,
   integrityChange,
   integrityHasAlgorithm,
   isRedactedResolvedValue,
@@ -241,8 +242,14 @@ function notLookedUpReason(name: string, current: ScanSnapshot, currDeps: readon
   if (current.vulnerabilityQueryStatus !== 'ok') {
     return 'the OSV lookup in the current scan failed';
   }
-  const options = { assumePublicUnresolved: current.assumePublicUnresolved === true };
+  const options = {
+    assumePublicUnresolved: current.assumePublicUnresolved === true,
+    assumedPublicKeys: current.assumedPublicKeys,
+  };
   for (const dep of currDeps) {
+    if (current.failedOsvKeys?.includes(dep.key)) {
+      return `${dep.name}@${dep.resolvedVersion} could not be looked up (OSV lookup failed)`;
+    }
     if (isOsvCheckable(dep, current.excludedNamespaces, options)) continue;
     const label = `${dep.name}@${dep.resolvedVersion}`;
     if (matchesExcludedNamespace(name, current.excludedNamespaces)) return `${label} is excluded by scope`;
@@ -581,20 +588,22 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     }
 
     // Installation lifecycle script changes
-    const prevScriptsStr = formatScripts(prevMeta.installScripts);
-    const currScriptsStr = formatScripts(currMeta.installScripts);
+    const prevEffectiveScripts = effectiveInstallScripts(prevMeta.installScripts, prevRep.dep);
+    const currEffectiveScripts = effectiveInstallScripts(currMeta.installScripts, currRep.dep);
+    const prevScriptsStr = formatScripts(prevEffectiveScripts);
+    const currScriptsStr = formatScripts(currEffectiveScripts);
     if (prevScriptsStr !== currScriptsStr) {
       const addedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
-        (k) => !prevMeta.installScripts[k] && Boolean(currMeta.installScripts[k]),
+        (k) => !prevEffectiveScripts[k] && Boolean(currEffectiveScripts[k]),
       );
       const removedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
-        (k) => Boolean(prevMeta.installScripts[k]) && !currMeta.installScripts[k],
+        (k) => Boolean(prevEffectiveScripts[k]) && !currEffectiveScripts[k],
       );
       const modifiedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
         (k) =>
-          Boolean(prevMeta.installScripts[k]) &&
-          Boolean(currMeta.installScripts[k]) &&
-          prevMeta.installScripts[k] !== currMeta.installScripts[k],
+          Boolean(prevEffectiveScripts[k]) &&
+          Boolean(currEffectiveScripts[k]) &&
+          prevEffectiveScripts[k] !== currEffectiveScripts[k],
       );
 
       const parts: string[] = [];

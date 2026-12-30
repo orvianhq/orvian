@@ -64,6 +64,8 @@ interface RawLockfilePackage {
   peer?: unknown;
   bundled?: unknown;
   inBundle?: unknown;
+  bundleDependencies?: unknown;
+  bundledDependencies?: unknown;
   extraneous?: unknown;
   link?: unknown;
   hasInstallScript?: unknown;
@@ -129,6 +131,11 @@ function isBundledEntry(entry: RawLockfilePackage | undefined): boolean {
   return entry?.inBundle === true || entry?.bundled === true;
 }
 
+function declaresBundleDependencies(entry: RawLockfilePackage | undefined): boolean {
+  const list = entry?.bundleDependencies ?? entry?.bundledDependencies;
+  return list === true || (Array.isArray(list) && list.length > 0);
+}
+
 const UNRESOLVED_RANK: Record<UnresolvedKind, number> = {
   'bundled-public': 0,
   alias: 1,
@@ -139,9 +146,9 @@ const UNRESOLVED_RANK: Record<UnresolvedKind, number> = {
 
 /**
  * Why an entry with no "resolved" value has none. A bundled entry ships inside the tarball
- * of the nearest ancestor that is not itself bundled (npm records no source for it). Only
- * when that ancestor resolves from the public npm registry is the bundled copy's origin
- * known: everything else stays unproven.
+ * of the nearest ancestor that is not itself bundled (or that explicitly declares
+ * bundleDependencies and records its own resolved source). Only when that ancestor resolves
+ * from the public npm registry is the bundled copy's origin known: everything else stays unproven.
  */
 function unresolvedKindAt(
   entry: LockfileEntry,
@@ -151,6 +158,11 @@ function unresolvedKindAt(
   if (isBundledEntry(rawEntryByPath.get(entry.path))) {
     let bundler = parentPath(entry.path);
     while (bundler.includes('node_modules/') && isBundledEntry(rawEntryByPath.get(bundler))) {
+      const bundlerRaw = rawEntryByPath.get(bundler);
+      const bundlerEntry = entryByPath.get(bundler);
+      if (declaresBundleDependencies(bundlerRaw) && bundlerEntry?.resolvedUrl) {
+        break;
+      }
       bundler = parentPath(bundler);
     }
     // Bundled by the project itself or one of its workspaces: its source is not recorded.
@@ -168,40 +180,66 @@ function unresolvedKindAt(
   return 'no-resolved';
 }
 
-function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map<string, string> {
-  const map = new Map<string, string>();
-  if (!rootEntry) return map;
+function collectScopedDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): {
+  prod: Map<string, string>;
+  optional: Map<string, string>;
+  dev: Map<string, string>;
+} {
+  const prod = new Map<string, string>();
+  const optional = new Map<string, string>();
+  const dev = new Map<string, string>();
+  if (!rootEntry) return { prod, optional, dev };
 
-  const sections = [
-    rootEntry.dependencies,
-    rootEntry.devDependencies,
-    rootEntry.optionalDependencies,
-    rootEntry.peerDependencies,
-  ];
-
-  for (const section of sections) {
-    if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+  const add = (section: unknown, target: Map<string, string>) => {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) return;
     for (const [depName, spec] of Object.entries(section as Record<string, unknown>)) {
-      if (typeof spec === 'string' && !map.has(depName)) {
-        map.set(depName, sanitizeLocatorText(spec));
+      if (typeof spec === 'string' && !target.has(depName)) {
+        target.set(depName, sanitizeLocatorText(spec));
       }
+    }
+  };
+
+  add(rootEntry.dependencies, prod);
+  add(rootEntry.peerDependencies, prod);
+  add(rootEntry.optionalDependencies, optional);
+  add(rootEntry.devDependencies, dev);
+  return { prod, optional, dev };
+}
+
+function collectDirectSpecifiers(rootEntry: RawLockfilePackage | undefined): Map<string, string> {
+  const { prod, optional, dev } = collectScopedDirectSpecifiers(rootEntry);
+  const map = new Map<string, string>();
+  for (const source of [prod, dev, optional]) {
+    for (const [depName, spec] of source) {
+      if (!map.has(depName)) map.set(depName, spec);
     }
   }
   return map;
 }
 
-function collectDeclaredChildNames(entry: RawLockfilePackage, includeDev = false): string[] {
-  const names = new Set<string>();
-  const sections = [entry.dependencies, entry.optionalDependencies, entry.peerDependencies];
-  // devDependencies are installed only for the root and for workspace / local folders.
-  if (includeDev) sections.push(entry.devDependencies);
-  for (const section of sections) {
-    if (!section || typeof section !== 'object' || Array.isArray(section)) continue;
+function collectScopedDeclaredChildNames(
+  entry: RawLockfilePackage,
+  includeDev = false,
+): { prod: string[]; optional: string[]; dev: string[] } {
+  const prod = new Set<string>();
+  const optional = new Set<string>();
+  const dev = new Set<string>();
+  const add = (section: unknown, target: Set<string>) => {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) return;
     for (const key of Object.keys(section as Record<string, unknown>)) {
-      if (key) names.add(key);
+      if (key) target.add(key);
     }
-  }
-  return Array.from(names);
+  };
+  add(entry.dependencies, prod);
+  add(entry.peerDependencies, prod);
+  add(entry.optionalDependencies, optional);
+  // devDependencies are installed only for the root and for workspace / local folders.
+  if (includeDev) add(entry.devDependencies, dev);
+  return {
+    prod: Array.from(prod),
+    optional: Array.from(optional),
+    dev: Array.from(dev),
+  };
 }
 
 /**
@@ -291,6 +329,12 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
   const lockfileVersion = root.lockfileVersion;
 
   if (lockfileVersion !== 2 && lockfileVersion !== 3) {
+    if (lockfileVersion === 1 || lockfileVersion === '1') {
+      throw new LockfileParseError(
+        'UNSUPPORTED_VERSION',
+        `Unsupported npm lockfileVersion 1 (npm v6 format). ${BRAND.name} requires lockfileVersion 2 or 3 (npm 7+) because v1 omits the normalized packages map needed for accurate path and source verification. Upgrade with npm 7+ (for example: npm install --package-lock-only) and re-scan.`,
+      );
+    }
     const found =
       typeof lockfileVersion === 'number' || typeof lockfileVersion === 'string'
         ? `version ${sanitizeText(String(lockfileVersion)).slice(0, 40)}`
@@ -322,10 +366,11 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
   if (rootPkg !== undefined && (!rootPkg || typeof rootPkg !== 'object' || Array.isArray(rootPkg))) {
     throw new LockfileParseError('INVALID_STRUCTURE', 'Invalid npm root package entry.');
   }
+  const fileBase = fileName.split(/[\\/]/).pop() || fileName;
   const projectName =
     (typeof root.name === 'string' && root.name.trim()) ||
     (typeof rootPkg?.name === 'string' && rootPkg.name.trim()) ||
-    fileName.replace(/\.json$/i, '') ||
+    fileBase.replace(/\.json$/i, '') ||
     'unnamed-project';
   const projectVersion =
     (typeof root.version === 'string' && root.version.trim()) ||
@@ -583,33 +628,66 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
 
   // Direct dependencies of the root and of every workspace / local folder, resolved with
   // npm's lookup rules (nested node_modules first, then hoisted).
+  const prodDirectKeys = new Set<string>();
+  const nonDevDirectKeys = new Set<string>();
   const folderPaths = [
     '',
     ...Array.from(rawEntryByPath.keys()).filter((p) => !p.includes('node_modules/')),
   ];
   for (const folder of folderPaths) {
     const folderEntry = folder === '' ? rootPkg : rawEntryByPath.get(folder);
-    for (const [depName, spec] of collectDirectSpecifiers(folderEntry)) {
-      const depKey = resolveChildPath(folder, depName, pathToKey);
-      const record = depKey ? byKey.get(depKey) : undefined;
-      if (!record || record.sourceType === 'local') continue;
-      record.direct = true;
-      record.specifier ??= spec;
-    }
+    const scoped = collectScopedDirectSpecifiers(folderEntry);
+    const registerDirect = (
+      specs: ReadonlyMap<string, string>,
+      tier: 'prod' | 'optional' | 'dev',
+    ) => {
+      for (const [depName, spec] of specs) {
+        const depKey = resolveChildPath(folder, depName, pathToKey);
+        const record = depKey ? byKey.get(depKey) : undefined;
+        if (!record || record.sourceType === 'local') continue;
+        record.direct = true;
+        record.specifier ??= spec;
+        if (tier === 'prod') {
+          prodDirectKeys.add(record.key);
+          nonDevDirectKeys.add(record.key);
+        } else if (tier === 'optional') {
+          nonDevDirectKeys.add(record.key);
+        }
+      }
+    };
+    registerDirect(scoped.prod, 'prod');
+    registerDirect(scoped.optional, 'optional');
+    registerDirect(scoped.dev, 'dev');
   }
 
   // Derive directed dependency edges from each package's declared dependencies
   const adjacency = new Map<string, Set<string>>();
+  const prodAdjacency = new Map<string, Set<string>>();
+  const nonDevAdjacency = new Map<string, Set<string>>();
   const edgeSeen = new Set<string>();
   const dependencyEdges: DependencyEdge[] = [];
-  const addEdge = (parentKey: string, childKey: string) => {
+  const addAdjacencyEdge = (map: Map<string, Set<string>>, parentKey: string, childKey: string) => {
     if (childKey === parentKey) return;
-    let set = adjacency.get(parentKey);
+    let set = map.get(parentKey);
     if (!set) {
       set = new Set();
-      adjacency.set(parentKey, set);
+      map.set(parentKey, set);
     }
     set.add(childKey);
+  };
+  const addEdge = (
+    parentKey: string,
+    childKey: string,
+    tier: 'prod' | 'optional' | 'dev' = 'prod',
+  ) => {
+    if (childKey === parentKey) return;
+    addAdjacencyEdge(adjacency, parentKey, childKey);
+    if (tier === 'prod') {
+      addAdjacencyEdge(prodAdjacency, parentKey, childKey);
+      addAdjacencyEdge(nonDevAdjacency, parentKey, childKey);
+    } else if (tier === 'optional') {
+      addAdjacencyEdge(nonDevAdjacency, parentKey, childKey);
+    }
     const edgeId = `${parentKey}=>${childKey}`;
     if (!edgeSeen.has(edgeId)) {
       edgeSeen.add(edgeId);
@@ -624,13 +702,22 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
     // A workspace link points at its folder entry.
     if (entry.link === true && typeof entry.resolved === 'string') {
       const targetKey = pathToKey.get(entry.resolved.trim());
-      if (targetKey) addEdge(parentKey, targetKey);
+      if (targetKey) addEdge(parentKey, targetKey, 'prod');
     }
 
     const isFolder = !pkgPath.includes('node_modules/');
-    for (const childName of collectDeclaredChildNames(entry, isFolder)) {
+    const childNames = collectScopedDeclaredChildNames(entry, isFolder);
+    for (const childName of childNames.prod) {
       const childKey = resolveChildPath(pkgPath, childName, pathToKey);
-      if (childKey) addEdge(parentKey, childKey);
+      if (childKey) addEdge(parentKey, childKey, 'prod');
+    }
+    for (const childName of childNames.optional) {
+      const childKey = resolveChildPath(pkgPath, childName, pathToKey);
+      if (childKey) addEdge(parentKey, childKey, 'optional');
+    }
+    for (const childName of childNames.dev) {
+      const childKey = resolveChildPath(pkgPath, childName, pathToKey);
+      if (childKey) addEdge(parentKey, childKey, 'dev');
     }
   }
 
@@ -660,7 +747,12 @@ function parseNpmPackageLock(rawText: string, fileName = 'package-lock.json'): P
     return a.resolvedVersion.localeCompare(b.resolvedVersion);
   });
 
-  computeDependencyPaths(dependencies, adjacency);
+  computeDependencyPaths(dependencies, adjacency, {
+    prodDirectKeys,
+    nonDevDirectKeys,
+    prodAdjacency,
+    nonDevAdjacency,
+  });
 
   dependencyEdges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 

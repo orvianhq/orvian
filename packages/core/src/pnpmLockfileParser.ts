@@ -23,7 +23,10 @@ import { parseYamlDocuments, YamlParseError } from './yamlParser';
 function isDefaultRegistry(value: string): boolean {
   try {
     const url = new URL(value.trim());
-    return url.href === 'https://registry.npmjs.org/';
+    return (
+      url.href === 'https://registry.npmjs.org/' ||
+      url.href === 'https://registry.yarnpkg.com/'
+    );
   } catch {
     return false;
   }
@@ -368,6 +371,8 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
   const knownNodeKeys = new Set(nodeMap.keys());
   const rawEntries: NormalizedEntryInput[] = [];
   const pathEdges: Array<[string, string]> = [];
+  const prodPathEdges: Array<[string, string]> = [];
+  const optPathEdges: Array<[string, string]> = [];
   const warnings: string[] = [];
 
   // Map from nodeKey -> direct/alias/specifier metadata from importers
@@ -461,6 +466,7 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
         if (!target) continue;
         prodKids.push(target);
         pathEdges.push([nodeKey, target]);
+        prodPathEdges.push([nodeKey, target]);
         let al = aliasesByNode.get(target);
         if (!al) {
           al = new Set();
@@ -478,6 +484,7 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
         if (!target) continue;
         optKids.push(target);
         pathEdges.push([nodeKey, target]);
+        optPathEdges.push([nodeKey, target]);
         let al = aliasesByNode.get(target);
         if (!al) {
           al = new Set();
@@ -615,7 +622,8 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
     });
   }
 
-  const projectName = fileName.replace(/\.(?:ya?ml|json)$/i, '') || 'pnpm-project';
+  const baseFileName = fileName.split(/[\\/]/).pop() ?? fileName;
+  const projectName = baseFileName.replace(/\.(?:ya?ml|json)$/i, '') || 'pnpm-project';
 
   return finalizeNormalizedLockfile({
     projectName,
@@ -624,6 +632,10 @@ export function parsePnpmLock(rawText: string, fileName = 'pnpm-lock.yaml'): Par
     fileName,
     rawEntries,
     pathEdges,
+    prodDirectPaths: prodRoots,
+    optDirectPaths: optRoots,
+    prodPathEdges,
+    optPathEdges,
     warnings,
   });
 }

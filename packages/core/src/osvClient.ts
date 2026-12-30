@@ -57,6 +57,10 @@ export interface OsvQueryResult {
   status: 'ok' | 'partial' | 'unavailable';
   withdrawnFiltered: number;
   warnings: string[];
+  /** Dependency keys whose OSV querybatch lookup completed cleanly */
+  checkedKeys: string[];
+  /** Dependency keys whose OSV querybatch lookup failed, returned malformed data, or hit pagination limit */
+  failedKeys: string[];
 }
 
 export interface QueryOsvOptions {
@@ -64,8 +68,10 @@ export interface QueryOsvOptions {
   cache?: RequestCache;
   fetchImpl?: typeof fetch;
   excludeNamespaces?: readonly string[];
-  /** Also check entries with no recorded source (--assume-public-unresolved) */
+  /** Also check all eligible entries with no recorded source (--assume-public-unresolved) */
   assumePublicUnresolved?: boolean;
+  /** Explicitly authorized unresolved dependency keys to check as assumed-public */
+  assumedPublicKeys?: ReadonlySet<string> | readonly string[];
   now?: () => string;
 }
 
@@ -201,11 +207,12 @@ export async function queryOsvVulnerabilities(
     fetchImpl,
     excludeNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
     now = () => new Date().toISOString(),
   } = options;
 
   const queryable = dependencies.filter((d) =>
-    isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved }),
+    isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved, assumedPublicKeys }),
   );
 
   if (queryable.length === 0) {
@@ -214,12 +221,16 @@ export async function queryOsvVulnerabilities(
       status: 'ok',
       withdrawnFiltered: 0,
       warnings: [],
+      checkedKeys: [],
+      failedKeys: [],
     };
   }
 
   const warnings: string[] = [];
   const hitsByPackageKey = new Map<string, { dep: DependencyRecord; vulnIds: Set<string> }>();
   const allVulnIds = new Set<string>();
+  const checkedSet = new Set<string>();
+  const failedSet = new Set<string>();
 
   let failedBatches = 0;
   let totalBatches = 0;
@@ -282,11 +293,15 @@ export async function queryOsvVulnerabilities(
           const res = results[idx];
           if (!item || !res) continue;
 
+          let itemMalformed = false;
           // Keep valid hits even if another item or page token is malformed.
           if (
             (res.vulns !== undefined && !Array.isArray(res.vulns)) ||
             (res.next_page_token !== undefined && typeof res.next_page_token !== 'string')
-          ) malformedResults++;
+          ) {
+            malformedResults++;
+            itemMalformed = true;
+          }
           if (Array.isArray(res.vulns)) {
             for (const v of res.vulns) {
               if (v && typeof v.id === 'string' && isValidOsvId(v.id)) {
@@ -297,12 +312,22 @@ export async function queryOsvVulnerabilities(
                   hitsByPackageKey.set(item.dep.key, bucket);
                 }
                 bucket.vulnIds.add(v.id);
-              } else malformedResults++;
+              } else {
+                malformedResults++;
+                itemMalformed = true;
+              }
             }
+          }
+
+          if (itemMalformed) {
+            failedSet.add(item.dep.key);
+            checkedSet.delete(item.dep.key);
           }
 
           if (typeof res.next_page_token === 'string' && res.next_page_token.trim()) {
             nextPending.push({ dep: item.dep, pageToken: res.next_page_token });
+          } else if (!itemMalformed && !failedSet.has(item.dep.key)) {
+            checkedSet.add(item.dep.key);
           }
         }
 
@@ -312,6 +337,10 @@ export async function queryOsvVulnerabilities(
           throw err;
         }
         failedBatches++;
+        for (const item of pending) {
+          failedSet.add(item.dep.key);
+          checkedSet.delete(item.dep.key);
+        }
         warnings.push(
           `OSV vulnerability batch query failed (${err instanceof Error ? err.message : 'network error'}).`,
         );
@@ -322,6 +351,10 @@ export async function queryOsvVulnerabilities(
     // A failed batch is already counted; only flag slices that stopped at the page limit.
     if (pending.length > 0 && failedBatches === failedBeforeSlice) {
       unfinishedPagination += pending.length;
+      for (const item of pending) {
+        failedSet.add(item.dep.key);
+        checkedSet.delete(item.dep.key);
+      }
     }
   }
 
@@ -339,6 +372,8 @@ export async function queryOsvVulnerabilities(
       status: 'unavailable',
       withdrawnFiltered: 0,
       warnings,
+      checkedKeys: [],
+      failedKeys: Array.from(failedSet).sort(),
     };
   }
 
@@ -486,5 +521,7 @@ export async function queryOsvVulnerabilities(
     status,
     withdrawnFiltered: withdrawnSeen.size,
     warnings,
+    checkedKeys: Array.from(checkedSet).sort(),
+    failedKeys: Array.from(failedSet).sort(),
   };
 }

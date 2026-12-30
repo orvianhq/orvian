@@ -1,3 +1,4 @@
+import { effectiveInstallScripts } from './security';
 import type {
   DependencyRecord,
   PackageMetadata,
@@ -73,7 +74,7 @@ export function computeScanStats(
       if (meta.status === 'ok') {
         metadataChecked++;
         if (meta.deprecated) deprecatedCount++;
-        if (Object.keys(meta.installScripts).length > 0) {
+        if (Object.keys(effectiveInstallScripts(meta.installScripts, dep)).length > 0) {
           installScriptCount++;
         }
       } else if (meta.status === 'unavailable') {

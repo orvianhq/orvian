@@ -415,8 +415,9 @@ function parseYarnClassic(rawText: string, fileName: string): ParsedLockfile {
 
   inferDirectEntries(rawEntries, pathEdges, rootCandidates);
 
+  const baseFileName = fileName.split(/[\\/]/).pop() ?? fileName;
   return finalizeNormalizedLockfile({
-    projectName: fileName.replace(/\.lock$/i, '') || 'yarn-project',
+    projectName: baseFileName.replace(/\.lock$/i, '') || 'yarn-project',
     lockfileFormat: 'yarn-classic',
     lockfileVersion: 1,
     fileName,
@@ -606,7 +607,8 @@ function parseYarnBerry(rawText: string, fileName: string): ParsedLockfile {
     isWorkspace: boolean;
   }> = [];
 
-  let projectName = fileName.replace(/\.lock$/i, '') || 'yarn-project';
+  const baseFileName = fileName.split(/[\\/]/).pop() ?? fileName;
+  let projectName = baseFileName.replace(/\.lock$/i, '') || 'yarn-project';
   let projectVersion: string | undefined;
 
   for (const rawKey of topKeys) {

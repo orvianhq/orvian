@@ -7,7 +7,7 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { evaluatePolicy, parsePolicy, safeFile, type Finding } from '@orvianlabs/core/policy';
 import { runLockfileScan } from '@orvianlabs/core/scanner';
-import { isSupportedLockfileName, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
+import { isSupportedLockfileName, LockfileParseError, MAX_LOCKFILE_BYTES } from '@orvianlabs/core/lockfileParser';
 
 class CoverageError extends Error {}
 function fail(reason: string): never {
@@ -116,12 +116,15 @@ async function inventory(
       remaining -= Buffer.byteLength(raw);
       if (remaining < 0) fail('Review exceeds 48 MiB.');
       try {
-        const result = await runLockfileScan(raw, path.basename(file), { localOnly: true });
+        const result = await runLockfileScan(raw, file, { localOnly: true });
         if (file.endsWith('package-lock.json') && result.lockfileFormat !== 'npm')
           fail('Unexpected file format');
         if (result.warnings.some((w) => w.startsWith('Skipped '))) fail('Skipped entries');
         return result;
-      } catch {
+      } catch (err) {
+        if (err instanceof LockfileParseError && err.code === 'UNSUPPORTED_VERSION') {
+          return fail(`Malformed or unsupported lockfile: ${file} (${err.message})`);
+        }
         return fail('Malformed or unsupported lockfile: ' + file);
       }
     }
