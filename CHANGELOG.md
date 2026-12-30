@@ -2,7 +2,7 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
-## [0.3.2] - Release candidate
+## [0.3.2] - 2026-12-30
 
 - Add multi-dimensional coverage accounting (`staticAnalysis`, `advisoryLookup`, `registryMetadata`, `sourceVerification`) across core snapshots, JSON, Markdown, and SARIF reports, keeping verified-public and assumed-public results distinct.
 - Record failed OSV lookups explicitly under `lookup-failed` (never counted as checked) and add targeted `expandSnapshotCoverage` and `retryFailedSnapshotLookups` helpers in `@orvianlabs/core/scanner` for explicit user-authorized expansion and failed-request retries.
