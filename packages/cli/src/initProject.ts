@@ -39,8 +39,8 @@ export interface ActionPin {
  * release, so a published CLI pins its own release.
  */
 export const RELEASED_ACTION_PIN: ActionPin = {
-  sha: 'dbfbb95d53b3f5a40e1fb7c12ee14be1e0471bb9',
-  tag: 'v0.3.0',
+  sha: '6ae379f71f24889f744d4936c2083a6c965facf7',
+  tag: 'v0.3.1',
 };
 
 declare const __ORVIAN_ACTION_PIN__: ActionPin | null | undefined;

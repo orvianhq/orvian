@@ -2,7 +2,20 @@
 
 All notable changes to the Orvian core, CLI and GitHub Action are documented here. Earlier development happened in a private repository; this public repository starts with a fresh history.
 
-## [0.3.1] - Release candidate
+## [0.3.2] - Release candidate
+
+- Add multi-dimensional coverage accounting (`staticAnalysis`, `advisoryLookup`, `registryMetadata`, `sourceVerification`) across core snapshots, JSON, Markdown, and SARIF reports, keeping verified-public and assumed-public results distinct.
+- Record failed OSV lookups explicitly under `lookup-failed` (never counted as checked) and add targeted `expandSnapshotCoverage` and `retryFailedSnapshotLookups` helpers in `@orvianlabs/core/scanner` for explicit user-authorized expansion and failed-request retries.
+- Exclude `prepare`-only lifecycle scripts on public registry tarballs from install-script counts and reports while keeping `prepare` for sources where npm executes it (`git`, `local`, and non-archive `file:` directories).
+- Follow production dependency edges (`dependencies` / `peerDependencies`) before shorter `devDependencies` or `optionalDependencies` edges when computing `introducedBy` paths for production findings (npm and pnpm).
+- Scope `--prod-only` summary counts, headers, tables, JSON (`scopeFilter: "prod-only"`), Markdown, SARIF (`prodOnly: true`), and multi-lockfile reports (CLI and GitHub Action) consistently to production and optional dependencies.
+- Preserve relative lockfile paths in single nested and multi-lockfile scan results, SARIF `artifactLocation.uri`, and parse/read error diagnostics.
+- Provide actionable upgrade guidance (`npm install --package-lock-only`) for unsupported npm lockfile v1 files and abort multi-lockfile discovery fail-closed without emitting partial clean reports.
+- Emit stderr-only progress feedback for longer CLI scans (TTY single-line updates cleared on exit; plain newline milestones in CI/non-TTY; silent for `--local-only` and fast scans), preserving clean machine-readable stdout.
+- List affected deprecated and install-script packages in CLI table output and use dynamic column widths so long scoped versions and fix versions are not truncated.
+- Update `RELEASED_ACTION_PIN` fallback for local builds to `v0.3.1` (`6ae379f`).
+
+## [0.3.1] - 2026-12-27
 
 - Print `1 lockfile` in Markdown policy reports and keep the plural for multiple lockfiles.
 - Keep current findings when requested weekly history is unavailable, mark the report partial and return exit code 2.
