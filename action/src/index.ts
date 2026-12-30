@@ -20,7 +20,12 @@ import {
   mdText,
   type MultiLockfileReportItem,
 } from '@orvianlabs/core/exporter';
-import { ACTION_GUIDANCE, describeNotChecked, notCheckedMessage } from '@orvianlabs/core/coverage';
+import {
+  ACTION_GUIDANCE,
+  applyProdOnlyScope,
+  describeNotChecked,
+  notCheckedMessage,
+} from '@orvianlabs/core/coverage';
 import {
   defaultAllowedSourcesFor,
   parseAllowedSources,
@@ -465,14 +470,23 @@ async function runGitHubActionUnchecked(
     if (!readRes.ok) return readRes.code;
     const { relLockfile, rawLockfile } = readRes;
 
-    const current = await runLockfileScan(rawLockfile, path.basename(relLockfile), {
-      cache,
-      fetchImpl: options?.fetchImpl,
-      localOnly,
-      excludeNamespaces: excludeScopes,
-      allowUncheckedSources,
-      assumePublicUnresolved,
-    });
+    let current: ScanSnapshot;
+    try {
+      current = await runLockfileScan(rawLockfile, relLockfile, {
+        cache,
+        fetchImpl: options?.fetchImpl,
+        localOnly,
+        excludeNamespaces: excludeScopes,
+        allowUncheckedSources,
+        assumePublicUnresolved,
+      });
+    } catch (err) {
+      if (err instanceof LockfileParseError) {
+        command('error', `Lockfile error (${err.code}) in "${relLockfile}": ${sanitizeText(err.message)}`);
+        return 2;
+      }
+      throw err;
+    }
     const allowedSources =
       explicitAllowedSources ?? parseAllowedSources(defaultAllowedSourcesFor(current.lockfileFormat));
 
@@ -497,7 +511,7 @@ async function runGitHubActionUnchecked(
         try {
           const baseline = await runLockfileScan(
             base.kind === 'ok' ? base.text : EMPTY_LOCKFILE,
-            base.kind === 'ok' ? path.basename(relLockfile) : 'package-lock.json',
+            base.kind === 'ok' ? relLockfile : 'package-lock.json',
             {
               cache,
               fetchImpl: options?.fetchImpl,
@@ -530,26 +544,29 @@ async function runGitHubActionUnchecked(
   }));
 
   const jsonContent = multiMode
-    ? exportMultiLockfileToJson(reportItems)
-    : exportSnapshotToJson(scannedTargets[0]!.current, scannedTargets[0]!.diff);
+    ? exportMultiLockfileToJson(reportItems, undefined, { prodOnly })
+    : exportSnapshotToJson(scannedTargets[0]!.current, scannedTargets[0]!.diff, undefined, { prodOnly });
   const mdContent = multiMode
-    ? exportMultiLockfileToMarkdown(reportItems)
-    : exportSnapshotToMarkdown(scannedTargets[0]!.current, scannedTargets[0]!.diff);
+    ? exportMultiLockfileToMarkdown(reportItems, { prodOnly })
+    : exportSnapshotToMarkdown(scannedTargets[0]!.current, scannedTargets[0]!.diff, undefined, { prodOnly });
   await writeReport(path.resolve(cwd, jsonPath), jsonContent);
   await writeReport(path.resolve(cwd, mdPath), mdContent);
 
   let writtenSarif = '';
   if (generateSarif) {
     const sarifContent = multiMode
-      ? exportMultiLockfileToSarif(reportItems)
-      : exportSnapshotToSarif(scannedTargets[0]!.current);
+      ? exportMultiLockfileToSarif(reportItems, { prodOnly })
+      : exportSnapshotToSarif(scannedTargets[0]!.current, { prodOnly });
     const resolvedSarif = path.resolve(cwd, sarifPath);
     await writeReport(resolvedSarif, sarifContent);
     writtenSarif = resolvedSarif;
   }
 
-  const totalDeps = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalDependencies, 0);
-  const totalVulns = scannedTargets.reduce((sum, t) => sum + t.current.stats.totalVulnerabilities, 0);
+  const scopedSnapshots = scannedTargets.map((t) =>
+    prodOnly ? applyProdOnlyScope(t.current).snapshot : t.current,
+  );
+  const totalDeps = scopedSnapshots.reduce((sum, s) => sum + s.stats.totalDependencies, 0);
+  const totalVulns = scopedSnapshots.reduce((sum, s) => sum + s.stats.totalVulnerabilities, 0);
   const totalNewAdv = scannedTargets.reduce((sum, t) => sum + (t.diff?.summary.newAdvisories ?? 0), 0);
   const combinedStatus = scannedTargets.some((t) => t.current.status === 'partial' || t.basePartial || t.baseUnreadableReason) ? 'partial' : 'complete';
   const anyBaseCompared = scannedTargets.some((t) => Boolean(t.diff));
@@ -568,7 +585,7 @@ async function runGitHubActionUnchecked(
       `Orvian scanned ${scannedTargets.length} lockfiles (${totalDeps} dependencies, ${totalVulns} advisories, status: ${combinedStatus}).`,
     );
   } else {
-    const single = scannedTargets[0]!.current;
+    const single = scopedSnapshots[0]!;
     log(
       `Orvian scanned ${single.stats.totalDependencies} ${single.stats.totalDependencies === 1 ? 'dependency' : 'dependencies'} (${single.stats.totalVulnerabilities} advisories, status: ${single.status}).`,
     );

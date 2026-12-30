@@ -1,5 +1,6 @@
 import {
   addedStrongerAlgorithm,
+  effectiveInstallScripts,
   integrityChange,
   integrityHasAlgorithm,
   isRedactedResolvedValue,
@@ -587,20 +588,22 @@ export function compareSnapshots(previous: ScanSnapshot, current: ScanSnapshot):
     }
 
     // Installation lifecycle script changes
-    const prevScriptsStr = formatScripts(prevMeta.installScripts);
-    const currScriptsStr = formatScripts(currMeta.installScripts);
+    const prevEffectiveScripts = effectiveInstallScripts(prevMeta.installScripts, prevRep.dep);
+    const currEffectiveScripts = effectiveInstallScripts(currMeta.installScripts, currRep.dep);
+    const prevScriptsStr = formatScripts(prevEffectiveScripts);
+    const currScriptsStr = formatScripts(currEffectiveScripts);
     if (prevScriptsStr !== currScriptsStr) {
       const addedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
-        (k) => !prevMeta.installScripts[k] && Boolean(currMeta.installScripts[k]),
+        (k) => !prevEffectiveScripts[k] && Boolean(currEffectiveScripts[k]),
       );
       const removedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
-        (k) => Boolean(prevMeta.installScripts[k]) && !currMeta.installScripts[k],
+        (k) => Boolean(prevEffectiveScripts[k]) && !currEffectiveScripts[k],
       );
       const modifiedKeys = INSTALL_LIFECYCLE_SCRIPTS.filter(
         (k) =>
-          Boolean(prevMeta.installScripts[k]) &&
-          Boolean(currMeta.installScripts[k]) &&
-          prevMeta.installScripts[k] !== currMeta.installScripts[k],
+          Boolean(prevEffectiveScripts[k]) &&
+          Boolean(currEffectiveScripts[k]) &&
+          prevEffectiveScripts[k] !== currEffectiveScripts[k],
       );
 
       const parts: string[] = [];

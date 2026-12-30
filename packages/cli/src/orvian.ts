@@ -42,7 +42,7 @@ import {
   runSourceGate,
   type SourceGateWording,
 } from '@orvianlabs/core/gate';
-import type { ScanSnapshot } from '@orvianlabs/core/types';
+import type { ScanProgress, ScanSnapshot } from '@orvianlabs/core/types';
 import {
   countNewAdvisoryThresholdBreaches,
   countThresholdBreaches,
@@ -57,6 +57,18 @@ export interface CliIo {
   stderr: (text: string) => void;
   fetchImpl?: typeof fetch;
   cwd?: string;
+  /**
+   * Whether stderr is attached to an interactive terminal. When true, long-running
+   * scans render a transient single-line progress status cleared on completion.
+   * When false (CI / piped stderr), plain newline progress lines are emitted only
+   * for longer scans without carriage returns or ANSI escape codes.
+   */
+  isStderrTTY?: boolean;
+  /**
+   * Delay in milliseconds before emitting CLI scan progress to stderr.
+   * Defaults to 2000ms so fast scans remain quiet.
+   */
+  progressDelayMs?: number;
   /**
    * Asks a yes/no question. Undefined when no one can answer (stdin is not a
    * terminal): commands that need confirmation then require --yes.
@@ -124,8 +136,9 @@ Options:
   --output <file>            Write output to file instead of stdout
   --fail-on <level>          Exit 1 on advisory >= critical|high|medium|low|none (default: none)
   --fail-on-new <level>      Exit 1 on newly introduced advisory >= level (compare)
-  --prod-only                Evaluate thresholds and table findings on what npm ci --omit=dev
-                             installs (production and optional; excludes dev)
+  --prod-only                Scope summary counts, tables, JSON/Markdown/SARIF exports and
+                             thresholds to what npm ci --omit=dev installs (production and
+                             optional; excludes dev)
   --local-only               Parse lockfile locally with zero external API requests
   --exclude-scope <scopes>   Comma-separated scopes/prefixes to skip externally (e.g. @internal)
   --allow-partial            Exit 0 instead of 2 if upstream APIs return partial/unavailable data
@@ -310,13 +323,207 @@ interface LockfileInput {
   resolvedPath: string;
 }
 
+class LockfileTargetError extends Error {
+  readonly failures: Array<{ relPath: string; code?: string; message: string }>;
+  readonly totalTargets: number;
+
+  constructor(
+    failures: Array<{ relPath: string; code?: string; message: string }>,
+    totalTargets: number,
+  ) {
+    super(failures[0]?.message ?? 'Lockfile scan failed.');
+    this.name = 'LockfileTargetError';
+    this.failures = failures;
+    this.totalTargets = totalTargets;
+  }
+}
+
+const DEFAULT_PROGRESS_DELAY_MS = 2000;
+const TTY_PROGRESS_THROTTLE_MS = 100;
+const CI_PROGRESS_INTERVAL_MS = 5000;
+
+interface ScanProgressReporter {
+  onUpdate: (_snapshot: ScanSnapshot, progress: ScanProgress) => void;
+  finish: () => void;
+}
+
+function createScanProgressReporter(
+  relPath: string,
+  targetIndex: number,
+  totalTargets: number,
+  localOnly: boolean,
+  io: CliIo,
+): ScanProgressReporter {
+  if (localOnly) {
+    return {
+      onUpdate: () => {},
+      finish: () => {},
+    };
+  }
+
+  const isTTY = io.isStderrTTY ?? false;
+  const delayMs = io.progressDelayMs ?? DEFAULT_PROGRESS_DELAY_MS;
+  const startedAt = Date.now();
+  const label =
+    totalTargets > 1
+      ? `${sanitizeText(relPath)} (${targetIndex + 1}/${totalTargets})`
+      : sanitizeText(relPath);
+
+  let hasEmitted = false;
+  let lastEmitAt = 0;
+  let lastLine = '';
+  let lastOsvDone = false;
+  let lastMilestone = -1;
+  let finished = false;
+
+  const formatLine = (progress: ScanProgress): string => {
+    const osvPart = progress.osvDone ? 'OSV done' : 'OSV querying';
+    const metaPart =
+      progress.metadataTotal > 0
+        ? `metadata ${progress.metadataCompleted}/${progress.metadataTotal}`
+        : 'no registry lookups';
+    return `Scanning ${label}: ${osvPart}, ${metaPart}`;
+  };
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (isTTY && hasEmitted) {
+      io.stderr('\r\x1b[K');
+    }
+  };
+
+  const onUpdate = (_snapshot: ScanSnapshot, progress: ScanProgress) => {
+    if (finished) return;
+    if (progress.phase === 'complete' || progress.phase === 'cancelled') {
+      if (!isTTY && hasEmitted && progress.phase === 'complete') {
+        const doneLine = `Scanning ${label}: complete (${progress.metadataTotal}/${progress.metadataTotal} metadata)`;
+        if (doneLine !== lastLine) {
+          io.stderr(`${doneLine}\n`);
+          lastLine = doneLine;
+        }
+      }
+      finish();
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - startedAt;
+    if (elapsed < delayMs) return;
+
+    const line = formatLine(progress);
+    if (isTTY) {
+      const osvFlipped = progress.osvDone !== lastOsvDone;
+      const metaComplete =
+        progress.metadataTotal > 0 && progress.metadataCompleted >= progress.metadataTotal;
+      if (
+        hasEmitted &&
+        !osvFlipped &&
+        !metaComplete &&
+        (line === lastLine || now - lastEmitAt < TTY_PROGRESS_THROTTLE_MS)
+      ) {
+        return;
+      }
+      io.stderr(`\r\x1b[K${line}`);
+      hasEmitted = true;
+      lastEmitAt = now;
+      lastLine = line;
+      lastOsvDone = progress.osvDone;
+      return;
+    }
+
+    // Non-TTY / CI mode: plain newline-terminated lines at coarse milestones,
+    // never emitting carriage returns or ANSI escape sequences.
+    const milestone =
+      progress.metadataTotal > 0
+        ? Math.floor((progress.metadataCompleted / progress.metadataTotal) * 4)
+        : 0;
+    const osvFlipped = progress.osvDone !== lastOsvDone;
+    const shouldEmit =
+      !hasEmitted ||
+      osvFlipped ||
+      milestone > lastMilestone ||
+      now - lastEmitAt >= CI_PROGRESS_INTERVAL_MS;
+    if (!shouldEmit || line === lastLine) return;
+
+    io.stderr(`${line}\n`);
+    hasEmitted = true;
+    lastEmitAt = now;
+    lastLine = line;
+    lastOsvDone = progress.osvDone;
+    lastMilestone = Math.max(lastMilestone, milestone);
+  };
+
+  return { onUpdate, finish };
+}
+
+async function scanTargets(
+  targets: readonly LockfileInput[],
+  options: {
+    cache: RequestCache;
+    io: CliIo;
+    localOnly: boolean;
+    excludeScopes: readonly string[];
+    allowUncheckedSources: boolean;
+    assumePublicUnresolved: boolean;
+  },
+): Promise<MultiLockfileReportItem[]> {
+  const results: MultiLockfileReportItem[] = [];
+  const failures: Array<{ relPath: string; code?: string; message: string }> = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    const target = targets[i]!;
+    const reporter = createScanProgressReporter(
+      target.relPath,
+      i,
+      targets.length,
+      options.localOnly,
+      options.io,
+    );
+    try {
+      const snapshot = await runLockfileScan(target.rawText, target.relPath, {
+        cache: options.cache,
+        fetchImpl: options.io.fetchImpl,
+        localOnly: options.localOnly,
+        excludeNamespaces: options.excludeScopes,
+        allowUncheckedSources: options.allowUncheckedSources,
+        assumePublicUnresolved: options.assumePublicUnresolved,
+        onUpdate: reporter.onUpdate,
+      });
+      results.push({ path: target.relPath, snapshot });
+    } catch (err) {
+      if (err instanceof LockfileParseError) {
+        failures.push({ relPath: target.relPath, code: err.code, message: err.message });
+      } else {
+        failures.push({
+          relPath: target.relPath,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      reporter.finish();
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new LockfileTargetError(failures, targets.length);
+  }
+  return results;
+}
+
 async function readSingleLockfile(target: string, relPath: string): Promise<LockfileInput> {
   // Check the size before reading so an oversized file is never loaded into memory.
   const size = await fs.stat(target).then((st) => st.size).catch(() => undefined);
   if (size !== undefined && size > MAX_LOCKFILE_BYTES) {
-    throw new LockfileParseError(
-      'FILE_TOO_LARGE',
-      `File exceeds the 15 MB size limit (${(size / (1024 * 1024)).toFixed(1)} MB).`,
+    throw new LockfileTargetError(
+      [
+        {
+          relPath,
+          code: 'FILE_TOO_LARGE',
+          message: `File exceeds the 15 MB size limit (${(size / (1024 * 1024)).toFixed(1)} MB).`,
+        },
+      ],
+      1,
     );
   }
   let rawText: string;
@@ -324,7 +531,7 @@ async function readSingleLockfile(target: string, relPath: string): Promise<Lock
     rawText = await fs.readFile(target, 'utf8');
   } catch {
     throw new Error(
-      `Could not read lockfile at "${target}". Specify one with --lockfile <path>.`,
+      `Could not read lockfile at "${relPath}" ("${target}"). Specify one with --lockfile <path>.`,
     );
   }
   return {
@@ -438,6 +645,7 @@ export async function runCli(
     stdout: (t) => process.stdout.write(t),
     stderr: (t) => process.stderr.write(t),
     cwd: process.cwd(),
+    isStderrTTY: Boolean(process.stderr.isTTY),
     confirm: process.stdin.isTTY ? askInTerminal : undefined,
   },
 ): Promise<number> {
@@ -523,28 +731,24 @@ export async function runCli(
 
       const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
       const cache = new RequestCache({ persistence: null });
-      const results: MultiLockfileReportItem[] = [];
-      for (const target of targets) {
-        const snapshot = await runLockfileScan(target.rawText, target.fileName, {
-          cache,
-          fetchImpl: io.fetchImpl,
-          localOnly,
-          excludeNamespaces: excludeScopes,
-          allowUncheckedSources,
-          assumePublicUnresolved,
-        });
-        results.push({ path: target.relPath, snapshot });
-      }
+      const results = await scanTargets(targets, {
+        cache,
+        io,
+        localOnly,
+        excludeScopes,
+        allowUncheckedSources,
+        assumePublicUnresolved,
+      });
 
       if (results.length === 1) {
         const snapshot = results[0]!.snapshot;
         let rendered: string;
         if (format === 'json') {
-          rendered = exportSnapshotToJson(snapshot);
+          rendered = exportSnapshotToJson(snapshot, null, undefined, { prodOnly });
         } else if (format === 'markdown') {
-          rendered = exportSnapshotToMarkdown(snapshot);
+          rendered = exportSnapshotToMarkdown(snapshot, null, undefined, { prodOnly });
         } else if (format === 'sarif') {
-          rendered = exportSnapshotToSarif(snapshot);
+          rendered = exportSnapshotToSarif(snapshot, { prodOnly });
         } else {
           rendered = formatScanTable(snapshot, prodOnly);
         }
@@ -572,11 +776,11 @@ export async function runCli(
 
       let rendered: string;
       if (format === 'json') {
-        rendered = exportMultiLockfileToJson(results);
+        rendered = exportMultiLockfileToJson(results, undefined, { prodOnly });
       } else if (format === 'markdown') {
-        rendered = exportMultiLockfileToMarkdown(results);
+        rendered = exportMultiLockfileToMarkdown(results, { prodOnly });
       } else if (format === 'sarif') {
-        rendered = exportMultiLockfileToSarif(results);
+        rendered = exportMultiLockfileToSarif(results, { prodOnly });
       } else {
         rendered = results
           .map((item) => `=== ${sanitizeText(item.path)} ===\n${formatScanTable(item.snapshot, prodOnly)}`)
@@ -619,18 +823,14 @@ export async function runCli(
     if (parsed.command === 'snapshot') {
       const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
       const cache = new RequestCache({ persistence: null });
-      const results: MultiLockfileReportItem[] = [];
-      for (const target of targets) {
-        const snapshot = await runLockfileScan(target.rawText, target.fileName, {
-          cache,
-          fetchImpl: io.fetchImpl,
-          localOnly,
-          excludeNamespaces: excludeScopes,
-          allowUncheckedSources,
-          assumePublicUnresolved,
-        });
-        results.push({ path: target.relPath, snapshot });
-      }
+      const results = await scanTargets(targets, {
+        cache,
+        io,
+        localOnly,
+        excludeScopes,
+        allowUncheckedSources,
+        assumePublicUnresolved,
+      });
 
       if (results.length === 1) {
         const snapshot = results[0]!.snapshot;
@@ -740,26 +940,25 @@ export async function runCli(
           localOnly: true,
         });
 
-        const results: MultiLockfileReportItem[] = [];
-        for (const target of targets) {
-          const current = await runLockfileScan(target.rawText, target.fileName, {
-            cache,
-            fetchImpl: io.fetchImpl,
-            localOnly,
-            excludeNamespaces: excludeScopes,
-            allowUncheckedSources,
-            assumePublicUnresolved,
-          });
-          const base = baselineMap[target.relPath] ?? emptyBaseline;
-          const diff = compareSnapshots(base, current);
-          results.push({ path: target.relPath, snapshot: current, diff });
-        }
+        const scanned = await scanTargets(targets, {
+          cache,
+          io,
+          localOnly,
+          excludeScopes,
+          allowUncheckedSources,
+          assumePublicUnresolved,
+        });
+        const results: MultiLockfileReportItem[] = scanned.map((item) => {
+          const base = baselineMap[item.path] ?? emptyBaseline;
+          const diff = compareSnapshots(base, item.snapshot);
+          return { path: item.path, snapshot: item.snapshot, diff };
+        });
 
         let rendered: string;
         if (format === 'json') {
-          rendered = exportMultiLockfileToJson(results);
+          rendered = exportMultiLockfileToJson(results, undefined, { prodOnly });
         } else if (format === 'markdown') {
-          rendered = exportMultiLockfileToMarkdown(results);
+          rendered = exportMultiLockfileToMarkdown(results, { prodOnly });
         } else {
           rendered = results
             .map((item) => `=== ${sanitizeText(item.path)} ===\n${formatDiffTable(item.diff!)}`)
@@ -838,15 +1037,16 @@ export async function runCli(
       if (currentSnapshotArg) {
         current = await readSnapshotFile(currentSnapshotArg, cwd);
       } else {
-        const [target] = await resolveTargetLockfiles(lockfileFlag, cwd);
-        current = await runLockfileScan(target!.rawText, target!.fileName, {
+        const targets = await resolveTargetLockfiles(lockfileFlag, cwd);
+        const scanned = await scanTargets(targets, {
           cache: new RequestCache({ persistence: null }),
-          fetchImpl: io.fetchImpl,
+          io,
           localOnly,
-          excludeNamespaces: excludeScopes,
+          excludeScopes,
           allowUncheckedSources,
           assumePublicUnresolved,
         });
+        current = scanned[0]!.snapshot;
       }
 
       const gateOptions = {
@@ -864,9 +1064,9 @@ export async function runCli(
 
       let rendered: string;
       if (format === 'json') {
-        rendered = exportSnapshotToJson(current, diff);
+        rendered = exportSnapshotToJson(current, diff, undefined, { prodOnly });
       } else if (format === 'markdown') {
-        rendered = exportSnapshotToMarkdown(current, diff);
+        rendered = exportSnapshotToMarkdown(current, diff, undefined, { prodOnly });
       } else {
         rendered = formatDiffTable(diff);
       }
@@ -914,7 +1114,22 @@ export async function runCli(
     io.stderr(`Error: Unknown command "${parsed.command}". Run "orvian --help" for usage.\n`);
     return 2;
   } catch (err) {
-    if (err instanceof LockfileParseError) {
+    if (err instanceof LockfileTargetError) {
+      for (const failure of err.failures) {
+        const loc = sanitizeText(failure.relPath);
+        if (failure.code) {
+          io.stderr(`Lockfile error (${failure.code}) in ${loc}: ${sanitizeText(failure.message)}\n`);
+        } else {
+          io.stderr(`Error in ${loc}: ${sanitizeText(failure.message)}\n`);
+        }
+      }
+      if (err.totalTargets > 1) {
+        const noun = err.failures.length === 1 ? 'lockfile' : 'lockfiles';
+        io.stderr(
+          `Scan aborted: ${err.failures.length} of ${err.totalTargets} discovered ${noun} could not be parsed. No report was emitted to avoid claiming partial coverage as complete. Upgrade or fix the failing file(s), or target a supported lockfile explicitly with --lockfile <path>.\n`,
+        );
+      }
+    } else if (err instanceof LockfileParseError) {
       io.stderr(`Lockfile error (${err.code}): ${sanitizeText(err.message)}\n`);
     } else {
       io.stderr(`Error: ${sanitizeText(err instanceof Error ? err.message : String(err))}\n`);

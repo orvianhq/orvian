@@ -7,6 +7,7 @@ import {
   stripUrlCredentials,
   unsupportedIntegrityAlgorithms,
 } from './security';
+import { dependencyScope } from './stats';
 import type {
   DependencyEdge,
   DependencyRecord,
@@ -208,25 +209,31 @@ export function sourceEntryRank(
   return { rank: 9 };
 }
 
-/**
- * Computes shortest deterministic dependency chains from direct dependencies to each
- * transitive dependency using breadth-first traversal (up to depth 50).
- */
-export function computeDependencyPaths(
-  dependencies: DependencyRecord[],
+export interface DependencyPathScopeContext {
+  /** Keys directly declared in root/workspace `dependencies` or `peerDependencies` */
+  prodDirectKeys?: ReadonlySet<string>;
+  /** Keys directly declared in root/workspace `dependencies`, `peerDependencies`, or `optionalDependencies` */
+  nonDevDirectKeys?: ReadonlySet<string>;
+  /** Production-only directed edges (`dependencies` / `peerDependencies`) */
+  prodAdjacency?: ReadonlyMap<string, Set<string>>;
+  /** Non-dev directed edges (`dependencies` / `peerDependencies` / `optionalDependencies`) */
+  nonDevAdjacency?: ReadonlyMap<string, Set<string>>;
+}
+
+function runPathBfs(
+  seedKeys: readonly string[],
   adjacency: ReadonlyMap<string, Set<string>>,
-): void {
+  isAllowedNode: (key: string) => boolean,
+): Map<string, string[][]> {
   const maxDepth = 50;
   const maxPathsPerNode = 3;
-
   const pathsByKey = new Map<string, string[][]>();
   const queue: Array<{ key: string; chain: string[] }> = [];
 
-  for (const dep of dependencies) {
-    if (dep.direct) {
-      pathsByKey.set(dep.key, [[dep.key]]);
-      queue.push({ key: dep.key, chain: [dep.key] });
-    }
+  for (const key of seedKeys) {
+    if (!isAllowedNode(key)) continue;
+    pathsByKey.set(key, [[key]]);
+    queue.push({ key, chain: [key] });
   }
 
   let head = 0;
@@ -239,7 +246,7 @@ export function computeDependencyPaths(
 
     const sortedChildren = Array.from(children).sort();
     for (const childKey of sortedChildren) {
-      if (current.chain.includes(childKey)) continue; // Avoid cycles
+      if (!isAllowedNode(childKey) || current.chain.includes(childKey)) continue; // Avoid cycles & wrong-scope edges
       const nextChain = [...current.chain, childKey];
       const existing = pathsByKey.get(childKey);
 
@@ -258,12 +265,100 @@ export function computeDependencyPaths(
     }
   }
 
+  return pathsByKey;
+}
+
+/**
+ * Computes shortest deterministic dependency chains from direct dependencies to each
+ * transitive dependency using breadth-first traversal (up to depth 50).
+ * For production dependencies, prefers pure-production edges over shorter dev/optional paths.
+ */
+export function computeDependencyPaths(
+  dependencies: DependencyRecord[],
+  adjacency: ReadonlyMap<string, Set<string>>,
+  scopeContext?: DependencyPathScopeContext,
+): void {
+  const byKey = new Map(dependencies.map((d) => [d.key, d]));
+  const isProdNode = (key: string) => {
+    const dep = byKey.get(key);
+    return dep !== undefined && dep.sourceType !== 'local' && dependencyScope(dep) === 'production';
+  };
+  const isNonDevNode = (key: string) => {
+    const dep = byKey.get(key);
+    return dep !== undefined && dep.sourceType !== 'local' && dependencyScope(dep) !== 'development';
+  };
+
+  const allDirectKeys = dependencies.filter((d) => d.direct).map((d) => d.key);
+  const prodDirectKeys = scopeContext?.prodDirectKeys
+    ? dependencies
+        .filter((d) => d.direct && scopeContext.prodDirectKeys!.has(d.key) && isProdNode(d.key))
+        .map((d) => d.key)
+    : dependencies.filter((d) => d.direct && isProdNode(d.key)).map((d) => d.key);
+  const nonDevDirectKeys = scopeContext?.nonDevDirectKeys
+    ? dependencies
+        .filter((d) => d.direct && scopeContext.nonDevDirectKeys!.has(d.key) && isNonDevNode(d.key))
+        .map((d) => d.key)
+    : dependencies.filter((d) => d.direct && isNonDevNode(d.key)).map((d) => d.key);
+
+  const prodDirectSet = new Set(prodDirectKeys);
+  const nonDevDirectSet = new Set(nonDevDirectKeys);
+
+  const prodPathsByKey = runPathBfs(
+    prodDirectKeys,
+    scopeContext?.prodAdjacency ?? adjacency,
+    isProdNode,
+  );
+  const nonDevPathsByKey = runPathBfs(
+    nonDevDirectKeys,
+    scopeContext?.nonDevAdjacency ?? adjacency,
+    isNonDevNode,
+  );
+  const allPathsByKey = runPathBfs(allDirectKeys, adjacency, () => true);
+
   for (const dep of dependencies) {
-    const chains = pathsByKey.get(dep.key);
-    if (chains && !dep.direct) {
-      dep.introducedBy = chains;
-    } else if (dep.direct) {
+    const scope = dependencyScope(dep);
+    if (dep.sourceType !== 'local' && scope === 'production') {
+      if (prodDirectSet.has(dep.key)) {
+        dep.introducedBy = [[dep.key]];
+      } else {
+        const prodChains = prodPathsByKey.get(dep.key);
+        const nonDevChains = nonDevPathsByKey.get(dep.key);
+        const fallbackChains = allPathsByKey.get(dep.key);
+        if (prodChains && prodChains.length > 0) {
+          dep.introducedBy = prodChains;
+        } else if (nonDevChains && nonDevChains.length > 0) {
+          dep.introducedBy = nonDevChains;
+        } else if (dep.direct) {
+          dep.introducedBy = [[dep.key]];
+        } else if (fallbackChains && fallbackChains.length > 0) {
+          dep.introducedBy = fallbackChains;
+        }
+      }
+      continue;
+    }
+
+    if (dep.sourceType !== 'local' && scope === 'optional') {
+      if (nonDevDirectSet.has(dep.key)) {
+        dep.introducedBy = [[dep.key]];
+      } else {
+        const nonDevChains = nonDevPathsByKey.get(dep.key);
+        const fallbackChains = allPathsByKey.get(dep.key);
+        if (nonDevChains && nonDevChains.length > 0) {
+          dep.introducedBy = nonDevChains;
+        } else if (dep.direct) {
+          dep.introducedBy = [[dep.key]];
+        } else if (fallbackChains && fallbackChains.length > 0) {
+          dep.introducedBy = fallbackChains;
+        }
+      }
+      continue;
+    }
+
+    const chains = allPathsByKey.get(dep.key);
+    if (dep.direct) {
       dep.introducedBy = [[dep.key]];
+    } else if (chains && chains.length > 0) {
+      dep.introducedBy = chains;
     }
   }
 }
@@ -303,6 +398,14 @@ export interface FinalizeLockfileInput {
   rawEntries: NormalizedEntryInput[];
   /** Directed edges as [fromPath, toPath] */
   pathEdges: Array<[string, string]>;
+  /** Optional direct production paths (`dependencies` / `peerDependencies`) */
+  prodDirectPaths?: ReadonlySet<string>;
+  /** Optional direct optional paths (`optionalDependencies`) */
+  optDirectPaths?: ReadonlySet<string>;
+  /** Optional production-only edges (`dependencies` / `peerDependencies`) */
+  prodPathEdges?: Array<[string, string]>;
+  /** Optional optional-dependency edges (`optionalDependencies`) */
+  optPathEdges?: Array<[string, string]>;
   warnings?: string[];
 }
 
@@ -539,21 +642,67 @@ export function finalizeNormalizedLockfile(input: FinalizeLockfileInput): Parsed
   const adjacency = new Map<string, Set<string>>();
   const edgeSeen = new Set<string>();
   const dependencyEdges: DependencyEdge[] = [];
+  const addAdjacencyEdge = (map: Map<string, Set<string>>, fromKey: string, toKey: string) => {
+    if (fromKey === toKey) return;
+    let set = map.get(fromKey);
+    if (!set) {
+      set = new Set();
+      map.set(fromKey, set);
+    }
+    set.add(toKey);
+  };
   for (const [fromPath, toPath] of input.pathEdges) {
     const fromKey = pathToKey.get(fromPath);
     const toKey = pathToKey.get(toPath);
     if (!fromKey || !toKey || fromKey === toKey) continue;
-    let set = adjacency.get(fromKey);
-    if (!set) {
-      set = new Set();
-      adjacency.set(fromKey, set);
-    }
-    set.add(toKey);
+    addAdjacencyEdge(adjacency, fromKey, toKey);
     const edgeId = `${fromKey}=>${toKey}`;
     if (!edgeSeen.has(edgeId)) {
       edgeSeen.add(edgeId);
       dependencyEdges.push({ from: fromKey, to: toKey });
     }
+  }
+
+  let scopeContext: DependencyPathScopeContext | undefined;
+  if (input.prodDirectPaths || input.optDirectPaths || input.prodPathEdges || input.optPathEdges) {
+    const prodDirectKeys = new Set<string>();
+    const nonDevDirectKeys = new Set<string>();
+    for (const p of input.prodDirectPaths ?? []) {
+      const k = pathToKey.get(p);
+      if (k) {
+        prodDirectKeys.add(k);
+        nonDevDirectKeys.add(k);
+      }
+    }
+    for (const p of input.optDirectPaths ?? []) {
+      const k = pathToKey.get(p);
+      if (k) nonDevDirectKeys.add(k);
+    }
+
+    const prodAdjacency = new Map<string, Set<string>>();
+    const nonDevAdjacency = new Map<string, Set<string>>();
+    for (const [fromPath, toPath] of input.prodPathEdges ?? []) {
+      const fromKey = pathToKey.get(fromPath);
+      const toKey = pathToKey.get(toPath);
+      if (fromKey && toKey) {
+        addAdjacencyEdge(prodAdjacency, fromKey, toKey);
+        addAdjacencyEdge(nonDevAdjacency, fromKey, toKey);
+      }
+    }
+    for (const [fromPath, toPath] of input.optPathEdges ?? []) {
+      const fromKey = pathToKey.get(fromPath);
+      const toKey = pathToKey.get(toPath);
+      if (fromKey && toKey) {
+        addAdjacencyEdge(nonDevAdjacency, fromKey, toKey);
+      }
+    }
+
+    scopeContext = {
+      ...(input.prodDirectPaths ? { prodDirectKeys } : {}),
+      ...(input.prodDirectPaths || input.optDirectPaths ? { nonDevDirectKeys } : {}),
+      ...(input.prodPathEdges ? { prodAdjacency } : {}),
+      ...(input.prodPathEdges || input.optPathEdges ? { nonDevAdjacency } : {}),
+    };
   }
 
   const versionsByName = new Map<string, Set<string>>();
@@ -581,7 +730,7 @@ export function finalizeNormalizedLockfile(input: FinalizeLockfileInput): Parsed
     return a.resolvedVersion.localeCompare(b.resolvedVersion);
   });
 
-  computeDependencyPaths(dependencies, adjacency);
+  computeDependencyPaths(dependencies, adjacency, scopeContext);
   dependencyEdges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
 
   return {

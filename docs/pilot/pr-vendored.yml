@@ -27,5 +27,5 @@ jobs:
           [[ "$INPUT_POLICY_BASE" =~ ^[a-f0-9]{40}$ ]]
           bundle="$(mktemp --suffix=.mjs "$RUNNER_TEMP/orvian.XXXXXXXX")"
           git cat-file blob "$INPUT_POLICY_BASE:.github/orvian.mjs" > "$bundle"
-          echo "5a74d20b1035da89a2c755731601ef93b7df62b5d6a2af5af4d5cfb52eebe000  $bundle" | sha256sum --check
+          echo "550a21036da54c17ef4e859ae0448abfaae89d02144df422bf2e514f07e1a6e9  $bundle" | sha256sum --check
           node "$bundle"

@@ -1,5 +1,6 @@
 import { BRAND } from './brand';
 import {
+  applyProdOnlyScope,
   ASSUMED_PUBLIC_NOTE,
   coverageLine,
   dependencyCheckStatus,
@@ -8,9 +9,14 @@ import {
   notCheckedLine,
   type DependencyCheckStatus,
 } from './coverage';
-import { sanitizeText } from './security';
+import { effectiveInstallScripts, sanitizeText } from './security';
 import { dependencyScope } from './stats';
 import type { DependencyRecord, ScanSnapshot, SeverityLevel, SnapshotDiff } from './types';
+
+export interface ExportOptions {
+  /** Exclude dev dependencies from exported inventory, findings, stats and coverage */
+  prodOnly?: boolean;
+}
 
 export interface ExportedJsonReport {
   tool: string;
@@ -24,6 +30,8 @@ export interface ExportedJsonReport {
     fileName: string;
     sourceLabel?: string;
     localOnly?: boolean;
+    scopeFilter?: 'prod-only';
+    excludedDevDependencies?: number;
     excludedNamespaces?: string[];
     lockfileFormat?: ScanSnapshot['lockfileFormat'];
     lockfileVersion: number | string;
@@ -71,52 +79,61 @@ export function exportSnapshotToJson(
   snapshot: ScanSnapshot,
   diff?: SnapshotDiff | null,
   exportedAt = new Date().toISOString(),
+  options: ExportOptions = {},
 ): string {
+  const scoped = options.prodOnly
+    ? applyProdOnlyScope(snapshot)
+    : { snapshot, excludedDevCount: 0 };
+  const effective = scoped.snapshot;
+
   const payload: ExportedJsonReport = {
     tool: BRAND.name,
     toolVersion: BRAND.version,
     exportedAt,
     disclaimer: REPORT_DISCLAIMER,
     scan: {
-      id: snapshot.id,
-      projectName: snapshot.projectName,
-      projectVersion: snapshot.projectVersion,
-      fileName: snapshot.fileName,
-      sourceLabel: snapshot.sourceLabel,
-      localOnly: snapshot.localOnly,
-      excludedNamespaces: snapshot.excludedNamespaces,
-      ...(snapshot.lockfileFormat ? { lockfileFormat: snapshot.lockfileFormat } : {}),
-      lockfileVersion: snapshot.lockfileVersion,
-      createdAt: snapshot.createdAt,
-      completedAt: snapshot.completedAt,
-      status: snapshot.status,
-      vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
-      withdrawnAdvisoriesFiltered: snapshot.withdrawnAdvisoriesFiltered,
-      lockfileIssues: snapshot.lockfileIssues ?? [],
-      coverage: snapshot.coverage,
-      coverageSummary: coverageLine(snapshot),
-      assumePublicUnresolved: snapshot.assumePublicUnresolved,
-      ...(snapshot.assumedPublicKeys?.length ? { assumedPublicKeys: snapshot.assumedPublicKeys } : {}),
-      ...(snapshot.assumedPublicMetadata !== undefined ? { assumedPublicMetadata: snapshot.assumedPublicMetadata } : {}),
-      ...(snapshot.failedOsvKeys?.length ? { failedOsvKeys: snapshot.failedOsvKeys } : {}),
-      incompleteReasons: snapshot.incompleteReasons,
-      allowUncheckedSources: snapshot.allowUncheckedSources,
-      warnings: snapshot.warnings,
-      stats: snapshot.stats,
+      id: effective.id,
+      projectName: effective.projectName,
+      projectVersion: effective.projectVersion,
+      fileName: effective.fileName,
+      sourceLabel: effective.sourceLabel,
+      localOnly: effective.localOnly,
+      ...(options.prodOnly
+        ? { scopeFilter: 'prod-only' as const, excludedDevDependencies: scoped.excludedDevCount }
+        : {}),
+      excludedNamespaces: effective.excludedNamespaces,
+      ...(effective.lockfileFormat ? { lockfileFormat: effective.lockfileFormat } : {}),
+      lockfileVersion: effective.lockfileVersion,
+      createdAt: effective.createdAt,
+      completedAt: effective.completedAt,
+      status: effective.status,
+      vulnerabilityQueryStatus: effective.vulnerabilityQueryStatus,
+      withdrawnAdvisoriesFiltered: effective.withdrawnAdvisoriesFiltered,
+      lockfileIssues: effective.lockfileIssues ?? [],
+      coverage: effective.coverage,
+      coverageSummary: coverageLine(effective),
+      assumePublicUnresolved: effective.assumePublicUnresolved,
+      ...(effective.assumedPublicKeys?.length ? { assumedPublicKeys: effective.assumedPublicKeys } : {}),
+      ...(effective.assumedPublicMetadata !== undefined ? { assumedPublicMetadata: effective.assumedPublicMetadata } : {}),
+      ...(effective.failedOsvKeys?.length ? { failedOsvKeys: effective.failedOsvKeys } : {}),
+      incompleteReasons: effective.incompleteReasons,
+      allowUncheckedSources: effective.allowUncheckedSources,
+      warnings: effective.warnings,
+      stats: effective.stats,
     },
-    vulnerabilities: snapshot.vulnerabilities,
-    dependencies: snapshot.dependencies.map((dep) => ({
+    vulnerabilities: effective.vulnerabilities,
+    dependencies: effective.dependencies.map((dep) => ({
       name: dep.name,
       resolvedVersion: dep.resolvedVersion,
       direct: dep.direct,
       dev: dep.dev,
       sourceType: dep.sourceType,
       ...(dep.unresolvedKind ? { unresolvedKind: dep.unresolvedKind } : {}),
-      check: dependencyCheckStatus(dep, snapshot),
+      check: dependencyCheckStatus(dep, effective),
       aliasNames: dep.aliasNames,
       paths: dep.paths,
       introducedBy: dep.introducedBy,
-      metadata: snapshot.metadataByKey[dep.key] ?? null,
+      metadata: effective.metadataByKey[dep.key] ?? null,
     })),
   };
 
@@ -149,51 +166,61 @@ export function mdName(value: unknown): string {
 
 function formatIntroPath(dep: DependencyRecord | undefined): string {
   if (!dep) return 'Unknown';
-  if (dep.direct) return 'Direct';
   const chain = dep.introducedBy?.[0];
-  if (!chain || chain.length === 0) return 'Transitive';
-  return chain.join(' -> ');
+  if (chain && chain.length > 1) return chain.join(' -> ');
+  if (dep.direct) return 'Direct';
+  return chain && chain.length > 0 ? chain.join(' -> ') : 'Transitive';
 }
 
 export function exportSnapshotToMarkdown(
   snapshot: ScanSnapshot,
   diff?: SnapshotDiff | null,
   exportedAt = new Date().toISOString(),
+  options: ExportOptions = {},
 ): string {
+  const scoped = options.prodOnly
+    ? applyProdOnlyScope(snapshot)
+    : { snapshot, excludedDevCount: 0 };
+  const effective = scoped.snapshot;
   const lines: string[] = [];
-  const { stats } = snapshot;
-  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+  const { stats } = effective;
+  const depByKey = new Map(effective.dependencies.map((d) => [d.key, d]));
 
-  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(snapshot.projectName)}`);
+  lines.push(`# ${BRAND.name} Dependency Report: ${mdText(effective.projectName)}`);
   lines.push('');
-  lines.push(`- File: ${mdName(snapshot.fileName)} (lockfileVersion ${snapshot.lockfileVersion})`);
-  if (snapshot.sourceLabel) {
-    lines.push(`- Origin: ${mdText(snapshot.sourceLabel)}`);
+  lines.push(`- File: ${mdName(effective.fileName)} (lockfileVersion ${effective.lockfileVersion})`);
+  if (effective.sourceLabel) {
+    lines.push(`- Origin: ${mdText(effective.sourceLabel)}`);
   }
-  if (snapshot.localOnly) {
+  if (options.prodOnly) {
+    lines.push(
+      `- Scope: production and optional (--prod-only; excludes ${scoped.excludedDevCount} dev ${scoped.excludedDevCount === 1 ? 'package' : 'packages'})`,
+    );
+  }
+  if (effective.localOnly) {
     lines.push('- Mode: Local-only inventory (no external API queries performed)');
   }
-  lines.push(`- Scanned: ${snapshot.createdAt}`);
+  lines.push(`- Scanned: ${effective.createdAt}`);
   lines.push(`- Exported: ${exportedAt}`);
   lines.push(
-    `- Status: ${describeStatus(snapshot)}`,
+    `- Status: ${describeStatus(effective)}`,
   );
-  lines.push(`- ${coverageLine(snapshot)}`);
-  if (snapshot.coverage?.dimensions) {
-    const d = snapshot.coverage.dimensions;
+  lines.push(`- ${coverageLine(effective)}`);
+  if (effective.coverage?.dimensions) {
+    const d = effective.coverage.dimensions;
     lines.push(
       `- Coverage breakdown: Static analysis ${d.staticAnalysis.covered}/${d.staticAnalysis.total}, Advisory lookup ${d.advisoryLookup.covered}/${d.advisoryLookup.total} (${d.advisoryLookup.verifiedPublic + d.advisoryLookup.bundledPublic} verified public, ${d.advisoryLookup.assumedPublic} assumed public, ${d.advisoryLookup.failed} failed, ${d.advisoryLookup.unchecked} unchecked), Registry metadata ${d.registryMetadata.ok}/${d.registryMetadata.total} (${d.registryMetadata.unavailable} unavailable, ${d.registryMetadata.skipped} skipped), Source verification ${d.sourceVerification.covered}/${d.sourceVerification.total}`,
     );
   }
-  const notChecked = notCheckedLine(snapshot);
+  const notChecked = notCheckedLine(effective);
   if (notChecked) lines.push(`- ${notChecked}`);
-  if (snapshot.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);
-  lines.push(`- OSV query status: ${snapshot.vulnerabilityQueryStatus}`);
+  if (effective.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);
+  lines.push(`- OSV query status: ${effective.vulnerabilityQueryStatus}`);
   lines.push('');
   lines.push(`> ${REPORT_DISCLAIMER}`);
   lines.push('');
 
-  const lockfileIssues = snapshot.lockfileIssues ?? [];
+  const lockfileIssues = effective.lockfileIssues ?? [];
   if (lockfileIssues.length > 0) {
     lines.push('## Lockfile Source Findings');
     lines.push('');
@@ -214,7 +241,9 @@ export function exportSnapshotToMarkdown(
   lines.push('## Summary');
   lines.push('');
   lines.push(
-    `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`,
+    options.prodOnly
+      ? `- Dependencies: ${stats.totalDependencies} in scope (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional; ${scoped.excludedDevCount} development excluded)`
+      : `- Dependencies: ${stats.totalDependencies} (${stats.directDependencies} direct, ${stats.transitiveDependencies} transitive; ${stats.productionDependencies} production, ${stats.optionalDependencies ?? 0} optional, ${stats.devDependencies} development)`,
   );
   if (stats.localPackages) {
     lines.push(`- Workspace or local packages (not counted above): ${stats.localPackages}`);
@@ -229,7 +258,7 @@ export function exportSnapshotToMarkdown(
   );
   lines.push('');
 
-  const mdWarnings = snapshot.warnings.filter(
+  const mdWarnings = effective.warnings.filter(
     (w) => !w.startsWith(NOT_CHECKED_PREFIX) && w !== ASSUMED_PUBLIC_NOTE,
   );
   if (mdWarnings.length > 0) {
@@ -243,18 +272,22 @@ export function exportSnapshotToMarkdown(
 
   lines.push('## Known Vulnerabilities');
   lines.push('');
-  if (snapshot.vulnerabilityQueryStatus === 'skipped') {
+  if (effective.vulnerabilityQueryStatus === 'skipped') {
     lines.push('Vulnerability queries were skipped (local-only inventory mode).');
-  } else if (snapshot.vulnerabilityQueryStatus === 'unavailable') {
+  } else if (effective.vulnerabilityQueryStatus === 'unavailable') {
     lines.push('Vulnerability data was unavailable due to an upstream OSV API failure.');
-  } else if (snapshot.vulnerabilities.length === 0) {
-    lines.push('No known vulnerabilities found for checked public registry packages.');
+  } else if (effective.vulnerabilities.length === 0) {
+    lines.push(
+      options.prodOnly
+        ? 'No known vulnerabilities found for checked production and optional packages.'
+        : 'No known vulnerabilities found for checked public registry packages.',
+    );
   } else {
     lines.push(
       '| Severity | Scope | Advisory | Package | Version | Path | Fixed In | Summary |',
     );
     lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
-    for (const v of snapshot.vulnerabilities) {
+    for (const v of effective.vulnerabilities) {
       const dep = depByKey.get(v.packageKey);
       const scope = dep
         ? { production: 'Prod', optional: 'Optional', development: 'Dev' }[dependencyScope(dep)]
@@ -267,22 +300,22 @@ export function exportSnapshotToMarkdown(
   }
   lines.push('');
 
-  const deprecatedDeps = snapshot.dependencies.filter(
-    (d) => snapshot.metadataByKey[d.key]?.deprecated,
+  const deprecatedDeps = effective.dependencies.filter(
+    (d) => effective.metadataByKey[d.key]?.deprecated,
   );
   if (deprecatedDeps.length > 0) {
     lines.push('## Deprecated Packages');
     lines.push('');
     for (const d of deprecatedDeps) {
-      const msg = snapshot.metadataByKey[d.key]?.deprecated ?? '';
+      const msg = effective.metadataByKey[d.key]?.deprecated ?? '';
       lines.push(`- ${mdName(`${d.name}@${d.resolvedVersion}`)} (${dependencyScope(d)}): ${mdText(msg)}`);
     }
     lines.push('');
   }
 
-  const scriptDeps = snapshot.dependencies.filter((d) => {
-    const meta = snapshot.metadataByKey[d.key];
-    return meta && Object.keys(meta.installScripts).length > 0;
+  const scriptDeps = effective.dependencies.filter((d) => {
+    const meta = effective.metadataByKey[d.key];
+    return meta && Object.keys(effectiveInstallScripts(meta.installScripts, d)).length > 0;
   });
   if (scriptDeps.length > 0) {
     lines.push('## Declared Installation Lifecycle Scripts');
@@ -290,7 +323,7 @@ export function exportSnapshotToMarkdown(
     lines.push('Declared install scripts are informational and are not proof of malicious behavior.');
     lines.push('');
     for (const d of scriptDeps) {
-      const scripts = snapshot.metadataByKey[d.key]?.installScripts ?? {};
+      const scripts = effectiveInstallScripts(effective.metadataByKey[d.key]?.installScripts, d);
       const entries = Object.entries(scripts)
         .map(([k, val]) => `${k}: ${mdText(val)}`)
         .join(', ');
@@ -378,12 +411,16 @@ function sarifLevel(severity: SeverityLevel): 'error' | 'warning' | 'note' {
 /**
  * Exports vulnerability findings in SARIF 2.1.0 format for CI and code scanning workflows.
  */
-export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
-  const depByKey = new Map(snapshot.dependencies.map((d) => [d.key, d]));
+export function exportSnapshotToSarif(
+  snapshot: ScanSnapshot,
+  options: ExportOptions = {},
+): string {
+  const effective = options.prodOnly ? applyProdOnlyScope(snapshot).snapshot : snapshot;
+  const depByKey = new Map(effective.dependencies.map((d) => [d.key, d]));
   const rulesById = new Map<string, Record<string, unknown>>();
   const results: Array<Record<string, unknown>> = [];
 
-  for (const vuln of snapshot.vulnerabilities) {
+  for (const vuln of effective.vulnerabilities) {
     if (!rulesById.has(vuln.id)) {
       rulesById.set(vuln.id, {
         id: vuln.id,
@@ -417,7 +454,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
         {
           physicalLocation: {
             artifactLocation: {
-              uri: snapshot.fileName,
+              uri: effective.fileName,
             },
           },
         },
@@ -433,7 +470,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
     });
   }
 
-  for (const issue of snapshot.lockfileIssues ?? []) {
+  for (const issue of effective.lockfileIssues ?? []) {
     const ruleId = `orvian/${issue.kind}`;
     if (!rulesById.has(ruleId)) {
       rulesById.set(ruleId, {
@@ -447,7 +484,7 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
       ruleId,
       level: 'error',
       message: { text: issue.message },
-      locations: [{ physicalLocation: { artifactLocation: { uri: snapshot.fileName } } }],
+      locations: [{ physicalLocation: { artifactLocation: { uri: effective.fileName } } }],
       properties: { packageKey: issue.packageKey, lockfilePath: issue.path, claimed: issue.claimed, actual: issue.actual },
     });
   }
@@ -470,17 +507,21 @@ export function exportSnapshotToSarif(snapshot: ScanSnapshot): string {
           {
             executionSuccessful: true,
             toolExecutionNotifications: [
-              { level: 'note', message: { text: coverageLine(snapshot) } },
-              ...(notCheckedLine(snapshot)
-                ? [{ level: 'warning', message: { text: notCheckedLine(snapshot)! } }]
+              { level: 'note', message: { text: coverageLine(effective) } },
+              ...(notCheckedLine(effective)
+                ? [{ level: 'warning', message: { text: notCheckedLine(effective)! } }]
                 : []),
-              ...(snapshot.coverage?.assumedPublic
+              ...(effective.coverage?.assumedPublic
                 ? [{ level: 'warning', message: { text: ASSUMED_PUBLIC_NOTE } }]
                 : []),
             ],
           },
         ],
-        properties: { coverage: snapshot.coverage ?? null, assumePublicUnresolved: snapshot.assumePublicUnresolved === true },
+        properties: {
+          coverage: effective.coverage ?? null,
+          assumePublicUnresolved: effective.assumePublicUnresolved === true,
+          ...(options.prodOnly ? { prodOnly: true } : {}),
+        },
       },
     ],
   };
@@ -503,6 +544,7 @@ export interface ExportedMultiJsonReport {
   toolVersion: string;
   exportedAt: string;
   disclaimer: string;
+  scopeFilter?: 'prod-only';
   summary: {
     lockfileCount: number;
     totalDependencies: number;
@@ -518,10 +560,11 @@ export interface ExportedMultiJsonReport {
 export function exportMultiLockfileToJson(
   items: readonly MultiLockfileReportItem[],
   exportedAt = new Date().toISOString(),
+  options: ExportOptions = {},
 ): string {
   const lockfiles = items.map((item) => ({
     path: item.path,
-    ...(JSON.parse(exportSnapshotToJson(item.snapshot, item.diff, exportedAt)) as ExportedJsonReport),
+    ...(JSON.parse(exportSnapshotToJson(item.snapshot, item.diff, exportedAt, options)) as ExportedJsonReport),
   }));
 
   const payload: ExportedMultiJsonReport = {
@@ -530,10 +573,11 @@ export function exportMultiLockfileToJson(
     toolVersion: BRAND.version,
     exportedAt,
     disclaimer: REPORT_DISCLAIMER,
+    ...(options.prodOnly ? { scopeFilter: 'prod-only' as const } : {}),
     summary: {
       lockfileCount: items.length,
-      totalDependencies: items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0),
-      totalVulnerabilities: items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0),
+      totalDependencies: lockfiles.reduce((sum, l) => sum + l.scan.stats.totalDependencies, 0),
+      totalVulnerabilities: lockfiles.reduce((sum, l) => sum + l.scan.stats.totalVulnerabilities, 0),
       newAdvisories: items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0),
       sourceChanges: items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0),
       lockfileIssues: items.reduce((sum, i) => sum + (i.snapshot.lockfileIssues?.length ?? 0), 0),
@@ -545,18 +589,26 @@ export function exportMultiLockfileToJson(
   return JSON.stringify(payload, null, 2);
 }
 
-export function exportMultiLockfileToMarkdown(items: readonly MultiLockfileReportItem[]): string {
+export function exportMultiLockfileToMarkdown(
+  items: readonly MultiLockfileReportItem[],
+  options: ExportOptions = {},
+): string {
+  const scopedItems = options.prodOnly
+    ? items.map((i) => ({ ...i, snapshot: applyProdOnlyScope(i.snapshot).snapshot }))
+    : items;
   const lines: string[] = [];
-  const totalDeps = items.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0);
-  const totalVulns = items.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0);
-  const totalNew = items.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0);
-  const totalSourceChanges = items.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0);
-  const hasDiff = items.some((i) => Boolean(i.diff));
+  const totalDeps = scopedItems.reduce((sum, i) => sum + i.snapshot.stats.totalDependencies, 0);
+  const totalVulns = scopedItems.reduce((sum, i) => sum + i.snapshot.stats.totalVulnerabilities, 0);
+  const totalNew = scopedItems.reduce((sum, i) => sum + (i.diff?.summary.newAdvisories ?? 0), 0);
+  const totalSourceChanges = scopedItems.reduce((sum, i) => sum + (i.diff?.summary.sourceChanges ?? 0), 0);
+  const hasDiff = scopedItems.some((i) => Boolean(i.diff));
 
-  lines.push(`# ${BRAND.name} Dependency Report (${items.length} lockfiles)`);
+  lines.push(`# ${BRAND.name} Dependency Report (${scopedItems.length} lockfiles)`);
   lines.push('');
   lines.push(
-    `- Lockfiles reviewed: **${items.length}** | Total dependencies: **${totalDeps}** | Total OSV advisories: **${totalVulns}**${
+    `- Lockfiles reviewed: **${scopedItems.length}** | Total dependencies: **${totalDeps}**${
+      options.prodOnly ? ' (production and optional, `--prod-only`)' : ''
+    } | Total OSV advisories: **${totalVulns}**${
       hasDiff ? ` | New advisories: **${totalNew}** | Source/integrity changes: **${totalSourceChanges}**` : ''
     }`,
   );
@@ -572,7 +624,7 @@ export function exportMultiLockfileToMarkdown(items: readonly MultiLockfileRepor
       : '| --- | --- | ---: | ---: | ---: | --- |',
   );
 
-  for (const item of items) {
+  for (const item of scopedItems) {
     const safePath = sanitizeText(item.path).replace(/\|/g, '\\|');
     const format = item.snapshot.lockfileFormat ?? 'npm';
     const deps = item.snapshot.stats.totalDependencies;
@@ -596,7 +648,7 @@ export function exportMultiLockfileToMarkdown(items: readonly MultiLockfileRepor
     lines.push(`## \`${safePath}\``);
     lines.push('');
     // Demote top-level headings inside each per-lockfile section so the document hierarchy stays clean.
-    const body = exportSnapshotToMarkdown(item.snapshot, item.diff)
+    const body = exportSnapshotToMarkdown(item.snapshot, item.diff, undefined, options)
       .split('\n')
       .map((line) => (line.startsWith('#') ? `##${line}` : line))
       .join('\n');
@@ -606,9 +658,12 @@ export function exportMultiLockfileToMarkdown(items: readonly MultiLockfileRepor
   return lines.join('\n');
 }
 
-export function exportMultiLockfileToSarif(items: readonly MultiLockfileReportItem[]): string {
+export function exportMultiLockfileToSarif(
+  items: readonly MultiLockfileReportItem[],
+  options: ExportOptions = {},
+): string {
   const runs = items.map((item) => {
-    const single = JSON.parse(exportSnapshotToSarif(item.snapshot)) as {
+    const single = JSON.parse(exportSnapshotToSarif(item.snapshot, options)) as {
       runs: Array<Record<string, unknown>>;
     };
     const run = single.runs[0]!;

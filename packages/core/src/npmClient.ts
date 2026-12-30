@@ -240,7 +240,7 @@ export async function fetchNpmPackageMetadata(
               deprecated,
               maintainers: extractMaintainers(raw.maintainers),
               publisher: extractPublisher(raw._npmUser),
-              installScripts: extractInstallScripts(raw.scripts),
+              installScripts: extractInstallScripts(raw.scripts, dep.sourceType, dep.resolvedUrl),
               license: extractLicenseString(raw.license) ?? dep.licenseFromLockfile,
               registryIntegrity: extractDistIntegrity(raw.dist),
               description:

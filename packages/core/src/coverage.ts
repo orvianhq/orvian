@@ -1,4 +1,5 @@
 import { isValidNpmPackageName, isValidPackageVersion, matchesExcludedNamespace } from './security';
+import { computeScanStats } from './stats';
 import type {
   CheckBasis,
   CoverageDimensions,
@@ -600,6 +601,79 @@ export function describeStatus(snapshot: ScanSnapshot): string {
   const reasons = snapshot.incompleteReasons ?? [];
   if (reasons.length === 0) return snapshot.status;
   return `${snapshot.status} (${reasons.map((r) => INCOMPLETE_REASON_LABELS[r]).join('; ')})`;
+}
+
+/**
+ * Filters a snapshot down to production + optional dependencies (`!dep.dev`, matching
+ * `npm ci --omit=dev`), recomputing stats and runtime coverage so headers, tables, JSON,
+ * Markdown, and SARIF exports accurately reflect the `--prod-only` scope.
+ */
+export function applyProdOnlyScope(snapshot: ScanSnapshot): {
+  snapshot: ScanSnapshot;
+  excludedDevCount: number;
+} {
+  let excludedDevCount = 0;
+  const keptDeps: DependencyRecord[] = [];
+  const keptKeys = new Set<string>();
+  for (const dep of snapshot.dependencies) {
+    if (dep.dev && dep.sourceType !== 'local') {
+      excludedDevCount++;
+      continue;
+    }
+    keptDeps.push(dep);
+    keptKeys.add(dep.key);
+  }
+
+  const keptMetadata: Record<string, PackageMetadata> = {};
+  for (const key of keptKeys) {
+    const meta = snapshot.metadataByKey[key];
+    if (meta) keptMetadata[key] = meta;
+  }
+
+  const keptVulns = snapshot.vulnerabilities.filter((v) => keptKeys.has(v.packageKey));
+  const keptFailedOsv = snapshot.failedOsvKeys?.filter((k) => keptKeys.has(k));
+  const keptAssumedKeys = snapshot.assumedPublicKeys?.filter((k) => keptKeys.has(k));
+  const keptEntries = snapshot.lockfileEntries?.filter((e) => keptKeys.has(e.key));
+
+  const coverage = snapshot.localOnly
+    ? undefined
+    : computeRuntimeCoverage(
+        keptDeps,
+        snapshot.excludedNamespaces,
+        {
+          assumePublicUnresolved: snapshot.assumePublicUnresolved === true,
+          assumedPublicKeys: keptAssumedKeys,
+          includeAssumedPublicMetadata: snapshot.assumedPublicMetadata,
+        },
+        {
+          vulnerabilityQueryStatus: snapshot.vulnerabilityQueryStatus,
+          failedOsvKeys: keptFailedOsv,
+          metadataByKey: keptMetadata,
+          localOnly: snapshot.localOnly,
+        },
+      );
+
+  const stats = computeScanStats(
+    keptDeps,
+    keptMetadata,
+    keptVulns,
+    snapshot.withdrawnAdvisoriesFiltered,
+  );
+
+  return {
+    excludedDevCount,
+    snapshot: {
+      ...snapshot,
+      dependencies: keptDeps,
+      ...(keptEntries ? { lockfileEntries: keptEntries } : {}),
+      metadataByKey: keptMetadata,
+      vulnerabilities: keptVulns,
+      ...(keptAssumedKeys?.length ? { assumedPublicKeys: keptAssumedKeys } : { assumedPublicKeys: undefined }),
+      ...(keptFailedOsv?.length ? { failedOsvKeys: keptFailedOsv } : { failedOsvKeys: undefined }),
+      coverage,
+      stats,
+    },
+  };
 }
 
 export function notCheckedLine(snapshot: ScanSnapshot): string | undefined {

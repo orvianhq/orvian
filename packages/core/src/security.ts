@@ -1,4 +1,9 @@
-import { INSTALL_LIFECYCLE_SCRIPTS, type LifecycleScriptKey } from './types';
+import {
+  INSTALL_LIFECYCLE_SCRIPTS,
+  type DependencyRecord,
+  type DependencySourceType,
+  type LifecycleScriptKey,
+} from './types';
 
 // Strict npm package name validation (unscoped and @scope/name).
 // Disallows path traversal, whitespace, query/fragment characters, and control characters.
@@ -513,20 +518,62 @@ export function sanitizeExternalUrl(raw: unknown): string | undefined {
   }
 }
 
+const TARBALL_ARCHIVE_RE = /\.(?:tgz|tar\.gz|tar)$/i;
+
+/**
+ * Whether npm executes a package's `prepare` lifecycle script when installing this source.
+ * npm runs `prepare` on git dependencies and local/directory installs, but NOT when
+ * installing published registry tarballs or tarball archives.
+ */
+export function runsPrepareOnInstall(
+  sourceType: DependencySourceType,
+  resolvedUrl?: string,
+): boolean {
+  if (sourceType === 'git' || sourceType === 'local') return true;
+  if (sourceType === 'file') {
+    return !(resolvedUrl && TARBALL_ARCHIVE_RE.test(resolvedUrl.trim()));
+  }
+  return false;
+}
+
 export function extractInstallScripts(
   rawScripts: unknown,
+  sourceType?: DependencySourceType,
+  resolvedUrl?: string,
 ): Partial<Record<LifecycleScriptKey, string>> {
   const result: Partial<Record<LifecycleScriptKey, string>> = {};
   if (!rawScripts || typeof rawScripts !== 'object' || Array.isArray(rawScripts)) {
     return result;
   }
 
+  const includePrepare =
+    sourceType === undefined || runsPrepareOnInstall(sourceType, resolvedUrl);
   const record = rawScripts as Record<string, unknown>;
   for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
+    if (key === 'prepare' && !includePrepare) continue;
     const val = record[key];
     if (typeof val === 'string' && val.trim().length > 0) {
       result[key] = val.trim().slice(0, 1000);
     }
+  }
+  return result;
+}
+
+/**
+ * Filters a metadata record's declared lifecycle scripts down to those npm actually runs
+ * for the dependency's source type (dropping `prepare` on registry/tarball installs).
+ */
+export function effectiveInstallScripts(
+  scripts: Partial<Record<LifecycleScriptKey, string>> | undefined,
+  dep: Pick<DependencyRecord, 'sourceType' | 'resolvedUrl'>,
+): Partial<Record<LifecycleScriptKey, string>> {
+  if (!scripts) return {};
+  const includePrepare = runsPrepareOnInstall(dep.sourceType, dep.resolvedUrl);
+  const result: Partial<Record<LifecycleScriptKey, string>> = {};
+  for (const key of INSTALL_LIFECYCLE_SCRIPTS) {
+    if (key === 'prepare' && !includePrepare) continue;
+    const val = scripts[key];
+    if (val) result[key] = val;
   }
   return result;
 }
