@@ -270,6 +270,15 @@ export function validateSnapshot(raw: unknown): ScanSnapshot {
     ...(s.assumePublicUnresolved === undefined
       ? {}
       : { assumePublicUnresolved: bool(s.assumePublicUnresolved, 'assumePublicUnresolved') }),
+    ...(s.assumedPublicKeys === undefined
+      ? {}
+      : { assumedPublicKeys: strList(s.assumedPublicKeys, 'assumedPublicKeys') }),
+    ...(s.assumedPublicMetadata === undefined
+      ? {}
+      : { assumedPublicMetadata: bool(s.assumedPublicMetadata, 'assumedPublicMetadata') }),
+    ...(s.failedOsvKeys === undefined
+      ? {}
+      : { failedOsvKeys: strList(s.failedOsvKeys, 'failedOsvKeys') }),
     createdAt: optStr(s.createdAt, 'createdAt') ?? '',
     completedAt: optStr(s.completedAt, 'completedAt'),
     status: oneOf(s.status, STATUSES, 'status', 'complete'),

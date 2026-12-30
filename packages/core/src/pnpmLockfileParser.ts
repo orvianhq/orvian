@@ -23,7 +23,10 @@ import { parseYamlDocuments, YamlParseError } from './yamlParser';
 function isDefaultRegistry(value: string): boolean {
   try {
     const url = new URL(value.trim());
-    return url.href === 'https://registry.npmjs.org/';
+    return (
+      url.href === 'https://registry.npmjs.org/' ||
+      url.href === 'https://registry.yarnpkg.com/'
+    );
   } catch {
     return false;
   }

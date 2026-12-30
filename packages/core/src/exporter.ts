@@ -37,6 +37,9 @@ export interface ExportedJsonReport {
     /** Human-readable coverage line, the same as in the table and Markdown output */
     coverageSummary: string;
     assumePublicUnresolved?: boolean;
+    assumedPublicKeys?: string[];
+    assumedPublicMetadata?: boolean;
+    failedOsvKeys?: string[];
     incompleteReasons?: ScanSnapshot['incompleteReasons'];
     allowUncheckedSources?: boolean;
     warnings: string[];
@@ -93,6 +96,9 @@ export function exportSnapshotToJson(
       coverage: snapshot.coverage,
       coverageSummary: coverageLine(snapshot),
       assumePublicUnresolved: snapshot.assumePublicUnresolved,
+      ...(snapshot.assumedPublicKeys?.length ? { assumedPublicKeys: snapshot.assumedPublicKeys } : {}),
+      ...(snapshot.assumedPublicMetadata !== undefined ? { assumedPublicMetadata: snapshot.assumedPublicMetadata } : {}),
+      ...(snapshot.failedOsvKeys?.length ? { failedOsvKeys: snapshot.failedOsvKeys } : {}),
       incompleteReasons: snapshot.incompleteReasons,
       allowUncheckedSources: snapshot.allowUncheckedSources,
       warnings: snapshot.warnings,
@@ -173,6 +179,12 @@ export function exportSnapshotToMarkdown(
     `- Status: ${describeStatus(snapshot)}`,
   );
   lines.push(`- ${coverageLine(snapshot)}`);
+  if (snapshot.coverage?.dimensions) {
+    const d = snapshot.coverage.dimensions;
+    lines.push(
+      `- Coverage breakdown: Static analysis ${d.staticAnalysis.covered}/${d.staticAnalysis.total}, Advisory lookup ${d.advisoryLookup.covered}/${d.advisoryLookup.total} (${d.advisoryLookup.verifiedPublic + d.advisoryLookup.bundledPublic} verified public, ${d.advisoryLookup.assumedPublic} assumed public, ${d.advisoryLookup.failed} failed, ${d.advisoryLookup.unchecked} unchecked), Registry metadata ${d.registryMetadata.ok}/${d.registryMetadata.total} (${d.registryMetadata.unavailable} unavailable, ${d.registryMetadata.skipped} skipped), Source verification ${d.sourceVerification.covered}/${d.sourceVerification.total}`,
+    );
+  }
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) lines.push(`- ${notChecked}`);
   if (snapshot.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);

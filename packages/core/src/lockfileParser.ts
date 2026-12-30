@@ -64,6 +64,8 @@ interface RawLockfilePackage {
   peer?: unknown;
   bundled?: unknown;
   inBundle?: unknown;
+  bundleDependencies?: unknown;
+  bundledDependencies?: unknown;
   extraneous?: unknown;
   link?: unknown;
   hasInstallScript?: unknown;
@@ -129,6 +131,11 @@ function isBundledEntry(entry: RawLockfilePackage | undefined): boolean {
   return entry?.inBundle === true || entry?.bundled === true;
 }
 
+function declaresBundleDependencies(entry: RawLockfilePackage | undefined): boolean {
+  const list = entry?.bundleDependencies ?? entry?.bundledDependencies;
+  return list === true || (Array.isArray(list) && list.length > 0);
+}
+
 const UNRESOLVED_RANK: Record<UnresolvedKind, number> = {
   'bundled-public': 0,
   alias: 1,
@@ -139,9 +146,9 @@ const UNRESOLVED_RANK: Record<UnresolvedKind, number> = {
 
 /**
  * Why an entry with no "resolved" value has none. A bundled entry ships inside the tarball
- * of the nearest ancestor that is not itself bundled (npm records no source for it). Only
- * when that ancestor resolves from the public npm registry is the bundled copy's origin
- * known: everything else stays unproven.
+ * of the nearest ancestor that is not itself bundled (or that explicitly declares
+ * bundleDependencies and records its own resolved source). Only when that ancestor resolves
+ * from the public npm registry is the bundled copy's origin known: everything else stays unproven.
  */
 function unresolvedKindAt(
   entry: LockfileEntry,
@@ -151,6 +158,11 @@ function unresolvedKindAt(
   if (isBundledEntry(rawEntryByPath.get(entry.path))) {
     let bundler = parentPath(entry.path);
     while (bundler.includes('node_modules/') && isBundledEntry(rawEntryByPath.get(bundler))) {
+      const bundlerRaw = rawEntryByPath.get(bundler);
+      const bundlerEntry = entryByPath.get(bundler);
+      if (declaresBundleDependencies(bundlerRaw) && bundlerEntry?.resolvedUrl) {
+        break;
+      }
       bundler = parentPath(bundler);
     }
     // Bundled by the project itself or one of its workspaces: its source is not recorded.

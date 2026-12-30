@@ -241,8 +241,14 @@ function notLookedUpReason(name: string, current: ScanSnapshot, currDeps: readon
   if (current.vulnerabilityQueryStatus !== 'ok') {
     return 'the OSV lookup in the current scan failed';
   }
-  const options = { assumePublicUnresolved: current.assumePublicUnresolved === true };
+  const options = {
+    assumePublicUnresolved: current.assumePublicUnresolved === true,
+    assumedPublicKeys: current.assumedPublicKeys,
+  };
   for (const dep of currDeps) {
+    if (current.failedOsvKeys?.includes(dep.key)) {
+      return `${dep.name}@${dep.resolvedVersion} could not be looked up (OSV lookup failed)`;
+    }
     if (isOsvCheckable(dep, current.excludedNamespaces, options)) continue;
     const label = `${dep.name}@${dep.resolvedVersion}`;
     if (matchesExcludedNamespace(name, current.excludedNamespaces)) return `${label} is excluded by scope`;

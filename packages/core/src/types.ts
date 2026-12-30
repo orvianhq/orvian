@@ -227,24 +227,76 @@ export type UncheckedReason =
   | 'no-resolved-url'
   | 'alias'
   | 'bundled'
-  | 'unrecognized-source';
+  | 'unrecognized-source'
+  | 'lookup-failed';
+
+export interface CoverageDimension {
+  covered: number;
+  total: number;
+}
+
+export interface AdvisoryCoverageDimension extends CoverageDimension {
+  /** Checked with a provably public npm registry tarball URL */
+  verifiedPublic: number;
+  /** Checked because bundled inside a provably public npm registry tarball */
+  bundledPublic: number;
+  /** Checked only because the user explicitly authorized assumed-public lookup */
+  assumedPublic: number;
+  /** Eligible for lookup, but the upstream OSV query failed or was incomplete */
+  failed: number;
+  /** Not checked because origin could not be verified (or local-only mode) */
+  unchecked: number;
+}
+
+export interface MetadataCoverageDimension extends CoverageDimension {
+  /** Successfully fetched from registry.npmjs.org */
+  ok: number;
+  /** Request to registry.npmjs.org failed (retryable) */
+  unavailable: number;
+  /** Intentionally skipped (bundled, non-public, local-only, or advisory-only expansion) */
+  skipped: number;
+}
+
+export interface SourceVerificationDimension extends CoverageDimension {
+  /** Direct public registry tarball URL verified against claimed name/version */
+  verifiedRegistry: number;
+  /** Bundled inside a verified public registry tarball */
+  verifiedBundled: number;
+  /** No recorded origin (missing resolved URL, alias, or unverified bundle) */
+  unresolvedOrigin: number;
+  /** Non-public origin (private registry, git, file, unrecognized) */
+  nonPublicOrigin: number;
+}
+
+export interface CoverageDimensions {
+  /** Lockfile parsing, graph derivation, scope classification, and static tampering checks */
+  staticAnalysis: CoverageDimension;
+  /** OSV security advisory lookups (only successful lookups count as covered) */
+  advisoryLookup: AdvisoryCoverageDimension;
+  /** npm registry metadata lookups (deprecations, maintainers, install scripts, registry integrity) */
+  registryMetadata: MetadataCoverageDimension;
+  /** URL/bundle provenance confirming public npm registry origin (never inflated by assumed-public) */
+  sourceVerification: SourceVerificationDimension;
+}
 
 export interface CoverageSummary {
-  /** Packages sent to OSV (and, except bundled ones, to npm), including the two below */
+  /** Packages whose OSV advisory lookup succeeded, including bundled and assumed-public below */
   checked: number;
   /** Of checked: bundled inside a public registry package's tarball */
   checkedBundled?: number;
   /** Of checked: no source recorded, checked only because the user assumed the public registry */
   assumedPublic?: number;
-  /** Third-party packages that could not be checked (coverage gap) */
+  /** Third-party packages that could not be checked or whose lookup failed (coverage gap) */
   notChecked: number;
   notCheckedByReason: Partial<Record<UncheckedReason, number>>;
-  /** Of notChecked: entries with no recorded source that --assume-public-unresolved would check */
+  /** Of notChecked: entries with no recorded source that user-authorized assumed-public lookup would check */
   assumableUnresolved?: number;
   /** Excluded by an explicit scope filter (user choice, not a gap) */
   excludedByScope: number;
   /** Local folders and workspace links (project code, not a gap) */
   local: number;
+  /** Breakdown across static analysis, advisory lookup, registry metadata and source verification */
+  dimensions?: CoverageDimensions;
 }
 
 /** Why a scan is partial: upstream lookups failed, or some packages could not be checked */
@@ -286,6 +338,12 @@ export interface ScanSnapshot {
   allowUncheckedSources?: boolean;
   /** Entries with no recorded source were checked as public registry packages (--assume-public-unresolved) */
   assumePublicUnresolved?: boolean;
+  /** Specific unresolved dependency keys explicitly authorized by the user for assumed-public lookup */
+  assumedPublicKeys?: string[];
+  /** Whether npm registry metadata was also requested for assumed-public entries (default true when unset) */
+  assumedPublicMetadata?: boolean;
+  /** Dependency keys whose OSV advisory lookup failed or returned incomplete data */
+  failedOsvKeys?: string[];
   warnings: string[];
   stats: ScanStats;
 }

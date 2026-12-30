@@ -1,4 +1,5 @@
 import { BRAND } from './brand';
+import { computeRuntimeCoverage } from './coverage';
 import { stripUrlCredentials } from './security';
 import { computeScanStats } from './stats';
 import type { DependencyRecord, LockfileEntry, LockfileIssue, ScanSnapshot } from './types';
@@ -93,15 +94,37 @@ export function normalizeStoredSnapshot(raw: ScanSnapshot): ScanSnapshot {
     dependsOnKeys: Array.isArray(d.dependsOnKeys) ? d.dependsOnKeys : [],
   }));
 
+  const metadataByKey = raw.metadataByKey ?? {};
+  const coverage = raw.localOnly
+    ? undefined
+    : raw.coverage?.dimensions
+      ? raw.coverage
+      : computeRuntimeCoverage(
+          deps,
+          raw.excludedNamespaces,
+          {
+            assumePublicUnresolved: raw.assumePublicUnresolved === true,
+            assumedPublicKeys: raw.assumedPublicKeys,
+            includeAssumedPublicMetadata: raw.assumedPublicMetadata,
+          },
+          {
+            vulnerabilityQueryStatus: raw.vulnerabilityQueryStatus,
+            failedOsvKeys: raw.failedOsvKeys,
+            metadataByKey,
+            localOnly: raw.localOnly,
+          },
+        );
+
   return {
     ...raw,
     dependencies: deps,
     ...(Array.isArray(raw.lockfileEntries) ? { lockfileEntries: raw.lockfileEntries.map(restripEntry) } : {}),
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
     lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues.map(restripIssue) : [],
+    ...(coverage ? { coverage } : {}),
     stats: computeScanStats(
       deps,
-      raw.metadataByKey ?? {},
+      metadataByKey,
       raw.vulnerabilities ?? [],
       raw.withdrawnAdvisoriesFiltered ?? 0,
     ),

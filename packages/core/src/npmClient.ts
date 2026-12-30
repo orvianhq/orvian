@@ -45,6 +45,10 @@ export interface FetchNpmMetadataOptions {
   excludeNamespaces?: readonly string[];
   /** Also fetch entries with no recorded source (--assume-public-unresolved) */
   assumePublicUnresolved?: boolean;
+  /** Explicitly authorized unresolved dependency keys to check as assumed-public */
+  assumedPublicKeys?: ReadonlySet<string> | readonly string[];
+  /** Whether to query npm registry metadata for assumed-public entries (default true) */
+  includeAssumedPublicMetadata?: boolean;
   now?: () => string;
   onProgress?: (completed: number, total: number, batch: PackageMetadata[]) => void;
 }
@@ -85,7 +89,15 @@ function extractRepositoryUrl(raw: unknown): string | undefined {
   return undefined;
 }
 
-function skipReasonFor(dep: DependencyRecord, excludedByNamespace: boolean): string {
+function skipReasonFor(
+  dep: DependencyRecord,
+  excludedByNamespace: boolean,
+  options: {
+    assumePublicUnresolved?: boolean;
+    assumedPublicKeys?: ReadonlySet<string> | readonly string[];
+    includeAssumedPublicMetadata?: boolean;
+  },
+): string {
   if (excludedByNamespace) {
     return 'Excluded by namespace privacy filter (not transmitted externally).';
   }
@@ -98,8 +110,12 @@ function skipReasonFor(dep: DependencyRecord, excludedByNamespace: boolean): str
   if (dep.sourceType === 'git') {
     return 'Git dependency (not queried against public npm registry).';
   }
-  if (checkBasis(dep) === 'bundled') {
+  const basis = checkBasis(dep, options);
+  if (basis === 'bundled') {
     return 'Bundled inside a public npm registry package: checked against OSV by name and version, but registry metadata describes a separate download, so it is not used.';
+  }
+  if (basis === 'assumed-public' && options.includeAssumedPublicMetadata === false) {
+    return 'Checked against OSV as assumed public; npm registry metadata was not requested.';
   }
   if (dep.sourceType === 'unknown' && !dep.resolvedUrl) {
     return NO_RESOLVED_URL_REASON;
@@ -117,9 +133,16 @@ export async function fetchNpmPackageMetadata(
     fetchImpl,
     excludeNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata,
     now = () => new Date().toISOString(),
     onProgress,
   } = options;
+  const checkOpts = {
+    assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata,
+  };
 
   const results: Record<string, PackageMetadata> = {};
   const toFetch: DependencyRecord[] = [];
@@ -129,14 +152,14 @@ export async function fetchNpmPackageMetadata(
     const excludedByNamespace = matchesExcludedNamespace(dep.name, excludeNamespaces);
     if (
       excludedByNamespace ||
-      !isNpmMetadataCheckable(dep, excludeNamespaces, { assumePublicUnresolved })
+      !isNpmMetadataCheckable(dep, excludeNamespaces, checkOpts)
     ) {
       const meta: PackageMetadata = {
         key: dep.key,
         name: dep.name,
         version: dep.resolvedVersion,
         status: 'skipped',
-        error: skipReasonFor(dep, excludedByNamespace),
+        error: skipReasonFor(dep, excludedByNamespace, checkOpts),
         maintainers: [],
         installScripts: {},
         license: dep.licenseFromLockfile,

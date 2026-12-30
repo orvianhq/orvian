@@ -334,22 +334,36 @@ var UNCHECKED_REASON_LABELS = {
   "no-resolved-url": "no resolved URL, registry not recorded",
   alias: "npm alias without resolved URL",
   bundled: "bundled, origin not proven",
-  "unrecognized-source": "unrecognised source"
+  "unrecognized-source": "unrecognised source",
+  "lookup-failed": "OSV lookup failed or incomplete"
 };
+function isKeyAuthorizedAssumedPublic(key, options) {
+  const keys = options.assumedPublicKeys;
+  if (!keys) return false;
+  return Array.isArray(keys) ? keys.includes(key) : keys.has(key);
+}
 function checkBasis(dep, options = {}) {
   if (dep.sourceType === "registry") return "registry";
   if (dep.sourceType !== "unknown" || dep.resolvedUrl) return void 0;
   const kind = dep.unresolvedKind ?? "no-resolved";
   if (kind === "bundled-public") return "bundled";
   if (kind === "bundled-nonpublic") return void 0;
-  return options.assumePublicUnresolved ? "assumed-public" : void 0;
+  if (options.assumePublicUnresolved || isKeyAuthorizedAssumedPublic(dep.key, options)) {
+    return "assumed-public";
+  }
+  return void 0;
 }
 function isOsvCheckable(dep, excludedNamespaces, options = {}) {
   return checkBasis(dep, options) !== void 0 && !matchesExcludedNamespace(dep.name, excludedNamespaces) && isValidNpmPackageName(dep.name) && isValidPackageVersion(dep.resolvedVersion);
 }
 function isNpmMetadataCheckable(dep, excludedNamespaces, options = {}) {
   const basis = checkBasis(dep, options);
-  return (basis === "registry" || basis === "assumed-public") && isOsvCheckable(dep, excludedNamespaces, options);
+  if (basis === "registry") return isOsvCheckable(dep, excludedNamespaces, options);
+  if (basis === "assumed-public") {
+    if (options.includeAssumedPublicMetadata === false) return false;
+    return isOsvCheckable(dep, excludedNamespaces, options);
+  }
+  return false;
 }
 function uncheckedReason(dep, options = {}) {
   if (dep.sourceType === "local" || checkBasis(dep, options)) return void 0;
@@ -385,7 +399,7 @@ function computeCoverage(dependencies, excludedNamespaces, options = {}) {
     local: 0
   };
   if (!options.assumePublicUnresolved) {
-    const assumable = assumableUnresolved(dependencies, excludedNamespaces);
+    const assumable = assumableUnresolved(dependencies, excludedNamespaces, options);
     if (assumable > 0) summary.assumableUnresolved = assumable;
   }
   for (const dep of dependencies) {
@@ -434,25 +448,179 @@ function coverageLine(snapshot) {
   if (c.local > 0) parts.push(`${c.local} workspace or link ${c.local === 1 ? "entry" : "entries"} (project code)`);
   return `Coverage: ${parts.join("; ")}`;
 }
+function toKeySet(keys) {
+  if (!keys) return /* @__PURE__ */ new Set();
+  return Array.isArray(keys) ? new Set(keys) : keys;
+}
+function computeCoverageDimensions(dependencies, excludedNamespaces, options = {}, runtime = {}) {
+  const failedOsv = toKeySet(runtime.failedOsvKeys);
+  const localOnly = runtime.localOnly === true;
+  const osvAllFailed = !localOnly && runtime.vulnerabilityQueryStatus === "unavailable";
+  const metadataByKey = runtime.metadataByKey ?? {};
+  let total = 0;
+  let verifiedPublic = 0;
+  let bundledPublic = 0;
+  let assumedPublic = 0;
+  let advisoryFailed = 0;
+  let advisoryUnchecked = 0;
+  let metaOk = 0;
+  let metaUnavailable = 0;
+  let metaSkipped = 0;
+  let verifiedRegistry = 0;
+  let verifiedBundled = 0;
+  let unresolvedOrigin = 0;
+  let nonPublicOrigin = 0;
+  for (const dep of dependencies) {
+    if (dep.sourceType === "local") continue;
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) continue;
+    total++;
+    const strictBasis = checkBasis(dep);
+    if (strictBasis === "registry") {
+      verifiedRegistry++;
+    } else if (strictBasis === "bundled") {
+      verifiedBundled++;
+    } else if (dep.sourceType === "unknown" && !dep.resolvedUrl && dep.unresolvedKind !== "bundled-nonpublic") {
+      unresolvedOrigin++;
+    } else {
+      nonPublicOrigin++;
+    }
+    if (localOnly) {
+      advisoryUnchecked++;
+    } else {
+      const basis = checkBasis(dep, options);
+      const queryable = basis !== void 0 && isOsvCheckable(dep, void 0, options);
+      if (!queryable) {
+        advisoryUnchecked++;
+      } else if (osvAllFailed || failedOsv.has(dep.key)) {
+        advisoryFailed++;
+      } else if (basis === "registry") {
+        verifiedPublic++;
+      } else if (basis === "bundled") {
+        bundledPublic++;
+      } else {
+        assumedPublic++;
+      }
+    }
+    const meta = metadataByKey[dep.key];
+    if (localOnly) {
+      metaSkipped++;
+    } else if (meta?.status === "ok") {
+      metaOk++;
+    } else if (meta?.status === "unavailable") {
+      metaUnavailable++;
+    } else {
+      metaSkipped++;
+    }
+  }
+  return {
+    staticAnalysis: { covered: total, total },
+    advisoryLookup: {
+      covered: verifiedPublic + bundledPublic + assumedPublic,
+      total,
+      verifiedPublic,
+      bundledPublic,
+      assumedPublic,
+      failed: advisoryFailed,
+      unchecked: advisoryUnchecked
+    },
+    registryMetadata: {
+      covered: metaOk,
+      total,
+      ok: metaOk,
+      unavailable: metaUnavailable,
+      skipped: metaSkipped
+    },
+    sourceVerification: {
+      covered: verifiedRegistry + verifiedBundled,
+      total,
+      verifiedRegistry,
+      verifiedBundled,
+      unresolvedOrigin,
+      nonPublicOrigin
+    }
+  };
+}
+function computeRuntimeCoverage(dependencies, excludedNamespaces, options = {}, runtime = {}) {
+  const failedOsv = toKeySet(runtime.failedOsvKeys);
+  const osvAllFailed = runtime.vulnerabilityQueryStatus === "unavailable";
+  const summary = {
+    checked: 0,
+    checkedBundled: 0,
+    assumedPublic: 0,
+    notChecked: 0,
+    notCheckedByReason: {},
+    excludedByScope: 0,
+    local: 0
+  };
+  if (!options.assumePublicUnresolved) {
+    const assumable = assumableUnresolved(dependencies, excludedNamespaces, options);
+    if (assumable > 0) summary.assumableUnresolved = assumable;
+  }
+  for (const dep of dependencies) {
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) {
+      summary.excludedByScope++;
+      continue;
+    }
+    if (dep.sourceType === "local") {
+      summary.local++;
+      continue;
+    }
+    const basis = checkBasis(dep, options);
+    const queryable = basis !== void 0 && isOsvCheckable(dep, void 0, options);
+    if (!queryable) {
+      const reason = basis ? "unrecognized-source" : uncheckedReason(dep, options) ?? "unrecognized-source";
+      summary.notChecked++;
+      summary.notCheckedByReason[reason] = (summary.notCheckedByReason[reason] ?? 0) + 1;
+      continue;
+    }
+    if (osvAllFailed || failedOsv.has(dep.key)) {
+      summary.notChecked++;
+      summary.notCheckedByReason["lookup-failed"] = (summary.notCheckedByReason["lookup-failed"] ?? 0) + 1;
+      continue;
+    }
+    summary.checked++;
+    if (basis === "bundled") summary.checkedBundled++;
+    if (basis === "assumed-public") summary.assumedPublic++;
+  }
+  summary.dimensions = computeCoverageDimensions(dependencies, excludedNamespaces, options, runtime);
+  return summary;
+}
 function dependencyCheckStatus(dep, snapshot) {
   if (dep.sourceType === "local") return { checked: false, reason: "workspace-or-link" };
   if (snapshot.localOnly) return { checked: false, reason: "local-only" };
   if (matchesExcludedNamespace(dep.name, snapshot.excludedNamespaces)) {
     return { checked: false, reason: "excluded-by-scope" };
   }
-  const options = { assumePublicUnresolved: snapshot.assumePublicUnresolved === true };
+  const options = {
+    assumePublicUnresolved: snapshot.assumePublicUnresolved === true,
+    assumedPublicKeys: snapshot.assumedPublicKeys
+  };
   const basis = checkBasis(dep, options);
-  if (basis && isOsvCheckable(dep, void 0, options)) return { checked: true, basis };
-  return { checked: false, reason: basis ? "unrecognized-source" : uncheckedReason(dep, options) ?? "unrecognized-source" };
-}
-function assumableUnresolved(dependencies, excludedNamespaces) {
-  let n = 0;
-  for (const dep of dependencies) {
-    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) continue;
-    if (checkBasis(dep) !== void 0) continue;
-    if (checkBasis(dep, { assumePublicUnresolved: true }) === "assumed-public" && isOsvCheckable(dep, void 0, { assumePublicUnresolved: true })) n++;
+  if (basis && isOsvCheckable(dep, void 0, options)) {
+    if (snapshot.vulnerabilityQueryStatus === "unavailable" || snapshot.failedOsvKeys?.includes(dep.key)) {
+      return { checked: false, reason: "lookup-failed" };
+    }
+    return { checked: true, basis };
   }
-  return n;
+  return {
+    checked: false,
+    reason: basis ? "unrecognized-source" : uncheckedReason(dep, options) ?? "unrecognized-source"
+  };
+}
+function getEligibleUnresolvedDependencies(dependencies, excludedNamespaces, currentOptions = {}) {
+  const out = [];
+  for (const dep of dependencies) {
+    if (dep.sourceType === "local") continue;
+    if (matchesExcludedNamespace(dep.name, excludedNamespaces)) continue;
+    if (checkBasis(dep, currentOptions) !== void 0) continue;
+    if (checkBasis(dep, { assumePublicUnresolved: true }) === "assumed-public" && isOsvCheckable(dep, void 0, { assumePublicUnresolved: true })) {
+      out.push(dep);
+    }
+  }
+  return out;
+}
+function assumableUnresolved(dependencies, excludedNamespaces, currentOptions = {}) {
+  return getEligibleUnresolvedDependencies(dependencies, excludedNamespaces, currentOptions).length;
 }
 var ACTION_GUIDANCE = {
   assumePublic: "set the input assume-public-unresolved: true",
@@ -468,7 +636,13 @@ function uncheckedGuidance(coverage, state, syntax) {
   const assumable = state.assumePublicUnresolved ? 0 : Math.min(coverage.assumableUnresolved ?? 0, coverage.notChecked);
   const r = coverage.notCheckedByReason;
   const hosted = r["private-registry"] ?? 0;
-  const other = coverage.notChecked - assumable - hosted;
+  const failed = r["lookup-failed"] ?? 0;
+  const other = Math.max(0, coverage.notChecked - assumable - hosted - failed);
+  if (failed > 0) {
+    out.push(
+      `${failed} ${failed === 1 ? "package could" : "packages could"} not be verified because the OSV lookup failed or returned incomplete data. Retry the lookup.`
+    );
+  }
   if (assumable > 0) {
     out.push(
       `${assumable} of them ${assumable === 1 ? "records" : "record"} no source. If they come from the public npm registry (registry.npmjs.org), ${syntax.assumePublic} to check them; their names and versions are then sent to OSV and npm, and results are labelled assumed public.`
@@ -484,7 +658,7 @@ function uncheckedGuidance(coverage, state, syntax) {
       `${other} ${other === 1 ? "comes" : "come"} from git, a file path, a bundle inside a non-public package or an unrecognised source, which cannot be looked up. Review them by hand.`
     );
   }
-  if (!state.allowUncheckedSources) {
+  if (!state.allowUncheckedSources && coverage.notChecked - failed > 0) {
     const accept = assumable === 0 ? `When that is expected, ${syntax.allowUnchecked} to accept them` : hosted + other === 0 ? `Otherwise, ${syntax.allowUnchecked} to accept them unchecked` : `Once the rest is expected, ${syntax.allowUnchecked} to accept it`;
     out.push(`${accept}; the packages stay listed as not checked.`);
   }
@@ -661,6 +835,9 @@ function exportSnapshotToJson(snapshot, diff, exportedAt = (/* @__PURE__ */ new 
       coverage: snapshot.coverage,
       coverageSummary: coverageLine(snapshot),
       assumePublicUnresolved: snapshot.assumePublicUnresolved,
+      ...snapshot.assumedPublicKeys?.length ? { assumedPublicKeys: snapshot.assumedPublicKeys } : {},
+      ...snapshot.assumedPublicMetadata !== void 0 ? { assumedPublicMetadata: snapshot.assumedPublicMetadata } : {},
+      ...snapshot.failedOsvKeys?.length ? { failedOsvKeys: snapshot.failedOsvKeys } : {},
       incompleteReasons: snapshot.incompleteReasons,
       allowUncheckedSources: snapshot.allowUncheckedSources,
       warnings: snapshot.warnings,
@@ -720,6 +897,12 @@ function exportSnapshotToMarkdown(snapshot, diff, exportedAt = (/* @__PURE__ */ 
     `- Status: ${describeStatus(snapshot)}`
   );
   lines.push(`- ${coverageLine(snapshot)}`);
+  if (snapshot.coverage?.dimensions) {
+    const d = snapshot.coverage.dimensions;
+    lines.push(
+      `- Coverage breakdown: Static analysis ${d.staticAnalysis.covered}/${d.staticAnalysis.total}, Advisory lookup ${d.advisoryLookup.covered}/${d.advisoryLookup.total} (${d.advisoryLookup.verifiedPublic + d.advisoryLookup.bundledPublic} verified public, ${d.advisoryLookup.assumedPublic} assumed public, ${d.advisoryLookup.failed} failed, ${d.advisoryLookup.unchecked} unchecked), Registry metadata ${d.registryMetadata.ok}/${d.registryMetadata.total} (${d.registryMetadata.unavailable} unavailable, ${d.registryMetadata.skipped} skipped), Source verification ${d.sourceVerification.covered}/${d.sourceVerification.total}`
+    );
+  }
   const notChecked = notCheckedLine(snapshot);
   if (notChecked) lines.push(`- ${notChecked}`);
   if (snapshot.coverage?.assumedPublic) lines.push(`- ${ASSUMED_PUBLIC_NOTE}`);
@@ -1244,15 +1427,32 @@ function normalizeStoredSnapshot(raw) {
     introducedBy: Array.isArray(d.introducedBy) ? d.introducedBy : [],
     dependsOnKeys: Array.isArray(d.dependsOnKeys) ? d.dependsOnKeys : []
   }));
+  const metadataByKey = raw.metadataByKey ?? {};
+  const coverage = raw.localOnly ? void 0 : raw.coverage?.dimensions ? raw.coverage : computeRuntimeCoverage(
+    deps,
+    raw.excludedNamespaces,
+    {
+      assumePublicUnresolved: raw.assumePublicUnresolved === true,
+      assumedPublicKeys: raw.assumedPublicKeys,
+      includeAssumedPublicMetadata: raw.assumedPublicMetadata
+    },
+    {
+      vulnerabilityQueryStatus: raw.vulnerabilityQueryStatus,
+      failedOsvKeys: raw.failedOsvKeys,
+      metadataByKey,
+      localOnly: raw.localOnly
+    }
+  );
   return {
     ...raw,
     dependencies: deps,
     ...Array.isArray(raw.lockfileEntries) ? { lockfileEntries: raw.lockfileEntries.map(restripEntry) } : {},
     dependencyEdges: Array.isArray(raw.dependencyEdges) ? raw.dependencyEdges : [],
     lockfileIssues: Array.isArray(raw.lockfileIssues) ? raw.lockfileIssues.map(restripIssue) : [],
+    ...coverage ? { coverage } : {},
     stats: computeScanStats(
       deps,
-      raw.metadataByKey ?? {},
+      metadataByKey,
       raw.vulnerabilities ?? [],
       raw.withdrawnAdvisoriesFiltered ?? 0
     )
@@ -1614,8 +1814,14 @@ function notLookedUpReason(name, current, currDeps) {
   if (current.vulnerabilityQueryStatus !== "ok") {
     return "the OSV lookup in the current scan failed";
   }
-  const options = { assumePublicUnresolved: current.assumePublicUnresolved === true };
+  const options = {
+    assumePublicUnresolved: current.assumePublicUnresolved === true,
+    assumedPublicKeys: current.assumedPublicKeys
+  };
   for (const dep of currDeps) {
+    if (current.failedOsvKeys?.includes(dep.key)) {
+      return `${dep.name}@${dep.resolvedVersion} could not be looked up (OSV lookup failed)`;
+    }
     if (isOsvCheckable(dep, current.excludedNamespaces, options)) continue;
     const label = `${dep.name}@${dep.resolvedVersion}`;
     if (matchesExcludedNamespace(name, current.excludedNamespaces)) return `${label} is excluded by scope`;
@@ -3060,7 +3266,7 @@ function parseYaml(text) {
 function isDefaultRegistry(value) {
   try {
     const url = new URL(value.trim());
-    return url.href === "https://registry.npmjs.org/";
+    return url.href === "https://registry.npmjs.org/" || url.href === "https://registry.yarnpkg.com/";
   } catch {
     return false;
   }
@@ -4117,6 +4323,10 @@ function parentPath(pkgPath) {
 function isBundledEntry(entry) {
   return entry?.inBundle === true || entry?.bundled === true;
 }
+function declaresBundleDependencies(entry) {
+  const list = entry?.bundleDependencies ?? entry?.bundledDependencies;
+  return list === true || Array.isArray(list) && list.length > 0;
+}
 var UNRESOLVED_RANK2 = {
   "bundled-public": 0,
   alias: 1,
@@ -4128,6 +4338,11 @@ function unresolvedKindAt(entry, rawEntryByPath, entryByPath) {
   if (isBundledEntry(rawEntryByPath.get(entry.path))) {
     let bundler = parentPath(entry.path);
     while (bundler.includes("node_modules/") && isBundledEntry(rawEntryByPath.get(bundler))) {
+      const bundlerRaw = rawEntryByPath.get(bundler);
+      const bundlerEntry = entryByPath.get(bundler);
+      if (declaresBundleDependencies(bundlerRaw) && bundlerEntry?.resolvedUrl) {
+        break;
+      }
       bundler = parentPath(bundler);
     }
     if (!bundler.includes("node_modules/")) return "bundled-unknown";
@@ -4826,7 +5041,7 @@ function extractRepositoryUrl(raw) {
   }
   return void 0;
 }
-function skipReasonFor(dep, excludedByNamespace) {
+function skipReasonFor(dep, excludedByNamespace, options) {
   if (excludedByNamespace) {
     return "Excluded by namespace privacy filter (not transmitted externally).";
   }
@@ -4839,8 +5054,12 @@ function skipReasonFor(dep, excludedByNamespace) {
   if (dep.sourceType === "git") {
     return "Git dependency (not queried against public npm registry).";
   }
-  if (checkBasis(dep) === "bundled") {
+  const basis = checkBasis(dep, options);
+  if (basis === "bundled") {
     return "Bundled inside a public npm registry package: checked against OSV by name and version, but registry metadata describes a separate download, so it is not used.";
+  }
+  if (basis === "assumed-public" && options.includeAssumedPublicMetadata === false) {
+    return "Checked against OSV as assumed public; npm registry metadata was not requested.";
   }
   if (dep.sourceType === "unknown" && !dep.resolvedUrl) {
     return NO_RESOLVED_URL_REASON;
@@ -4854,21 +5073,28 @@ async function fetchNpmPackageMetadata(dependencies, options = {}) {
     fetchImpl,
     excludeNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata,
     now = () => (/* @__PURE__ */ new Date()).toISOString(),
     onProgress
   } = options;
+  const checkOpts = {
+    assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata
+  };
   const results = {};
   const toFetch = [];
   const initialSkipped = [];
   for (const dep of dependencies) {
     const excludedByNamespace = matchesExcludedNamespace(dep.name, excludeNamespaces);
-    if (excludedByNamespace || !isNpmMetadataCheckable(dep, excludeNamespaces, { assumePublicUnresolved })) {
+    if (excludedByNamespace || !isNpmMetadataCheckable(dep, excludeNamespaces, checkOpts)) {
       const meta = {
         key: dep.key,
         name: dep.name,
         version: dep.resolvedVersion,
         status: "skipped",
-        error: skipReasonFor(dep, excludedByNamespace),
+        error: skipReasonFor(dep, excludedByNamespace, checkOpts),
         maintainers: [],
         installScripts: {},
         license: dep.licenseFromLockfile,
@@ -5131,22 +5357,27 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     fetchImpl,
     excludeNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
     now = () => (/* @__PURE__ */ new Date()).toISOString()
   } = options;
   const queryable = dependencies.filter(
-    (d) => isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved })
+    (d) => isOsvCheckable(d, excludeNamespaces, { assumePublicUnresolved, assumedPublicKeys })
   );
   if (queryable.length === 0) {
     return {
       findings: [],
       status: "ok",
       withdrawnFiltered: 0,
-      warnings: []
+      warnings: [],
+      checkedKeys: [],
+      failedKeys: []
     };
   }
   const warnings = [];
   const hitsByPackageKey = /* @__PURE__ */ new Map();
   const allVulnIds = /* @__PURE__ */ new Set();
+  const checkedSet = /* @__PURE__ */ new Set();
+  const failedSet = /* @__PURE__ */ new Set();
   let failedBatches = 0;
   let totalBatches = 0;
   let unfinishedPagination = 0;
@@ -5195,7 +5426,11 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
           const item = pending[idx];
           const res = results[idx];
           if (!item || !res) continue;
-          if (res.vulns !== void 0 && !Array.isArray(res.vulns) || res.next_page_token !== void 0 && typeof res.next_page_token !== "string") malformedResults++;
+          let itemMalformed = false;
+          if (res.vulns !== void 0 && !Array.isArray(res.vulns) || res.next_page_token !== void 0 && typeof res.next_page_token !== "string") {
+            malformedResults++;
+            itemMalformed = true;
+          }
           if (Array.isArray(res.vulns)) {
             for (const v of res.vulns) {
               if (v && typeof v.id === "string" && isValidOsvId(v.id)) {
@@ -5206,11 +5441,20 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
                   hitsByPackageKey.set(item.dep.key, bucket);
                 }
                 bucket.vulnIds.add(v.id);
-              } else malformedResults++;
+              } else {
+                malformedResults++;
+                itemMalformed = true;
+              }
             }
+          }
+          if (itemMalformed) {
+            failedSet.add(item.dep.key);
+            checkedSet.delete(item.dep.key);
           }
           if (typeof res.next_page_token === "string" && res.next_page_token.trim()) {
             nextPending.push({ dep: item.dep, pageToken: res.next_page_token });
+          } else if (!itemMalformed && !failedSet.has(item.dep.key)) {
+            checkedSet.add(item.dep.key);
           }
         }
         pending = nextPending;
@@ -5219,6 +5463,10 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
           throw err;
         }
         failedBatches++;
+        for (const item of pending) {
+          failedSet.add(item.dep.key);
+          checkedSet.delete(item.dep.key);
+        }
         warnings.push(
           `OSV vulnerability batch query failed (${err instanceof Error ? err.message : "network error"}).`
         );
@@ -5227,6 +5475,10 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     }
     if (pending.length > 0 && failedBatches === failedBeforeSlice) {
       unfinishedPagination += pending.length;
+      for (const item of pending) {
+        failedSet.add(item.dep.key);
+        checkedSet.delete(item.dep.key);
+      }
     }
   }
   if (malformedResults) warnings.push("Malformed OSV results. Advisory coverage is incomplete.");
@@ -5240,7 +5492,9 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
       findings: [],
       status: "unavailable",
       withdrawnFiltered: 0,
-      warnings
+      warnings,
+      checkedKeys: [],
+      failedKeys: Array.from(failedSet).sort()
     };
   }
   const detailById = /* @__PURE__ */ new Map();
@@ -5363,7 +5617,9 @@ async function queryOsvVulnerabilities(dependencies, options = {}) {
     findings,
     status,
     withdrawnFiltered: withdrawnSeen.size,
-    warnings
+    warnings,
+    checkedKeys: Array.from(checkedSet).sort(),
+    failedKeys: Array.from(failedSet).sort()
   };
 }
 
@@ -5413,6 +5669,18 @@ async function parseLockfileOffThread(rawText, fileName) {
   }
   return parsePackageLock(rawText, fileName);
 }
+function normalizeAssumedKeys(dependencies, keys) {
+  if (!keys || keys.length === 0) return void 0;
+  const known = new Set(dependencies.map((d) => d.key));
+  const unique = Array.from(new Set(keys.filter((k) => known.has(k)))).sort();
+  return unique.length > 0 ? unique : void 0;
+}
+function replaceCoverageWarnings(warnings, coverage, assumePublicUnresolved) {
+  const kept = warnings.filter(
+    (w) => !w.startsWith(NOT_CHECKED_PREFIX) && w !== ASSUMED_PUBLIC_NOTE
+  );
+  return Array.from(/* @__PURE__ */ new Set([...kept, ...coverageWarning(coverage, assumePublicUnresolved)]));
+}
 function appendIntegrityIssues(issues, warnings, entries, metadataByKey, lockfileFormat) {
   if (lockfileFormat === "yarn-berry") return;
   for (const dep of entries) {
@@ -5434,8 +5702,12 @@ function appendIntegrityIssues(issues, warnings, entries, metadataByKey, lockfil
 }
 function finalizeStatus(vulnerabilityQueryStatus, metadataUnavailable, coverage, allowUncheckedSources) {
   const reasons = [];
-  if (vulnerabilityQueryStatus !== "ok" || metadataUnavailable > 0) reasons.push("upstream");
-  if (coverage && coverage.notChecked > 0 && !allowUncheckedSources) {
+  const failedLookups = coverage?.notCheckedByReason["lookup-failed"] ?? 0;
+  if (vulnerabilityQueryStatus !== "ok" || metadataUnavailable > 0 || failedLookups > 0) {
+    reasons.push("upstream");
+  }
+  const uncheckedBySource = Math.max(0, (coverage?.notChecked ?? 0) - failedLookups);
+  if (uncheckedBySource > 0 && !allowUncheckedSources) {
     reasons.push("unchecked-sources");
   }
   return { status: reasons.length > 0 ? "partial" : "complete", reasons };
@@ -5461,7 +5733,17 @@ async function runLockfileScan(rawText, fileName, options = {}) {
   const parsed = await parseLockfileOffThread(rawText, fileName);
   const allowUncheckedSources = options.allowUncheckedSources ?? false;
   const assumePublicUnresolved = options.assumePublicUnresolved ?? false;
-  const coverage = localOnly ? void 0 : computeCoverage(parsed.dependencies, excludedNamespaces, { assumePublicUnresolved });
+  const assumedPublicKeys = assumePublicUnresolved ? void 0 : normalizeAssumedKeys(parsed.dependencies, options.assumedPublicKeys);
+  const includeAssumedPublicMetadata = options.includeAssumedPublicMetadata;
+  const checkOptions = {
+    assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata
+  };
+  let coverage = localOnly ? void 0 : computeRuntimeCoverage(parsed.dependencies, excludedNamespaces, checkOptions, {
+    vulnerabilityQueryStatus: "pending",
+    metadataByKey: {}
+  });
   const createdAt = now();
   const id = createScanId();
   const state = {
@@ -5469,15 +5751,17 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     vulnerabilities: [],
     vulnerabilityQueryStatus: localOnly ? "skipped" : "pending",
     withdrawnAdvisoriesFiltered: 0,
-    lockfileIssues: [...parsed.issues]
+    lockfileIssues: [...parsed.issues],
+    failedOsvKeys: []
   };
-  const warnings = [
+  let warnings = [
     ...parsed.warnings,
     ...parsed.issues.map((i) => i.message),
     ...coverageWarning(coverage, assumePublicUnresolved)
   ];
+  const queryableOsvKeys = localOnly ? [] : parsed.dependencies.filter((d) => isOsvCheckable(d, excludedNamespaces, checkOptions)).map((d) => d.key);
   const queryableCount = localOnly ? 0 : parsed.dependencies.filter(
-    (d) => isNpmMetadataCheckable(d, excludedNamespaces, { assumePublicUnresolved })
+    (d) => isNpmMetadataCheckable(d, excludedNamespaces, checkOptions)
   ).length;
   let osvDone = localOnly;
   let metadataCompleted = 0;
@@ -5506,6 +5790,9 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     incompleteReasons: incompleteReasons && incompleteReasons.length > 0 ? incompleteReasons : void 0,
     allowUncheckedSources: allowUncheckedSources || void 0,
     assumePublicUnresolved: assumePublicUnresolved || void 0,
+    assumedPublicKeys,
+    assumedPublicMetadata: includeAssumedPublicMetadata,
+    failedOsvKeys: state.failedOsvKeys.length > 0 ? state.failedOsvKeys : void 0,
     warnings: Array.from(new Set(warnings)),
     stats: computeScanStats(
       parsed.dependencies,
@@ -5561,11 +5848,13 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
     now
   }).then((res) => {
     state.vulnerabilities = res.findings;
     state.vulnerabilityQueryStatus = res.status;
     state.withdrawnAdvisoriesFiltered = res.withdrawnFiltered;
+    state.failedOsvKeys = res.failedKeys;
     warnings.push(...res.warnings);
     osvDone = true;
     onUpdate?.(buildSnapshot("scanning"), {
@@ -5579,6 +5868,7 @@ async function runLockfileScan(rawText, fileName, options = {}) {
       return;
     }
     state.vulnerabilityQueryStatus = "unavailable";
+    state.failedOsvKeys = [...queryableOsvKeys].sort();
     warnings.push(
       `OSV vulnerability lookup failed (${err instanceof Error ? err.message : "network error"}).`
     );
@@ -5596,6 +5886,8 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     fetchImpl,
     excludeNamespaces: excludedNamespaces,
     assumePublicUnresolved,
+    assumedPublicKeys,
+    includeAssumedPublicMetadata,
     now,
     onProgress: (completed, total, batch) => {
       if (batch.length > 0) {
@@ -5639,6 +5931,12 @@ async function runLockfileScan(rawText, fileName, options = {}) {
     state.metadataByKey,
     parsed.lockfileFormat
   );
+  coverage = computeRuntimeCoverage(parsed.dependencies, excludedNamespaces, checkOptions, {
+    vulnerabilityQueryStatus: state.vulnerabilityQueryStatus,
+    failedOsvKeys: state.failedOsvKeys,
+    metadataByKey: state.metadataByKey
+  });
+  warnings = replaceCoverageWarnings(warnings, coverage, assumePublicUnresolved);
   const finalStats = computeScanStats(
     parsed.dependencies,
     state.metadataByKey,
